@@ -41,6 +41,7 @@ pub struct StashLayout {
     pub index_oid: String,
     pub untracked_oid: Option<String>,
     pub encoding: StashEncoding,
+    pub(crate) native_untracked_replacements: BTreeSet<String>,
 }
 
 pub(crate) fn invalid(message: impl Into<String>) -> GitError {
@@ -264,7 +265,7 @@ impl SplitByte for [u8] {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TreeEntry {
     pub mode: String,
     pub oid: String,
@@ -645,16 +646,28 @@ fn decode_with_validation(
     let tracked_p = validation.tree(root, &p.tree)?;
     let tracked_i = validation.tree(root, &i.tree)?;
     let tracked_w = validation.tree(root, &w.tree)?;
+    let mut native_untracked_replacements = BTreeSet::new();
     if let Some(u_oid) = w.parents.get(2) {
         let u = validation.commit(root, u_oid)?;
         if !u.parents.is_empty() || u.encoding != StashEncoding::Native {
             return Err(invalid("Invalid untracked stash parent").into());
         }
-        for path in validation.tree(root, &u.tree)?.keys() {
-            for tracked in [&tracked_p, &tracked_i, &tracked_w] {
-                if overlaps(tracked, path) {
-                    return Err(invalid("Saved untracked and tracked paths overlap").into());
-                }
+        for (path, entry) in validation.tree(root, &u.tree)?.iter() {
+            let in_index = overlaps(&tracked_i, path);
+            // Native stash can copy a staged deletion's untracked replacement
+            // into both W and U. Admit only identical entries at the same
+            // path, with an ordinary file or symlink deleted from the index.
+            if w.encoding == StashEncoding::Native
+                && !in_index
+                && tracked_p
+                    .get(path)
+                    .is_some_and(|base| base.mode != "160000")
+                && tracked_w.get(path) == Some(entry)
+                && entry.mode != "160000"
+            {
+                native_untracked_replacements.insert(path.clone());
+            } else if in_index || overlaps(&tracked_p, path) || overlaps(&tracked_w, path) {
+                return Err(invalid("Saved untracked and tracked paths overlap").into());
             }
         }
     }
@@ -665,6 +678,7 @@ fn decode_with_validation(
         index_oid: w.parents[1].clone(),
         untracked_oid: w.parents.get(2).cloned(),
         encoding: w.encoding,
+        native_untracked_replacements,
     })
 }
 

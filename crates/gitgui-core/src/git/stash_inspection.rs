@@ -5,6 +5,7 @@ use super::{
         invalid, read_git, validate_saved_path, StashError, StashObjects, StashTarget, TreeEntry,
     },
 };
+use std::collections::BTreeSet;
 
 const METADATA_LIMIT: usize = 32 * 1024 * 1024;
 /// Larger saved files receive a bounded explanatory payload rather than partial text.
@@ -127,7 +128,15 @@ fn files(root: &str, objects: &StashObjects) -> Result<Vec<CommitFile>, StashErr
             status: status.into(),
         });
     }
-    for path in objects.untracked.keys() {
+    let displayed_replacements = files
+        .iter()
+        .filter_map(|file| layout.native_untracked_replacements.get(&file.path))
+        .collect::<BTreeSet<_>>();
+    for path in objects
+        .untracked
+        .keys()
+        .filter(|path| !displayed_replacements.contains(path))
+    {
         files.push(CommitFile {
             path: path.clone(),
             original_path: None,

@@ -5,9 +5,17 @@ import type { CommitFileDiff, CommitInfo, GitHunkPreview, RepositorySnapshot } f
 import Harness from "./Component.test-harness.svelte";
 import CommitDetailsPanel from "./CommitDetailsPanel.svelte";
 import CommitFileDiffViewer from "./CommitFileDiffViewer.svelte";
+import { parseDiffInWorker } from "$lib/diff/parser";
 
 vi.mock("@lucide/svelte", () => ({ CalendarDays: () => {}, FilePenLine: () => {}, GitBranch: () => {}, GitCommitHorizontal: () => {}, Minus: () => {}, Pencil: () => {}, Plus: () => {}, UserRound: () => {}, X: () => {} }));
-vi.mock("@pierre/trees", () => ({ FileTree: class { render() {} setOptions() {} setSelectedPaths() {} cleanUp() {} } }));
+vi.mock("@pierre/trees", () => ({ FileTree: class {
+  render() {}
+  resetPaths() {}
+  setGitStatus() {}
+  cleanUp() {}
+  getVisibleCount() { return 0; }
+  getSelectedPaths() { return []; }
+} }));
 vi.mock("$lib/theme/useTheme", () => ({ themeStore: {
   getSnapshot: () => ({ resolvedAppearance: "light" }), subscribe: () => () => {},
 } }));
@@ -63,7 +71,8 @@ describe("detail reads across stable-client session replacement", () => {
     flushSync();
     await vi.waitFor(() => { flushSync(); expect(document.body.textContent).toContain("request_cancelled"); });
     component.update({ environmentGeneration: 2 }); flushSync();
-    await vi.waitFor(() => { flushSync(); expect(document.body.textContent).toContain("This commit does not list file changes"); });
+    const emptyMessage = comparisonWithWorkingTree ? "No differences from the working tree" : "This commit does not list file changes";
+    await vi.waitFor(() => { flushSync(); expect(document.body.textContent).toContain(emptyMessage); });
     expect(read).toHaveBeenCalledTimes(2);
     expect(document.body.textContent).not.toContain("request_cancelled");
   });
@@ -129,5 +138,54 @@ describe("detail reads across stable-client session replacement", () => {
     oldAction.click(); expect(apply).not.toHaveBeenCalled();
     document.querySelector<HTMLButtonElement>('[aria-label="Stage hunk 1"]')!.click();
     expect(apply).toHaveBeenCalledWith(expect.objectContaining({ revision: "replacement-review", repositoryId: "same", hunkIds: [0] }));
+  });
+});
+
+describe("working tree comparison revalidation", () => {
+  it.each([false, true])("reloads only mutable file lists (working-tree comparison: %s)", async (comparisonWithWorkingTree) => {
+    const read = vi.fn().mockResolvedValueOnce({ files: [] })
+      .mockResolvedValue({ files: [{ path: "file.ts", status: "M" }] });
+    component = mount(Harness, { target: document.body, props: { component: CommitDetailsPanel, initialProps: {
+      client: { getCommitFiles: read, getCommitWorkingTreeFiles: read }, repositoryId: "same",
+      snapshot, selectedCommit: commit, selectedFile: null, comparisonWithWorkingTree, onSelectFile() {},
+    } } });
+    flushSync();
+    await settle();
+    expect(read).toHaveBeenCalledOnce();
+
+    component.update({ snapshot: { ...snapshot, status: { ...snapshot.status } } });
+    flushSync();
+    if (comparisonWithWorkingTree) {
+      await vi.waitFor(() => {
+        flushSync();
+        expect(document.querySelector('[aria-label="Changed files summary"]')?.textContent).toContain("1 modified");
+      });
+      expect(read).toHaveBeenCalledTimes(2);
+    } else {
+      expect(read).toHaveBeenCalledOnce();
+    }
+  });
+
+  it("reloads the open comparison diff when Git status letters stay the same", async () => {
+    const first = { ...diff, modifiedContent: "first working tree edit\n" };
+    const second = { ...diff, modifiedContent: "second working tree edit\n" };
+    const read = vi.fn().mockResolvedValueOnce({ diff: first }).mockResolvedValueOnce({ diff: second });
+    component = mount(Harness, { target: document.body, props: { component: CommitFileDiffViewer, initialProps: {
+      client: { serverWelcome: { environment_id: "a" }, getCommitWorkingTreeFileDiff: read },
+      repositoryId: "same", snapshot, diffSource: "commitWorkingTree", selectedCommit: commit,
+      selectedFile: { path: "file.ts", status: "M" }, onClose() {},
+    } } });
+    flushSync();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(parseDiffInWorker).toHaveBeenCalledWith(expect.objectContaining({ modifiedContent: first.modifiedContent }), expect.any(AbortSignal));
+    });
+
+    component.update({ snapshot: { ...snapshot, status: { ...snapshot.status } } });
+    await vi.waitFor(() => {
+      flushSync();
+      expect(parseDiffInWorker).toHaveBeenCalledWith(expect.objectContaining({ modifiedContent: second.modifiedContent }), expect.any(AbortSignal));
+    });
+    expect(read).toHaveBeenCalledTimes(2);
   });
 });

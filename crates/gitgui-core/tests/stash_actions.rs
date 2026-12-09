@@ -872,7 +872,7 @@ fn explicit_index_policy_overrides_stash_configuration() {
         repo.git(&[
             "config",
             "stash.index",
-            if action == "branch" { "false" } else { "true" },
+            if action == "apply" { "true" } else { "false" },
         ]);
         let result = match action {
             "apply" => apply_stash(repo.root(), &target),
@@ -883,10 +883,10 @@ fn explicit_index_policy_overrides_stash_configuration() {
         assert_eq!(result.outcome, Outcome::Success, "{action}: {result:?}");
         assert_eq!(
             repo.git(&["show", ":selected.txt"]),
-            if action == "branch" {
-                "saved staged"
-            } else {
+            if action == "apply" {
                 "A"
+            } else {
+                "saved staged"
             }
         );
         assert_eq!(repo.read("selected.txt"), "saved worktree\n");

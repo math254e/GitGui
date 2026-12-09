@@ -96,7 +96,7 @@
     const currentSnapshot = snapshot;
     const currentClient = client;
     if (currentClient === activeDiffClient && requestKey === activeDiffRequestKey &&
-        (diffSource === "stash" || diffSource === "commit" || diffSource === "commitWorkingTree" || currentSnapshot.status === activeStatusSnapshot)) {
+        (diffSource === "stash" || diffSource === "commit" || currentSnapshot.status === activeStatusSnapshot)) {
       return;
     }
 

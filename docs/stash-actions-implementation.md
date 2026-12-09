@@ -51,8 +51,12 @@ failure; it never discards that receipt because a later operation failed.
 
 ## Restoration and deletion
 
-Apply and Pop invoke `git stash apply --no-index <immutable W>` explicitly,
-overriding `stash.index` on Git versions that support that configuration.
+Native Pop invokes `git stash apply --index <immutable W>` so it restores
+staging before dropping the stash. Apply and selected-unstaged Pop use
+`--no-index`. For a native staged deletion with an untracked replacement
+duplicated in the tracked tree, use `--index` and a temporary commit that
+omits the duplicate. Git can then restore the replacement through its untracked
+checkout, and the original reflog entry remains the target for removal.
 Apply always retains the entry. Pop removes only after successful restoration
 and a fresh selector/OID/layout check. Delete passes only the reviewed exact
 selector to `git stash drop`, after full layout validation and a final identity

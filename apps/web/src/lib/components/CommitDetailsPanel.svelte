@@ -1,6 +1,6 @@
 <script lang="ts">
   import { CalendarDays, FilePenLine, GitBranch, GitCommitHorizontal, Minus, Pencil, Plus, UserRound } from "@lucide/svelte";
-  import { onDestroy } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import CommitFilesTree from "$lib/components/CommitFilesTree.svelte";
   import type { GitGuiClient } from "@gitgui/client-runtime";
   import type { CommitFile, CommitInfo, RepositorySnapshot } from "$lib/types/repository";
@@ -27,19 +27,21 @@
   let activeFilesRequest = 0;
   let lastFilesRequestKey = "";
   let lastFilesClient: GitGuiClient | null = null;
+  let lastFilesStatus: RepositorySnapshot["status"] | null = null;
   let destroyed = false;
 
   let fileStatusCounts = $derived(getFileStatusCounts(commitFiles));
 
   $effect(() => {
     const requestKey = `${environmentGeneration}\0${repositoryId}\0${selectedCommit.hash}\0${comparisonWithWorkingTree}`;
-    if (client === lastFilesClient && requestKey === lastFilesRequestKey) {
-      return;
-    }
+    const status = comparisonWithWorkingTree ? snapshot.status : null;
+    const sameComparison = client === lastFilesClient && requestKey === lastFilesRequestKey;
+    if (sameComparison && status === lastFilesStatus) return;
 
     lastFilesRequestKey = requestKey;
     lastFilesClient = client;
-    void loadFiles(repositoryId, selectedCommit.hash, comparisonWithWorkingTree);
+    lastFilesStatus = status;
+    untrack(() => void loadFiles(repositoryId, selectedCommit.hash, comparisonWithWorkingTree, sameComparison));
   });
 
   onDestroy(() => {
@@ -128,13 +130,13 @@
     return counts;
   }
 
-  async function loadFiles(repositoryId: string, commitHash: string, compareWorkingTree: boolean) {
+  async function loadFiles(repositoryId: string, commitHash: string, compareWorkingTree: boolean, revalidating: boolean) {
     if (destroyed) {
       return;
     }
 
     const request = ++activeFilesRequest;
-    commitFiles = [];
+    if (!revalidating) commitFiles = [];
     filesError = "";
     filesLoading = true;
 
@@ -245,7 +247,7 @@
       </div>
 
       <section class="flex min-h-[220px] flex-1 flex-col">
-        {#if !filesLoading && !filesError && commitFiles.length}
+        {#if !filesError && commitFiles.length}
           <div class="mb-3 flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[var(--app-theme-sidebar-foreground)]" aria-label="Changed files summary">
             {#if fileStatusCounts.modified}
               <span class="inline-flex items-center gap-1.5 whitespace-nowrap" title={`${fileStatusCounts.modified} modified files`}>
@@ -274,7 +276,7 @@
           </div>
         {/if}
 
-        {#if filesLoading}
+        {#if filesLoading && !commitFiles.length}
           <div class="grid min-h-0 flex-1 place-items-center px-3 py-5 text-sm text-[var(--app-theme-text-subtle)]">
             Loading files...
           </div>
@@ -288,7 +290,7 @@
           </div>
         {:else}
           <div class="rounded-lg bg-[var(--app-theme-surface-raised)] px-3 py-3 text-sm text-[var(--app-theme-text-subtle)]">
-            This commit does not list file changes.
+            {comparisonWithWorkingTree ? "No differences from the working tree." : "This commit does not list file changes."}
           </div>
         {/if}
       </section>

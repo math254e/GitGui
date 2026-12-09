@@ -2,7 +2,7 @@
 //! The server must serialize these with its common-repository mutation lock.
 use super::{
     command::{git_command, GitCommand, GitError},
-    stash::{resolve_stash, StashError, StashLayout, StashTarget},
+    stash::{is_oid, resolve_stash, StashEncoding, StashError, StashLayout, StashTarget},
 };
 use std::{
     fs,
@@ -197,7 +197,7 @@ fn ready_for_restore(root: &str) -> Result<(), GitError> {
     Ok(())
 }
 
-/// Ordinary native restoration with explicit --no-index. Retains the stash.
+/// Restore the saved changes and retain the stash.
 pub fn apply_stash(root: &str, target: &StashTarget) -> Result<StashMutationReceipt, StashError> {
     restore_stash(root, target, false)
 }
@@ -217,19 +217,72 @@ fn restore_stash(
     // Refuse changes already visible before starting the mutation as a target error.
     resolve_stash(root, target)?;
     let mut receipt = StashMutationReceipt::retained();
-    restore(root, &layout, false, &mut receipt);
+    // A native Pop consumes the stash, so restore its saved index too. An
+    // unstaged edit can completely reverse a staged edit in the saved worktree.
+    let restore_index = remove && layout.encoding == StashEncoding::Native;
+    restore(root, &layout, restore_index, &mut receipt);
     if receipt.restore == StashRestoreOutcome::Succeeded && remove {
         remove_reviewed(root, target, &mut receipt);
     }
     Ok(receipt)
 }
 
+fn restorable_oid(root: &str, layout: &StashLayout) -> Result<String, GitError> {
+    let directory =
+        tempfile::tempdir().map_err(|_| invalid("Cannot prepare the saved worktree"))?;
+    let index = directory.path().join("index");
+    bytes(root, &["read-tree", &layout.stash_oid], None, Some(&index))?;
+    let mut paths = Vec::new();
+    for path in &layout.native_untracked_replacements {
+        safe_context_path(root, path)?;
+        paths.extend_from_slice(path.as_bytes());
+        paths.push(0);
+    }
+    // Git restores W before checking out U. Remove the duplicate copy from a
+    // private W tree so Git stages the deletion and writes the replacement
+    // exactly once, with its normal non-overwriting untracked checkout.
+    bytes(
+        root,
+        &["update-index", "--force-remove", "-z", "--stdin"],
+        Some(&paths),
+        Some(&index),
+    )?;
+    let tree = bytes(root, &["write-tree"], None, Some(&index))?;
+    let tree = text(&tree)?.trim_end();
+    let untracked = layout
+        .untracked_oid
+        .as_deref()
+        .ok_or_else(|| invalid("Missing saved untracked tree"))?;
+    if !is_oid(tree) || tree.len() != layout.stash_oid.len() {
+        return Err(invalid("Invalid temporary stash tree"));
+    }
+    // The immutable original keeps its reflog position and remains available
+    // on every failure. This temporary commit is never written to a ref.
+    let commit = format!(
+        "tree {tree}\nparent {}\nparent {}\nparent {untracked}\nauthor GitGui <gitgui@localhost> 0 +0000\ncommitter GitGui <gitgui@localhost> 0 +0000\n\nRestore saved untracked replacements\n",
+        layout.baseline_oid, layout.index_oid,
+    );
+    let oid = bytes(
+        root,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        Some(commit.as_bytes()),
+        None,
+    )?;
+    let oid = text(&oid)?.trim_end();
+    if !is_oid(oid) || oid.len() != layout.stash_oid.len() {
+        return Err(invalid("Invalid temporary stash commit"));
+    }
+    Ok(oid.to_owned())
+}
+
 fn restore(root: &str, layout: &StashLayout, index: bool, receipt: &mut StashMutationReceipt) {
-    let result = if index {
-        git(root, &["stash", "apply", "--index", &layout.stash_oid])
+    let result = if layout.native_untracked_replacements.is_empty() {
+        // An explicit flag overrides the repository's stash.index.
+        let mode = if index { "--index" } else { "--no-index" };
+        git(root, &["stash", "apply", mode, &layout.stash_oid])
     } else {
-        // Newer Git honors stash.index; omission would inherit that setting.
-        git(root, &["stash", "apply", "--no-index", &layout.stash_oid])
+        // An untracked replacement requires the saved deletion in the index.
+        restorable_oid(root, layout).and_then(|oid| git(root, &["stash", "apply", "--index", &oid]))
     };
     if result.is_ok() {
         receipt.restore = StashRestoreOutcome::Succeeded;

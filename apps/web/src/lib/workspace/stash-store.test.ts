@@ -41,10 +41,15 @@ function setup(capabilities: string[] = Object.values(stashMethods), externalTab
   const client = {
     serverWelcome: { environment_id: "env-a", capabilities },
     getAmendInfo: vi.fn(async () => ({})),
-    stashApply: vi.fn(), stashPopTarget: vi.fn(), stashDrop: vi.fn(), stashBranch: vi.fn(), stashPushSelected: vi.fn(), stashPop: vi.fn(),
+    stashApply: vi.fn(), stashPopTarget: vi.fn(), stashDrop: vi.fn(), stashBranch: vi.fn(), stashPush: vi.fn(), stashPushSelected: vi.fn(), stashPop: vi.fn(),
     getStashFiles: vi.fn(), getStashFileDiff: vi.fn(),
   };
-  const workspace = { state: state(), refreshRepository: vi.fn(async () => workspace.state), prefetchCommitFiles: vi.fn(async () => {}) };
+  const workspace = {
+    state: state(),
+    refreshRepository: vi.fn(async () => workspace.state),
+    applyMutationSnapshot: vi.fn(async () => workspace.state),
+    prefetchCommitFiles: vi.fn(async () => {}),
+  };
   const runtimeState = { client, workspace, registry: { selectedEnvironmentId: "env-a", entries: [] }, catalogs: {}, environmentWorkspaces: {}, repositoryGroups: [], loading: false, error: "", connection: null, workspaceState: workspace.state };
   const runtime = { isDesktop: false, tabOwnership: externalTabs ? "external" : "legacy", get state() { return runtimeState; },
     getEnvironmentWorkspace: (environmentId: string) => environmentId === "env-a" ? { client, workspace } : null };
@@ -69,6 +74,32 @@ const diagnostic = { code: "stash_incomplete", message: "The stash was retained.
 const mutation = (overrides: Partial<GitStashMutationResult> = {}): GitStashMutationResult => ({ repositoryId: "repo", target: { selector: stash.selector, expectedOid: stash.hash }, outcome: "success", stashState: "removed", restore: "succeeded", branch: null, error: overrides.outcome && overrides.outcome !== "success" ? diagnostic : null, ...overrides });
 
 describe("stash workspace actions", () => {
+  it.each([false, true])("reports the toolbar stash result with remaining changes = %s", async (hasRemainingChanges) => {
+    const { store, internals, client, workspace } = setup(["git.stash.push"]);
+    const { repository, snapshot: previousSnapshot } = workspace.state.repositories.repo;
+    previousSnapshot!.status.changedFiles.push({ path: "tracked.txt", originalPath: null, indexStatus: "M", worktreeStatus: "M" });
+    internals.applyWorkspaceState(workspace.state);
+    flush();
+    expect(store.snapshot?.status.changedFiles).toHaveLength(1);
+    const savedSnapshot = snapshot();
+    if (hasRemainingChanges) {
+      savedSnapshot.status.changedFiles.push({ path: "nested/", originalPath: null, indexStatus: "?", worktreeStatus: "?" });
+    }
+    client.stashPush.mockResolvedValue({ repository, snapshot: savedSnapshot });
+
+    store.openStashDialog();
+    store.submitGitNameDialog();
+
+    await vi.waitFor(() => {
+      const notice = hasRemainingChanges ? notifications.warning : notifications.success;
+      expect(notice.mock.calls[0]?.[0]).toBe(hasRemainingChanges ? "Changes remain after stashing" : "Changes stashed");
+    });
+    expect(store.gitActionPending).toBe(false);
+    expect(client.stashPush).toHaveBeenCalledExactlyOnceWith({ repositoryId: "repo", message: undefined, includeUntracked: true });
+    expect(workspace.applyMutationSnapshot).toHaveBeenCalledExactlyOnceWith("repo", repository, savedSnapshot);
+    expect(hasRemainingChanges ? notifications.success : notifications.warning).not.toHaveBeenCalled();
+  });
+
   it("uses the displayed environment for stash mutation, conflict selection and refresh despite a different global selection", async () => {
     const { store, client, workspace, runtimeState } = setup(Object.values(stashMethods), true);
     const other = { ...workspace, state: state("env-b"), refreshRepository: vi.fn() };

@@ -6,7 +6,7 @@ use super::{
     command::{GitCommand, GitError},
     repository::{classify_content, file_diff, CommitFile, CommitFileDiff, FileContent, StashInfo},
     stash::{
-        invalid, is_oid, parse_commit, read_git, read_git_input, read_stash_metadata,
+        decode_stash, invalid, is_oid, parse_commit, read_git, read_git_input, read_stash_metadata,
         selector_number, stash_info, validate_saved_path, Commit, StashEncoding, StashError,
         StashLayout, StashTarget, TreeEntry,
     },
@@ -49,6 +49,7 @@ fn metadata_layout(oid: &str, w: &Commit, parents: &[Commit]) -> Result<StashLay
         index_oid: w.parents[1].clone(),
         untracked_oid: w.parents.get(2).cloned(),
         encoding: w.encoding,
+        native_untracked_replacements: BTreeSet::new(),
     })
 }
 
@@ -242,8 +243,18 @@ impl StashReadPlan {
                 &["ls-tree", "-r", "-z", "--full-tree", u],
                 METADATA_LIMIT,
             )?;
-            for (path, entry) in parse_untracked(&raw, oid.len())? {
+            let untracked = parse_untracked(&raw, oid.len())?;
+            let replacements = if untracked.keys().any(|path| changes.contains_key(path)) {
+                decode_stash(root, oid)?.native_untracked_replacements
+            } else {
+                BTreeSet::new()
+            };
+            for (path, entry) in untracked {
                 if changes.contains_key(&path) {
+                    if replacements.contains(&path) {
+                        // The tracked diff already displays the same saved bytes.
+                        continue;
+                    }
                     return Err(invalid("Saved untracked and changed tracked paths overlap").into());
                 }
                 files.push(CommitFile {

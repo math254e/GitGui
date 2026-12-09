@@ -649,6 +649,23 @@ fn malformed_untracked_parent_and_overlap_are_refused() {
 }
 
 #[test]
+fn native_replacement_with_different_saved_payloads_is_refused() {
+    let repo = Repo::new("sha1");
+    let i_tree = repo.tree(&[("unrelated.txt", b"original\n")]);
+    let i = repo.commit(&i_tree, &[&repo.head], None, "index without deleted file");
+    let w_tree = repo.tree(&[
+        ("selected.txt", b"tracked payload\n"),
+        ("unrelated.txt", b"original\n"),
+    ]);
+    let u_tree = repo.tree(&[("selected.txt", b"different untracked payload\n")]);
+    let u = repo.commit(&u_tree, &[], None, "untracked");
+    let w = repo.commit(&w_tree, &[&repo.head, &i, &u], None, "ambiguous stash");
+    let target = repo.store(&w, "ambiguous stash");
+    assert!(resolve_stash(repo.root(), &target).is_err());
+    assert!(list_stash_files(repo.root(), &target).is_err());
+}
+
+#[test]
 fn staged_deletion_then_selected_untracked_same_path_is_only_an_untracked_addition() {
     let repo = Repo::new("sha1");
     let p_tree = repo.tree(&[("unrelated.txt", b"original\n")]);

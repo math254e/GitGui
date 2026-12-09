@@ -2,7 +2,7 @@ use super::command::{git_command, GitCommand, GitError};
 use super::graph::{build_commit_graph, sort_commits};
 pub use super::graph::{CommitGraph, GraphCommit, GraphEdge, GraphEdgeType};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
@@ -350,21 +350,113 @@ pub fn load_commit_working_tree_files(
     commit_hash: &str,
 ) -> Result<Vec<CommitFile>, GitError> {
     let root = Path::new(repo_root);
-    let output = GitCommand::run(
-        &["diff", "--name-status", "--find-renames", commit_hash, "--"],
-        Some(root),
+    let output = GitCommand::run_strict(
+        &[
+            "diff",
+            "--name-status",
+            "-z",
+            "--find-renames",
+            commit_hash,
+            "--",
+        ],
+        root,
     )?;
-    let mut files: Vec<CommitFile> = output.lines().filter_map(parse_commit_file).collect();
-    // `git diff <commit>` omits untracked paths, though they are part of the
-    // visible working directory. Include them as additions for this view.
-    for changed in repository_status(root)?.changed_files {
-        if changed.index_status == "?" && !files.iter().any(|file| file.path == changed.path) {
-            files.push(CommitFile {
-                path: changed.path,
-                original_path: None,
-                status: "A".into(),
-            });
+    let mut files = parse_comparison_files(&output)?;
+    let untracked = GitCommand::run_strict(
+        &["ls-files", "--others", "--exclude-standard", "-z", "--"],
+        root,
+    )?;
+    let mut untracked: BTreeSet<&str> = untracked
+        .split_terminator('\0')
+        .filter(|path| !path.ends_with('/'))
+        .collect();
+
+    // Git uses the index to discover paths. A staged removal or rename can
+    // leave an untracked file at the old path, which still exists on disk.
+    let mut restored = HashSet::new();
+    files.retain_mut(|file| {
+        if file.status == "D" && untracked.remove(file.path.as_str()) {
+            restored.insert(file.path.clone());
+            return false;
         }
+        if file.status.starts_with('R') {
+            if let Some(path) = &file.original_path {
+                if untracked.remove(path.as_str()) {
+                    restored.insert(path.clone());
+                    file.original_path = None;
+                    file.status = "A".into();
+                }
+            }
+        }
+        true
+    });
+    if !restored.is_empty() {
+        // Compare these paths using the selected commit's index entries so Git
+        // can check both content and mode, including unchanged replacements.
+        // Use a private index so the comparison cannot modify staging.
+        let temporary = tempfile::tempdir().map_err(content_error)?;
+        let index = temporary.path().join("index");
+        GitCommand::run_with_index(
+            &["-c", "core.splitIndex=false", "read-tree", commit_hash],
+            root,
+            &index,
+        )?;
+        let output = GitCommand::run_with_index(
+            &[
+                "diff",
+                "--name-status",
+                "-z",
+                "--no-renames",
+                commit_hash,
+                "--",
+            ],
+            root,
+            &index,
+        )?;
+        files.extend(
+            parse_comparison_files(&output)?
+                .into_iter()
+                .filter(|file| restored.contains(&file.path)),
+        );
+    }
+
+    let listed: HashSet<_> = files.iter().map(|file| file.path.as_str()).collect();
+    let added: Vec<_> = untracked
+        .into_iter()
+        .filter(|path| !listed.contains(path))
+        .map(|path| CommitFile {
+            path: path.into(),
+            original_path: None,
+            status: "A".into(),
+        })
+        .collect();
+    files.extend(added);
+    Ok(files)
+}
+
+fn parse_comparison_files(output: &str) -> Result<Vec<CommitFile>, GitError> {
+    let mut fields = output.split_terminator('\0');
+    let mut files = Vec::new();
+    let missing_path = || content_error("Git returned an incomplete comparison path");
+    while let Some(status) = fields.next() {
+        let first = fields
+            .next()
+            .filter(|path| !path.is_empty())
+            .ok_or_else(missing_path)?;
+        let (path, original_path) = if status.starts_with(['R', 'C']) {
+            let second = fields
+                .next()
+                .filter(|path| !path.is_empty())
+                .ok_or_else(missing_path)?;
+            (second, Some(first.into()))
+        } else {
+            (first, None)
+        };
+        files.push(CommitFile {
+            path: path.into(),
+            original_path,
+            status: status.into(),
+        });
     }
     Ok(files)
 }
@@ -382,11 +474,19 @@ pub fn load_commit_working_tree_file_diff(
     } else {
         load_file_at_revision(root, commit_hash, original_path)?
     };
-    let modified_content = if file.status.starts_with('D') {
+    let mut modified_content = if file.status.starts_with('D') {
         FileContent::Text(String::new())
     } else {
+        super::working_tree::safe_path(root, &file.path)?;
         load_file_from_working_tree(root, &file.path)?
     };
+    if !file.status.starts_with('A') {
+        if let (FileContent::Text(_), FileContent::Text(worktree)) =
+            (&original_content, &mut modified_content)
+        {
+            normalize_comparison_line_endings(root, &file.path, worktree);
+        }
+    }
     file_diff(
         if file.status.starts_with('A') {
             None
@@ -397,6 +497,32 @@ pub fn load_commit_working_tree_file_diff(
         original_content,
         modified_content,
     )
+}
+
+fn normalize_comparison_line_endings(root: &Path, path: &str, worktree: &mut String) {
+    if !worktree.contains("\r\n") {
+        return;
+    }
+    // The commit blob already uses Git's stored representation. Normalize the
+    // captured worktree text only when Git confirms that CRLF conversion alone
+    // produces the content it would store for this path.
+    let Ok(repo_hash) = GitCommand::run_with_stdin(
+        &["hash-object", "--path", path, "--stdin"],
+        Some(root),
+        worktree.as_bytes(),
+    ) else {
+        return;
+    };
+    let normalized = worktree.replace("\r\n", "\n");
+    if GitCommand::run_with_stdin(
+        &["hash-object", "--no-filters", "--stdin"],
+        Some(root),
+        normalized.as_bytes(),
+    )
+    .is_ok_and(|hash| hash == repo_hash)
+    {
+        *worktree = normalized;
+    }
 }
 
 pub fn load_commit_file_diff(
@@ -1851,5 +1977,137 @@ mod tests {
             load_commit_working_tree_file_diff(root.to_str().unwrap(), &base, added).unwrap();
         assert_eq!(diff.original_content, "");
         assert_eq!(diff.modified_content, "untracked\n");
+    }
+
+    #[test]
+    fn commit_to_working_tree_comparison_preserves_paths_and_checks_files_removed_from_index() {
+        let repository = new_test_repository();
+        let root = repository.0.as_path();
+        run_test_git(root, &["init", "-q", "-b", "main"]);
+        run_test_git(root, &["config", "user.email", "test@example.com"]);
+        run_test_git(root, &["config", "user.name", "GitGui Test"]);
+        run_test_git(root, &["config", "core.quotePath", "true"]);
+        for path in [
+            "café file.txt",
+            "restored.txt",
+            "unchanged.txt",
+            "deleted.txt",
+            "old café.txt",
+            "old copy.txt",
+        ] {
+            std::fs::write(root.join(path), format!("original {path}\n")).unwrap();
+        }
+        std::fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
+        run_test_git(root, &["add", "."]);
+        run_test_git(root, &["commit", "-qm", "base"]);
+        let base = run_test_git(root, &["rev-parse", "HEAD"]);
+        let base = base.trim();
+        run_test_git(root, &["rm", "--cached", "restored.txt", "unchanged.txt"]);
+        run_test_git(root, &["mv", "old café.txt", "new café.txt"]);
+        run_test_git(root, &["mv", "old copy.txt", "new copy.txt"]);
+        std::fs::write(root.join("old copy.txt"), "original old copy.txt\n").unwrap();
+        std::fs::write(root.join("restored.txt"), "still on disk\n").unwrap();
+        std::fs::write(root.join("café file.txt"), "updated\n").unwrap();
+        std::fs::write(root.join("new naïve.txt"), "untracked\n").unwrap();
+        std::fs::write(root.join("ignored.txt"), "ignored\n").unwrap();
+        std::fs::remove_file(root.join("deleted.txt")).unwrap();
+        let index = std::fs::read(root.join(".git/index")).unwrap();
+
+        let root_path = root.to_str().unwrap();
+        let files = load_commit_working_tree_files(root_path, base).unwrap();
+        let changes: BTreeSet<_> = files
+            .iter()
+            .map(|file| {
+                (
+                    file.path.as_str(),
+                    file.status.as_str(),
+                    file.original_path.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            changes,
+            BTreeSet::from([
+                ("café file.txt", "M", None),
+                ("deleted.txt", "D", None),
+                ("new café.txt", "R100", Some("old café.txt")),
+                ("new copy.txt", "A", None),
+                ("new naïve.txt", "A", None),
+                ("restored.txt", "M", None),
+            ])
+        );
+        for (path, original, modified) in [
+            ("café file.txt", "original café file.txt\n", "updated\n"),
+            (
+                "new café.txt",
+                "original old café.txt\n",
+                "original old café.txt\n",
+            ),
+            ("restored.txt", "original restored.txt\n", "still on disk\n"),
+        ] {
+            let file = files.iter().find(|file| file.path == path).unwrap();
+            let diff = load_commit_working_tree_file_diff(root_path, base, file).unwrap();
+            assert_eq!(diff.original_content, original);
+            assert_eq!(diff.modified_content, modified);
+        }
+        assert_eq!(std::fs::read(root.join(".git/index")).unwrap(), index);
+    }
+
+    #[test]
+    fn commit_to_working_tree_patch_respects_git_line_ending_conversion() {
+        let repository = new_test_repository();
+        let root = repository.0.as_path();
+        run_test_git(root, &["init", "-q", "-b", "main"]);
+        run_test_git(root, &["config", "user.email", "test@example.com"]);
+        run_test_git(root, &["config", "user.name", "GitGui Test"]);
+        run_test_git(root, &["config", "core.autocrlf", "true"]);
+        fs::write(
+            root.join(".gitattributes"),
+            ".gitattributes text eol=lf\ncheckout.txt text eol=crlf\nliteral.txt -text\n",
+        )
+        .unwrap();
+        let original = "first context\nsecond context\ncommit line\nfourth context\nlast context\n";
+        let edited = original.replace("commit line", "worktree line");
+        let edited_crlf = edited.replace('\n', "\r\n");
+        let paths = ["checkout.txt", "autocrlf.txt", "literal.txt"];
+        for path in paths {
+            fs::write(root.join(path), original).unwrap();
+        }
+        run_test_git(root, &["add", "."]);
+        run_test_git(root, &["commit", "-qm", "base"]);
+        let base = run_test_git(root, &["rev-parse", "HEAD"]);
+        let base = base.trim();
+        for path in paths {
+            fs::write(root.join(path), &edited_crlf).unwrap();
+        }
+
+        let root_path = root.to_str().unwrap();
+        let files = load_commit_working_tree_files(root_path, base).unwrap();
+        for path in paths {
+            let file = files.iter().find(|file| file.path == path).unwrap();
+            let diff = load_commit_working_tree_file_diff(root_path, base, file).unwrap();
+            let patch = diff.patch.unwrap();
+            let native = run_test_git(root, &["diff", "--no-color", base, "--", path]);
+            let (_, hunks) = patch.split_once("\n@@ ").unwrap();
+            let (_, native_hunks) = native.split_once("\n@@ ").unwrap();
+            assert_eq!(hunks, native_hunks, "{path}");
+            assert_eq!(diff.original_content, original);
+            if path == "literal.txt" {
+                assert_eq!(diff.modified_content, edited_crlf);
+            } else {
+                assert_eq!(diff.modified_content, edited);
+                assert_eq!(
+                    hunks.lines().skip(1).collect::<Vec<_>>(),
+                    [
+                        " first context",
+                        " second context",
+                        "-commit line",
+                        "+worktree line",
+                        " fourth context",
+                        " last context",
+                    ]
+                );
+            }
+        }
     }
 }

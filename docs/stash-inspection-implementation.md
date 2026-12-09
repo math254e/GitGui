@@ -235,13 +235,12 @@ directories with distinct children (or no children) are rejected too. Gitlinks
 may reference objects in another repository and
 therefore need not resolve locally.
 
-Untracked paths must be disjoint from all tracked snapshot entries (`P`, `I`,
-and `W`), including directory/file prefix collisions. Duplicate or overlapping
-entries inside one tree are refused. This deliberately follows the design's
-strict disjoint-layout rule; native entries with an untracked path overlapping
-an entry in any tracked snapshot are also refused, rather than selecting an
-ambiguous payload. The selected staged-deletion/untracked-replacement layout
-works because its path is removed from `P`, `I`, and `W` and exists only in `U`.
+Untracked paths must be disjoint from tracked snapshot entries (`P`, `I`, and
+`W`), including directory/file prefix collisions. Native Git can duplicate an
+untracked replacement in `W` and `U` after a staged deletion. Validate that
+the exact path exists in `P`, is absent from `I`, and has the same object ID
+and mode in `W` and `U`. Foreground and background inspection each display
+that payload once. The selected replacement layout stores it only in `U`.
 
 Inspection compares `P -> W` using rename-aware, NUL-delimited Git tree metadata
 and adds `U` paths as additions. It never compares custom `H -> P` as a saved

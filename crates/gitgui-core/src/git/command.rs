@@ -23,22 +23,32 @@ pub struct GitCommand;
 
 impl GitCommand {
     pub fn run(args: &[&str], cwd: Option<&Path>) -> Result<String, GitError> {
-        Self::run_command(args, cwd, None, false, false, false)
+        Self::run_command(git_command(), args, cwd, None, false, false, false)
     }
 
     /// `diff --no-index` uses exit code 1 for a successfully produced diff.
     pub fn run_diff(args: &[&str], cwd: &Path) -> Result<String, GitError> {
-        Self::run_command(args, Some(cwd), None, true, true, false)
+        Self::run_command(git_command(), args, Some(cwd), None, true, true, false)
     }
 
     /// Reads whose output identifies paths must never replace invalid UTF-8.
     pub fn run_strict(args: &[&str], cwd: &Path) -> Result<String, GitError> {
-        Self::run_command(args, Some(cwd), None, false, true, false)
+        Self::run_command(git_command(), args, Some(cwd), None, false, true, false)
+    }
+
+    pub(super) fn run_with_index(
+        args: &[&str],
+        cwd: &Path,
+        index: &Path,
+    ) -> Result<String, GitError> {
+        let mut command = git_command();
+        command.env("GIT_INDEX_FILE", index);
+        Self::run_command(command, args, Some(cwd), None, false, true, false)
     }
 
     /// Integration commands must never open an editor in the server process.
     pub fn run_integration(args: &[&str], cwd: &Path) -> Result<String, GitError> {
-        Self::run_command(args, Some(cwd), None, false, false, true)
+        Self::run_command(git_command(), args, Some(cwd), None, false, false, true)
     }
 
     pub fn run_owned(args: &[String], cwd: Option<&Path>) -> Result<String, GitError> {
@@ -51,10 +61,11 @@ impl GitCommand {
         cwd: Option<&Path>,
         stdin: &[u8],
     ) -> Result<String, GitError> {
-        Self::run_command(args, cwd, Some(stdin), false, false, false)
+        Self::run_command(git_command(), args, cwd, Some(stdin), false, false, false)
     }
 
     fn run_command(
+        mut command: Command,
         args: &[&str],
         cwd: Option<&Path>,
         stdin: Option<&[u8]>,
@@ -63,7 +74,6 @@ impl GitCommand {
         integration: bool,
     ) -> Result<String, GitError> {
         let started = Instant::now();
-        let mut command = git_command();
         if integration {
             command.env("GIT_EDITOR", "true");
             command.env("GIT_SEQUENCE_EDITOR", "false");

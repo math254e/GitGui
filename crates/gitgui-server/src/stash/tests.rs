@@ -777,6 +777,194 @@ async fn legacy_stash_defaults_include_untracked_and_keep_snapshot_result_shapes
     }
 }
 
+#[tokio::test]
+async fn toolbar_stash_removes_and_restores_changes_and_reports_remaining_paths() {
+    for with_nested_repo in [false, true] {
+        let fixture = repository();
+        let root = fixture.path();
+        for path in ["staged.txt", "mixed.txt", "reversed.txt"] {
+            fs::write(root.join(path), "base\n").unwrap();
+        }
+        git(root, &["add", "staged.txt", "mixed.txt", "reversed.txt"]);
+        git(root, &["commit", "-m", "Add stash fixtures"]);
+
+        fs::write(root.join("staged.txt"), "staged\n").unwrap();
+        fs::write(root.join("mixed.txt"), "mixed index\n").unwrap();
+        fs::write(root.join("reversed.txt"), "saved staged version\n").unwrap();
+        git(root, &["add", "staged.txt", "mixed.txt", "reversed.txt"]);
+        fs::write(root.join("reversed.txt"), "base\n").unwrap();
+        fs::write(root.join("mixed.txt"), "mixed worktree\n").unwrap();
+        fs::write(root.join("untracked file.txt"), "untracked\n").unwrap();
+        fs::write(root.join(".git/info/exclude"), "ignored.txt\n").unwrap();
+        fs::write(root.join("ignored.txt"), "ignored\n").unwrap();
+        if with_nested_repo {
+            let nested = root.join("nested");
+            fs::create_dir(&nested).unwrap();
+            git(&nested, &["init"]);
+            fs::write(nested.join("file.txt"), "nested content\n").unwrap();
+        }
+        let original_status = git(root, &["status", "--porcelain", "-uall"]);
+
+        let state = state(root);
+        let id = state.repositories.read().await[0].summary.id.clone();
+        let (mut client, _, server) = socket(state, vec![SCOPE_REPOSITORY_OPERATE.into()]).await;
+        send(
+            &mut client,
+            "stash-all",
+            METHOD_GIT_STASH_PUSH,
+            json!({"repositoryId":id,"message":"Toolbar stash","includeUntracked":true}),
+        )
+        .await;
+        let saved = response(&mut client, "stash-all").await;
+        assert_eq!(saved["ok"], true, "{saved}");
+        let snapshot = &saved["result"]["snapshot"];
+        assert_eq!(snapshot["stashes"].as_array().unwrap().len(), 1);
+        let remaining = snapshot["status"]["changedFiles"].as_array().unwrap();
+        assert_eq!(remaining.len(), usize::from(with_nested_repo));
+        if with_nested_repo {
+            assert_eq!(remaining[0]["path"], "nested/");
+            assert_eq!(
+                fs::read_to_string(root.join("nested/file.txt")).unwrap(),
+                "nested content\n"
+            );
+        }
+        assert_eq!(
+            git(root, &["status", "--porcelain", "-uall"]),
+            if with_nested_repo { "?? nested/" } else { "" },
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("ignored.txt")).unwrap(),
+            "ignored\n"
+        );
+        assert!(!root.join("untracked file.txt").exists());
+        assert_eq!(git(root, &["show", "stash@{0}^2:mixed.txt"]), "mixed index");
+        assert_eq!(
+            git(root, &["show", "stash@{0}:mixed.txt"]),
+            "mixed worktree"
+        );
+
+        send(
+            &mut client,
+            "pop-all",
+            METHOD_GIT_STASH_POP_TARGET,
+            json!({"repositoryId":id, "target":target(root, 0)}),
+        )
+        .await;
+        let popped = success(response(&mut client, "pop-all").await);
+        assert_eq!(popped["outcome"], "success", "{popped}");
+        assert_eq!(popped["stashState"], "removed");
+        assert!(git(root, &["stash", "list"]).is_empty());
+        assert_eq!(
+            git(root, &["status", "--porcelain", "-uall"]),
+            original_status
+        );
+        assert_eq!(git(root, &["show", ":staged.txt"]), "staged");
+        assert_eq!(git(root, &["show", ":mixed.txt"]), "mixed index");
+        assert_eq!(
+            git(root, &["show", ":reversed.txt"]),
+            "saved staged version"
+        );
+        for (path, contents) in [
+            ("file.txt", "after\n"),
+            ("staged.txt", "staged\n"),
+            ("mixed.txt", "mixed worktree\n"),
+            ("reversed.txt", "base\n"),
+            ("untracked file.txt", "untracked\n"),
+        ] {
+            assert_eq!(fs::read_to_string(root.join(path)).unwrap(), contents);
+        }
+        client.close(None).await.unwrap();
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn toolbar_stash_restores_a_staged_deletion_with_an_untracked_replacement() {
+    for collide in [false, true] {
+        let fixture = repository();
+        let root = fixture.path();
+        let file = root.join("file.txt");
+        git(root, &["rm", "-f", "--", "file.txt"]);
+        fs::write(&file, "saved untracked replacement\n").unwrap();
+        let original_status = git(root, &["status", "--porcelain", "-uall"]);
+
+        let state = state(root);
+        let id = state.repositories.read().await[0].summary.id.clone();
+        let saved = call(&state, METHOD_GIT_STASH_PUSH, json!({"repositoryId":id})).await;
+        assert_eq!(saved["ok"], true, "{saved}");
+        let snapshot = &saved["result"]["snapshot"];
+        assert_eq!(snapshot["status"]["changedFiles"], json!([]));
+        assert_eq!(snapshot["stashes"].as_array().unwrap().len(), 1);
+        assert!(git(root, &["status", "--porcelain", "-uall"]).is_empty());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "before\n");
+        assert_eq!(
+            git(root, &["show", "stash@{0}^3:file.txt"]),
+            "saved untracked replacement"
+        );
+
+        let reviewed = target(root, 0);
+        let params = json!({"repositoryId":id, "target":reviewed});
+        let files = success(call(&state, METHOD_GIT_STASH_FILES, params.clone()).await);
+        assert_eq!(files["files"].as_array().unwrap().len(), 1);
+        assert_eq!(files["files"][0]["path"], "file.txt");
+        let configured_root = state.repositories.read().await[0].operation_path.clone();
+        let exact_target = StashTarget {
+            selector: reviewed["selector"].as_str().unwrap().into(),
+            expected_oid: reviewed["expectedOid"].as_str().unwrap().into(),
+        };
+        assert_eq!(
+            state
+                .stash_cache
+                .validate_cached(&configured_root, &exact_target)
+                .unwrap(),
+            gitgui_core::git::stash_inspection_cache::StashValidation::Verified,
+            "background validation must keep the entry visible after refresh"
+        );
+        let diff = success(
+            call(
+                &state,
+                METHOD_GIT_STASH_FILE_DIFF,
+                json!({"repositoryId":id, "target":reviewed, "filePath":"file.txt"}),
+            )
+            .await,
+        );
+        assert_eq!(
+            diff["diff"]["modifiedContent"],
+            "saved untracked replacement\n"
+        );
+        if collide {
+            git(root, &["rm", "--", "file.txt"]);
+            fs::write(&file, "local untracked replacement\n").unwrap();
+            let failed = success(call(&state, METHOD_GIT_STASH_POP_TARGET, params.clone()).await);
+            assert_eq!(failed["restore"], "failed", "{failed}");
+            assert_eq!(failed["stashState"], "retained");
+            assert_eq!(target(root, 0), reviewed);
+            assert_eq!(
+                fs::read_to_string(&file).unwrap(),
+                "local untracked replacement\n"
+            );
+            assert_eq!(
+                git(root, &["status", "--porcelain", "-uall"]),
+                original_status
+            );
+            fs::remove_file(&file).unwrap();
+        }
+        let popped = success(call(&state, METHOD_GIT_STASH_POP_TARGET, params).await);
+        assert_eq!(popped["restore"], "succeeded", "{popped}");
+        assert_eq!(popped["stashState"], "removed");
+        assert!(git(root, &["stash", "list"]).is_empty());
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "saved untracked replacement\n"
+        );
+        assert_eq!(
+            git(root, &["status", "--porcelain", "-uall"]),
+            original_status
+        );
+        assert!(git(root, &["ls-files", "--", "file.txt"]).is_empty());
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn utf8_tabs_newlines_backslashes_and_colons_round_trip_literally() {

@@ -27,6 +27,7 @@ import type {
   GitApplyHunksParams,
   GitDiscardFile,
   GitDiscardResult,
+  GitStashPushResult,
   GitWorktreeRemoveResult,
   RepositorySummary,
   GitTagDetails,
@@ -2486,13 +2487,22 @@ export class WorkspaceStore {
     this.requestGitAction({
       kind: "stash",
       label: "Stashing",
-      successMessage: "Changes stashed",
       action: (repositoryId) =>
         client.stashPush({
           repositoryId,
           message: name || undefined,
           includeUntracked: true,
         }),
+      onSucceeded: (result) => {
+        const { snapshot } = result as GitStashPushResult;
+        if (snapshot.status.changedFiles.length) {
+          toast.warning("Changes remain after stashing", {
+            description: "Review Working Tree for remaining changes and Stashes for saved changes.",
+          });
+        } else {
+          toast.success("Changes stashed");
+        }
+      },
     });
   }
 

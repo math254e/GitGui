@@ -251,8 +251,10 @@ commit is not original HEAD. `StashInfo.baseHash` continues to mean original
 HEAD; `indexHash` continues to mean `W^2`. No wire metadata or selection field
 is needed: the server resolves this layout from the reviewed immutable `W`
 OID. Inspect `P -> W`, and combine `empty tree -> U` for untracked files.
-Keep untracked paths disjoint from tracked snapshot entries; reject malformed
-overlaps rather than silently choosing one payload. A selected untracked-only
+Keep untracked paths disjoint from tracked snapshot entries. The native
+exception is an exact-path staged deletion where Git recorded the same
+untracked replacement in both `W` and `U`. Require matching mode and object ID
+and no saved index entry at or overlapping that path. A selected untracked-only
 snapshot may have `tree(P) = tree(H) = tree(I) = tree(W)` plus `U`.
 
 The shared reader must inspect raw commit headers, never message text or the
@@ -283,12 +285,14 @@ selected `H -> I` staged delta while preserving the selected `I -> worktree`
 unstaged delta; overlapping/conflicting cleanup must retain the saved stash and
 report `partial`, never discard work. Cleanup correctness remains downstream.
 
-Apply and Pop pass the reviewed `W` to native stash restoration. Git uses
-`tree(P)` as the three-way base and `tree(W)` as the tracked payload, plus `U`.
-There is no separate `H -> P` replay. A changed destination can conflict or
-already contain the change, as with ordinary Git stashes; native success is
-the restoration result, not a promise to recreate the original index on any
-destination. Pop removes only after successful restoration and target recheck.
+Apply and Pop use native stash restoration with `tree(P)` as the three-way base,
+`tree(W)` as the tracked payload, and `U` as the untracked payload. Pop of a
+native entry restores the saved index. Apply and Pop of a selected-unstaged
+entry use the destination's index context. For a native same-path replacement,
+remove the verified duplicate from a temporary `W` tree and apply with the
+saved index so Git checks out the untracked replacement once. The original
+stash stays available on failure. Pop removes it only after successful
+restoration and target recheck.
 
 For `HEAD=A, index=B, worktree=A`, this format saves `P=B, I=B, W=A` on the
 selected path. Inspection shows `B -> A` even though `H -> W` is empty. Cleanup
@@ -334,8 +338,8 @@ and leaves that synthetic commit as branch HEAD; it does not implement GitGui's
 original-HEAD branch semantics. GitGui must not delegate this case to native
 `stash branch`. Likewise, native Apply at clean original `H=A` can report
 "already applied" with index/worktree both `A`; it does not restore the `B`
-index context. This is ordinary merge behavior, so GitGui Apply/Pop retains
-that meaning while the explicit branch action restores context as described.
+index context. Apply and Pop retain that meaning for this encoding, while
+the explicit branch action restores the saved context.
 
 The local installed Git manual (`git-stash.html`, Discussion and branch
 sections, Git `2.49.0.windows.1`) defines the native first-parent baseline and
@@ -352,6 +356,9 @@ wire methods, request shapes, result snapshots, and defaults (`includeUntracked`
 defaults to true). The new selected push is a separate method, so an older server
 cannot ignore a selection field and accidentally stash everything. Likewise, an
 older server cannot ignore a reviewed target and pop its current latest entry.
+Toolbar Stash includes staged, unstaged, and untracked files. Git leaves ignored
+files and embedded repositories in place. If Git still reports changes after
+the operation, GitGui shows a warning and uses the returned repository snapshot.
 Toolbar Pop uses a newly captured latest target with `stashPopTarget`
 when supported. The legacy call remains available for compatibility; do not use it
 as an automatic fallback for targeted operations. No protocol-version bump is
