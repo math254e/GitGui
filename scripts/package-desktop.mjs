@@ -42,7 +42,9 @@ async function main() {
     await rm(join(root, directory), { recursive: true, force: true });
   }
   run(process.execPath, [join(root, "scripts/prepare-gitgui-server.mjs"), "--release"]);
-  run(process.execPath, [process.env.npm_execpath, "run", "build"]);
+  // Keep the workspace feature set and reuse the server's release-profile dependencies.
+  run("cargo", ["run", "--locked", "--release", "--bin", "generate-typescript"]);
+  run(process.execPath, [process.env.npm_execpath, "run", "build", "-w", "@gitgui/web"]);
   run(process.execPath, [process.env.npm_execpath, "run", "desktop:build"]);
 
   const temporary = await mkdtemp(join(tmpdir(), "gitgui-desktop-stage-"));

@@ -38,16 +38,33 @@ const metadataWrite = (directory, platform, metadata) => writeFile(join(director
 test("new stable tags publish after validation and both platform builds", async () => {
   const workflow = yaml.load(await readFile(new URL("../.github/workflows/desktop-release.yml", import.meta.url), "utf8"));
   assert.deepEqual(workflow.on, { push: { tags: ["v[0-9]+.[0-9]+.[0-9]+"] } });
-  assert.match(workflow.jobs.validate.if, /github\.event_name == 'push'/);
-  assert.match(workflow.jobs.validate.if, /github\.ref_type == 'tag'/);
-  assert.match(workflow.jobs.validate.if, /github\.event\.created == true/);
-  assert.match(workflow.jobs.validate.if, /github\.event\.deleted == false/);
-  assert.match(workflow.jobs.validate.if, /github\.event\.forced == false/);
+  const { validate, build, publish } = workflow.jobs;
+  assert.match(validate.if, /github\.event_name == 'push'/);
+  assert.match(validate.if, /github\.ref_type == 'tag'/);
+  assert.match(validate.if, /github\.event\.created == true/);
+  assert.match(validate.if, /github\.event\.deleted == false/);
+  assert.match(validate.if, /github\.event\.forced == false/);
+  assert.equal(build.needs, undefined);
+  assert.equal(build.if, validate.if);
+  const versionStep = validate.steps.find((step) => step.id === "version");
+  assert.match(versionStep.run, /releaseTagVersion/);
+  for (const job of [validate, build]) {
+    assert.equal(job.permissions, undefined);
+    const align = job.steps.findIndex((step) => step.id === "version");
+    const install = job.steps.findIndex((step) => step.run?.startsWith("npm ci"));
+    assert.ok(align >= 0 && align < install);
+    assert.deepEqual(job.steps[align], versionStep);
+  }
+  const packageStep = build.steps.find((step) => step.run?.includes("npm run electron:package"));
+  assert.equal(packageStep.env.RELEASE_VERSION, "${{ steps.version.outputs.version }}");
+  assert.equal(validate.outputs.version, "${{ steps.version.outputs.version }}");
+  assert.equal(publish.env.RELEASE_VERSION, "${{ needs.validate.outputs.version }}");
+  assert.equal(publish.steps.at(-2).run, 'npm run release:validate -- release-assets "$RELEASE_VERSION" all');
   assert.deepEqual(workflow.permissions, { contents: "read" });
-  assert.equal(workflow.jobs.publish.if, "${{ github.repository == 'math254e/GitGui' }}");
-  assert.deepEqual(workflow.jobs.publish.permissions, { contents: "write" });
-  assert.deepEqual(workflow.jobs.publish.needs, ["validate", "build"]);
-  assert.deepEqual(workflow.jobs.build.strategy.matrix.include.map((entry) => entry.platform), ["win", "linux"]);
+  assert.equal(publish.if, "${{ github.repository == 'math254e/GitGui' }}");
+  assert.deepEqual(publish.permissions, { contents: "write" });
+  assert.deepEqual(publish.needs, ["validate", "build"]);
+  assert.deepEqual(build.strategy.matrix.include.map((entry) => entry.platform), ["win", "linux"]);
   for (const job of Object.values(workflow.jobs)) {
     const checkout = job.steps.find((step) => step.uses?.startsWith("actions/checkout@"));
     assert.equal(checkout.with.ref, "${{ github.sha }}");

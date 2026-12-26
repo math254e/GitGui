@@ -63,8 +63,11 @@ It does not commit or tag anything. It plans changes before writing and rejects
 missing lock entries. Review the local version diff when using it outside CI.
 
 Packaging always builds the release Rust server, generates protocol contracts,
-builds the production web app, and compiles SSH and Electron. It never reuses a
-debug server or skips compilation. It stages production Node dependencies as real
+builds the production web app, and compiles SSH and Electron. It runs the contract
+generator with `cargo run --locked --release --bin generate-typescript` from the
+workspace root so it can reuse the server's compiled dependencies. Ordinary
+`npm run build` and `npm run check` still use the debug generator.
+Packaging stages production Node dependencies as real
 directories outside the workspace so npm workspace symlinks cannot omit
 `@gitgui/ssh` or `@gitgui/contracts`. Installed dependency versions must match the
 npm lock. Resource inputs use absolute paths because electron-builder resolves
@@ -116,11 +119,27 @@ also rejects leading zeroes and versions outside the Windows component limit.
 Every job checks out the triggering commit, and the version comes from that tag.
 Push this workflow and a new stable version tag to activate the build.
 
-The workflow runs type checks and tests, aligns versions only in the runner's
-working copy, builds on both target OSes, smoke-tests the packaged payloads,
-validates update metadata and blockmaps, and retains the final files as Actions
-artifacts for 14 days.
-No source version commits or npm publications occur.
+Validation and both platform builds start in parallel. Each read-only job checks
+the push event against the ref and aligns versions in its own checkout before
+installing dependencies. Validation runs type checks, the full test suite and a
+final version and lock check. Each build smoke-tests its packaged payload and
+validates update metadata and blockmaps before uploading the already compressed
+files without extra compression. Actions retains these artifacts for 14 days.
+If validation fails, builds can still consume runner time and produce Actions
+artifacts, but publication stays blocked. No source version commits or npm
+publications occur.
+
+The workflow skips the development Electron binary during installation.
+Electron-builder obtains the runtime for the package. The publication job only
+installs locked root dependencies with install scripts disabled. Its validator
+uses the builder's YAML and hashing libraries.
+
+GitHub [isolates caches by tag](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache).
+Across [v0.1.9](https://github.com/math254e/GitGui/actions/runs/45710032336)
+through [v0.1.12](https://github.com/math254e/GitGui/actions/runs/51961042338),
+all eight platform Rust cache restores missed. Only the later Linux jobs reused
+the same tag's npm cache. The parallel workflow skips saving and restoring these
+caches. Revisit this if a default-branch workflow starts warming them.
 
 Desktop tests compile their SSH workspace dependency through the desktop
 package's `pretest` hook, including when invoked by the root `npm test`. This
