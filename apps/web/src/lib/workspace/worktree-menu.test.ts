@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { CommitRef, WorktreeInfo } from "$lib/types/repository";
+import type { CommitRef, WorktreeInfo } from "@gitgui/contracts";
 import { branchMenuItems } from "./branch-menu";
 import { worktreeMenuItems } from "./worktree-menu";
 
@@ -17,12 +17,12 @@ describe("branch and worktree removal menus", () => {
   });
   it("offers integration for local, remote and linked-worktree branches while blocking the current branch", () => {
     const base = { canRename: true, canDelete: true, checkedOut: false, canIntegrate: true };
-    for (const ref of [branch, { ...branch, name: "refs/remotes/origin/issue/2", refType: "remoteBranch" as const }]) {
-      const items = branchMenuItems(ref, base);
-      expect(items.filter((item) => item.id.startsWith("merge:") || item.id.startsWith("rebase:")).every((item) => !item.disabled)).toBe(true);
+    const remote: CommitRef = { ...branch, name: "refs/remotes/origin/issue/2", refType: "remoteBranch" };
+    for (const [ref, settings] of [[branch, base], [remote, base], [branch, { ...base, worktree }]] as const) {
+      const items = branchMenuItems(ref, settings);
+      expect(items.filter((item) => item.id.startsWith("merge:") || item.id.startsWith("rebase:"))
+        .map((item) => [item.id, !item.disabled])).toEqual([[`merge:${ref.name}`, true], [`rebase:${ref.name}`, true]]);
     }
-    const linked = branchMenuItems(branch, { ...base, worktree });
-    expect(linked.some((item) => item.id === `merge:${branch.name}` && !item.disabled)).toBe(true);
     const current = branchMenuItems(branch, { ...base, isCurrent: true });
     expect(current.some((item) => item.id.startsWith("merge:") || item.id.startsWith("rebase:"))).toBe(false);
   });
@@ -70,10 +70,16 @@ describe("branch and worktree removal menus", () => {
   });
 
   it("protects the main and currently open worktrees and older servers", () => {
-    for (const target of [{ ...worktree, isMain: true }, { ...worktree, current: true }, { ...worktree, isMain: undefined }]) {
-      expect(worktreeMenuItems(target, options).filter((item) => item.id.startsWith("remove")).every((item) => item.disabled)).toBe(true);
+    for (const [target, permissions] of [
+      [{ ...worktree, isMain: true }, options],
+      [{ ...worktree, current: true }, options],
+      [{ ...worktree, isMain: undefined }, options],
+      [worktree, { ...options, canRemove: false }],
+    ] as const) {
+      expect(worktreeMenuItems(target, permissions).filter((item) => item.id.startsWith("remove"))).toMatchObject([
+        { id: "remove-worktree", disabled: true }, { id: "remove-worktree-branch", disabled: true },
+      ]);
     }
-    expect(worktreeMenuItems(worktree, { ...options, canRemove: false }).filter((item) => item.id.startsWith("remove")).every((item) => item.disabled)).toBe(true);
   });
 
   it("offers only worktree removal for a detached checkout", () => {

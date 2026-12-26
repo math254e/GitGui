@@ -6,8 +6,14 @@
  *
  * Divergences from upstream:
  * - GitGui checks its fixed protocol and descriptor routes instead of T3 orchestration.
- * - Route checks are forked in one Effect.gen block for TypeScript inference.
- * - Provisional SSH acquisition finalizers span the RPC handshake; onReady
+ * - Route checks stay private and are forked together for TypeScript inference.
+ *   Preflight uses the current credential source. A catalog with no permitted
+ *   routes blocks until its configuration changes.
+ * - Both route passes share the incompatibility stop and report blocked
+ *   interactive routes to the supervisor before trying alternatives.
+ * - Deadlines apply per route. Desktop bounds SSH preparation and claim
+ *   independently of the socket and RPC readiness deadlines.
+ * - Provisional SSH acquisition finalizers span the RPC handshake. onReady
  *   claims ownership only after the session is responsive.
  */
 import * as Context from "effect/Context";
@@ -24,7 +30,7 @@ import type {
   ConnectionAttemptStage,
   PreparedConnection,
 } from "./model.ts";
-import { ConnectionTransientError } from "./model.ts";
+import { ConnectionBlockedError, ConnectionTransientError } from "./model.ts";
 import * as ConnectionResolver from "./resolver.ts";
 import {
   connectionRoutes,
@@ -53,6 +59,10 @@ export interface EnvironmentConnectionLease {
 export type RouteCheck = "answered" | "silent" | "unchecked";
 
 const ROUTE_CHECK_TIMEOUT_MS = 2_500;
+const SETUP_TIMEOUT = "15 seconds";
+const SYNCHRONIZATION_TIMEOUT = "75 seconds";
+
+type ReportBlockedRoute = (route: ConnectionRoute, error: ConnectionBlockedError) => void;
 
 export class ConnectionDriver extends Context.Service<
   ConnectionDriver,
@@ -60,11 +70,8 @@ export class ConnectionDriver extends Context.Service<
     readonly connect: (
       entry: ConnectionCatalogEntry,
       reportProgress: (progress: ConnectionDriverProgress) => Effect.Effect<void>,
+      reportBlocked: ReportBlockedRoute,
     ) => Effect.Effect<EnvironmentConnectionLease, ConnectionAttemptError, Scope.Scope>;
-    readonly checkRoute: (
-      entry: ConnectionCatalogEntry,
-      route: ConnectionRoute,
-    ) => Effect.Effect<RouteCheck>;
     readonly preflight: (
       entry: ConnectionCatalogEntry,
       route: ConnectionRoute,
@@ -78,6 +85,7 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
   connectRoute: (
     route: ConnectionRoute,
   ) => Effect.Effect<EnvironmentConnectionLease, ConnectionAttemptError, R | Scope.Scope>,
+  reportBlocked: ReportBlockedRoute,
 ) {
   const routes = usableRoutes(entry);
   // The route checks are forked in one block: a `yield*` inside a conditional
@@ -98,8 +106,14 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
       Effect.result,
     );
     if (result._tag === "Failure") {
-      if (result.failure._tag === "ConnectionTransientError") transient ??= result.failure;
-      else blocked ??= result.failure;
+      // An incompatible server is the same server on every route.
+      if (result.failure.reason === "unsupported") return yield* result.failure;
+      if (result.failure._tag === "ConnectionTransientError") {
+        transient ??= result.failure;
+      } else {
+        reportBlocked(route, result.failure);
+        blocked ??= result.failure;
+      }
     }
     return result;
   });
@@ -112,20 +126,18 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
     }
     const result = yield* attempt(route);
     if (result._tag === "Success") return result.success;
-    // An incompatible server is the same server on every route.
-    if (result.failure.reason === "unsupported") return yield* result.failure;
   }
   for (const route of silent) {
     const result = yield* attempt(route);
     if (result._tag === "Success") return result.success;
-    if (result.failure.reason === "unsupported") return yield* result.failure;
   }
   return yield* (
     transient ??
       blocked ??
-      new ConnectionTransientError({
-        reason: "endpoint-unavailable",
-        detail: `${entry.target.label} did not answer on any saved route.`,
+      // No route was eligible to use the current pairing.
+      new ConnectionBlockedError({
+        reason: "configuration",
+        detail: `No saved route can safely use the credential for ${entry.target.label}. Add or pair a route again.`,
       })
   );
 });
@@ -159,12 +171,25 @@ export const make = Effect.gen(function* () {
   const connect = Effect.fn("ConnectionDriver.connect")(function* (
     entry: ConnectionCatalogEntry,
     reportProgress: (progress: ConnectionDriverProgress) => Effect.Effect<void>,
+    reportBlocked: ReportBlockedRoute,
   ) {
     const target = entry.target;
     yield* Effect.annotateCurrentSpan({
       "connection.environment.id": target.environmentId,
       "connection.target.kind": target._tag,
       "connection.route.count": connectionRoutes(entry).length,
+    });
+    const timeout = () =>
+      Effect.fail(
+        new ConnectionTransientError({
+          reason: "timeout",
+          detail: `${target.label} did not respond during connection setup.`,
+        }),
+      );
+    const open = Effect.fnUntraced(function* (prepared: PreparedConnection) {
+      yield* reportProgress({ stage: "opening", prepared });
+      const session = yield* sessions.connect(prepared);
+      return { prepared, session };
     });
     yield* reportProgress({ stage: "preparing" });
     return yield* connectOverRoutes(
@@ -174,24 +199,36 @@ export const make = Effect.gen(function* () {
         route,
       ): Effect.fn.Return<EnvironmentConnectionLease, ConnectionAttemptError, Scope.Scope> {
         let ready = false;
-        const prepared = yield* Effect.uninterruptibleMask((restore) =>
-          restore(resolver.prepare(routeEntry(entry, route))).pipe(Effect.tap((acquired) =>
-            Effect.addFinalizer(() => ready ? Effect.void : (acquired.onFailure ?? Effect.void)),
-          )),
+        const prepare = Effect.uninterruptibleMask((restore) =>
+          restore(resolver.prepare(routeEntry(entry, route))).pipe(
+            Effect.tap((acquired) =>
+              Effect.addFinalizer(() => ready ? Effect.void : (acquired.onFailure ?? Effect.void)),
+            ),
+          ),
         );
-        yield* reportProgress({ stage: "opening", prepared });
-        const session = yield* sessions.connect(prepared);
+        // A saved SSH acquisition can wait for native trust and password prompts.
+        // Only start its setup clock once the forwarded endpoint is available.
+        const opening =
+          route.target._tag === "SshConnectionTarget"
+            ? open(yield* prepare)
+            : prepare.pipe(Effect.flatMap(open));
+        const { prepared, session } = yield* opening.pipe(
+          Effect.timeoutOrElse({ duration: SETUP_TIMEOUT, orElse: timeout }),
+        );
         yield* reportProgress({ stage: "synchronizing", prepared });
-        yield* session.ready;
+        yield* session.ready.pipe(
+          Effect.timeoutOrElse({ duration: SYNCHRONIZATION_TIMEOUT, orElse: timeout }),
+        );
         if (prepared.onReady !== undefined) yield* prepared.onReady;
         ready = true;
         return { prepared, session } satisfies EnvironmentConnectionLease;
       }),
+      reportBlocked,
     );
   });
 
   const preflight = (entry: ConnectionCatalogEntry, route: ConnectionRoute) =>
-    (sendsTokenInClear(connectionRoutes(entry), route)
+    (sendsTokenInClear(connectionRoutes(entry), route, undefined, entry.credentialSourceId)
       ? Effect.succeed("silent" as const)
       : checkRoute(entry, route)
     ).pipe(
@@ -206,7 +243,7 @@ export const make = Effect.gen(function* () {
       Effect.withSpan("ConnectionDriver.preflight"),
     );
 
-  return ConnectionDriver.of({ connect, checkRoute, preflight });
+  return ConnectionDriver.of({ connect, preflight });
 });
 
 export const layer = Layer.effect(ConnectionDriver, make);

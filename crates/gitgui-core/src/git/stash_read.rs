@@ -3,134 +3,46 @@
 //! Strict whole-layout validation remains in `stash` for mutations and background
 //! verification. A file list must not first walk every unchanged saved tree/blob.
 use super::{
-    command::{GitCommand, GitError},
-    repository::{classify_content, file_diff, CommitFile, CommitFileDiff, FileContent, StashInfo},
+    command::GitError,
+    repository::{file_diff, CommitFile, CommitFileDiff, FileContent, StashInfo},
     stash::{
-        decode_stash, invalid, is_oid, parse_commit, read_git, read_git_input, read_stash_metadata,
-        selector_number, stash_info, validate_saved_path, Commit, StashEncoding, StashError,
-        StashLayout, StashTarget, TreeEntry,
+        invalid, is_oid, metadata_layout, parse_commit, read_git, read_git_input,
+        read_stash_listing, read_stash_metadata, reflog_records, stash_info, tree_record,
+        validate_saved_path, Commit, StashEncoding, StashError, StashLayout, StashTarget,
+        TreeEntry, COMMIT_LIMIT, METADATA_LIMIT, TREE_DEPTH_LIMIT,
     },
-    stash_inspection::STASH_CONTENT_LIMIT,
+    stash_inspection::saved_content,
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
-
-const METADATA_LIMIT: usize = 32 * 1024 * 1024;
-const COMMIT_LIMIT: usize = 1024 * 1024;
-
-fn metadata_layout(oid: &str, w: &Commit, parents: &[Commit]) -> Result<StashLayout, GitError> {
-    if !(2..=3).contains(&w.parents.len()) || parents.len() != w.parents.len() {
-        return Err(invalid("Stash must have two or three ordered parents"));
-    }
-    let (p, i) = (&parents[0], &parents[1]);
-    if i.parents != [w.parents[0].clone()] || i.encoding != StashEncoding::Native {
-        return Err(invalid("Invalid saved index parent"));
-    }
-    let original_head_oid = if w.encoding == StashEncoding::SelectedUnstagedV1 {
-        if p.parents.len() != 1 || p.tree != i.tree || p.encoding != StashEncoding::Native {
-            return Err(invalid("Invalid selected-unstaged baseline"));
-        }
-        p.parents[0].clone()
-    } else {
-        w.parents[0].clone()
-    };
-    if parents
-        .get(2)
-        .is_some_and(|u| !u.parents.is_empty() || u.encoding != StashEncoding::Native)
-    {
-        return Err(invalid("Invalid untracked stash parent"));
-    }
-    Ok(StashLayout {
-        stash_oid: oid.to_ascii_lowercase(),
-        original_head_oid,
-        baseline_oid: w.parents[0].clone(),
-        index_oid: w.parents[1].clone(),
-        untracked_oid: w.parents.get(2).cloned(),
-        encoding: w.encoding,
-        native_untracked_replacements: BTreeSet::new(),
-    })
-}
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Repository display metadata is read in bounded commit batches. Saved trees
 /// are verified later; opening a repository must not audit every stash's blobs.
 pub fn list_stashes_for_display(root: &str) -> Result<Vec<(StashInfo, StashLayout)>, GitError> {
-    match GitCommand::run(
-        &[
-            "--no-replace-objects",
-            "show-ref",
-            "--verify",
-            "--quiet",
-            "refs/stash",
-        ],
-        Some(Path::new(root)),
-    ) {
-        Ok(_) => {}
-        Err(error) if error.status == Some(1) => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    }
-    let raw = read_git(
-        root,
-        &[
-            "reflog",
-            "show",
-            "-z",
-            "--format=%gD%x00%H%x00%gs",
-            "refs/stash",
-        ],
-        METADATA_LIMIT,
-    )?;
-    let mut fields = nul_fields(&raw).map_err(|error| match error {
-        StashError::Invalid(error) => error,
-        _ => invalid("Invalid stash listing"),
-    })?;
+    let raw = read_stash_listing(root)?;
     let mut entries = Vec::new();
-    while let Some(selector) = fields.next() {
-        let selector = std::str::from_utf8(selector)
-            .ok()
-            .and_then(|selector| selector.strip_prefix("refs/"))
-            .filter(|selector| selector_number(selector).is_some())
-            .ok_or_else(|| invalid("Invalid stash reflog selector"))?;
-        let oid = fields
-            .next()
-            .ok_or_else(|| invalid("Missing stash reflog object ID"))?;
-        let subject = fields
-            .next()
-            .ok_or_else(|| invalid("Missing stash reflog subject"))?;
-        if oid.len() + subject.len() + 2 > COMMIT_LIMIT {
-            continue;
+    for record in reflog_records(nul_fields(&raw)?) {
+        let record = record?;
+        if !is_oid(record.oid) {
+            return Err(invalid("Invalid stash reflog object ID"));
         }
-        let oid = std::str::from_utf8(oid)
-            .ok()
-            .filter(|oid| is_oid(oid))
-            .ok_or_else(|| invalid("Invalid stash reflog object ID"))?;
-        entries.push((
-            StashTarget {
-                selector: selector.into(),
-                expected_oid: oid.to_ascii_lowercase(),
-            },
-            subject,
-        ));
+        entries.push(record);
     }
     let mut objects = BTreeMap::new();
     read_commits_into(
         root,
-        entries
-            .iter()
-            .map(|(target, _)| target.expected_oid.clone()),
+        entries.iter().map(|record| record.oid.to_owned()),
         &mut objects,
-    )?;
+    );
     let parents = objects
         .values()
         .filter(|w| (2..=3).contains(&w.parents.len()))
         .flat_map(|w| w.parents.iter().cloned())
         .collect::<BTreeSet<_>>();
-    read_commits_into(root, parents.into_iter(), &mut objects)?;
+    read_commits_into(root, parents.into_iter(), &mut objects);
     let heads = entries
         .iter()
-        .filter_map(|(target, _)| {
-            let w = objects.get(&target.expected_oid)?;
+        .filter_map(|record| {
+            let w = objects.get(record.oid)?;
             if w.encoding != StashEncoding::SelectedUnstagedV1 {
                 return None;
             }
@@ -138,23 +50,26 @@ pub fn list_stashes_for_display(root: &str) -> Result<Vec<(StashInfo, StashLayou
             (p.parents.len() == 1).then(|| p.parents[0].clone())
         })
         .collect::<BTreeSet<_>>();
-    read_commits_into(root, heads.into_iter(), &mut objects)?;
+    read_commits_into(root, heads.into_iter(), &mut objects);
     let mut stashes = Vec::new();
-    for (target, subject) in entries {
-        let Some(w) = objects.get(&target.expected_oid) else {
+    for record in entries {
+        let Some(w) = objects.get(record.oid) else {
             continue;
         };
         let Some(parents) = w
             .parents
             .iter()
-            .map(|oid| objects.get(oid).cloned())
+            .map(|oid| objects.get(oid))
             .collect::<Option<Vec<_>>>()
         else {
             continue;
         };
-        if let Ok(layout) = metadata_layout(&target.expected_oid, w, &parents) {
+        if let Ok(layout) = metadata_layout(record.oid, w, &parents) {
             if objects.contains_key(&layout.original_head_oid) {
-                stashes.push((stash_info(&target, &layout, w.timestamp, subject), layout));
+                stashes.push((
+                    stash_info(record.selector, &layout, w.timestamp, record.subject),
+                    layout,
+                ));
             }
         }
     }
@@ -165,7 +80,7 @@ fn read_commits_into(
     root: &str,
     oids: impl Iterator<Item = String>,
     objects: &mut BTreeMap<String, Commit>,
-) -> Result<(), GitError> {
+) {
     let missing = oids
         .filter(|oid| !objects.contains_key(oid))
         .collect::<BTreeSet<_>>()
@@ -187,7 +102,6 @@ fn read_commits_into(
             }
         }
     }
-    Ok(())
 }
 
 struct Change {
@@ -243,20 +157,28 @@ impl StashReadPlan {
                 &["ls-tree", "-r", "-z", "--full-tree", u],
                 METADATA_LIMIT,
             )?;
-            let untracked = parse_untracked(&raw, oid.len())?;
-            let replacements = if untracked.keys().any(|path| changes.contains_key(path)) {
-                decode_stash(root, oid)?.native_untracked_replacements
-            } else {
-                BTreeSet::new()
-            };
-            for (path, entry) in untracked {
-                if changes.contains_key(&path) {
-                    if replacements.contains(&path) {
-                        // The tracked diff already displays the same saved bytes.
-                        continue;
-                    }
+            let mut untracked = parse_untracked(&raw, oid.len())?;
+            let mut replacements = Vec::new();
+            for file in &files {
+                let Some(entry) = untracked.remove(&file.path) else {
+                    continue;
+                };
+                // The raw comparison supplies P and W at this exact path,
+                // except that a rename or copy's old side names another path.
+                let change = &changes[&file.path];
+                if file.original_path.is_some()
+                    || !layout.matches_native_replacement(
+                        change.before.as_ref(),
+                        change.after.as_ref(),
+                        &entry,
+                    )
+                {
                     return Err(invalid("Saved untracked and changed tracked paths overlap").into());
                 }
+                replacements.push(file.path.as_str());
+            }
+            check_replacement_index(root, &parents[1].tree, &replacements)?;
+            for (path, entry) in untracked {
                 files.push(CommitFile {
                     path: path.clone(),
                     original_path: None,
@@ -408,7 +330,7 @@ fn entry(mode: &str, oid: &str, oid_len: usize) -> Result<Option<TreeEntry>, Sta
     }))
 }
 
-fn nul_fields(raw: &[u8]) -> Result<impl Iterator<Item = &[u8]>, StashError> {
+fn nul_fields(raw: &[u8]) -> Result<impl Iterator<Item = &[u8]>, GitError> {
     let raw = if raw.is_empty() {
         raw
     } else {
@@ -493,29 +415,67 @@ fn parse_changes(
     Ok((files, changes))
 }
 
+// A literal, recursive lookup detects a file at or below each requested path.
+// Git omits file ancestors for a deeper pathspec, so probe those prefixes
+// separately, grouped by depth to avoid recursively listing unrelated siblings.
+fn check_replacement_index(root: &str, tree: &str, paths: &[&str]) -> Result<(), GitError> {
+    let mut paths = paths.iter().copied().peekable();
+    while let Some(first) = paths.next() {
+        // Bound path arguments even on Windows, allowing room for quoting.
+        let mut bytes = first.len() + 1;
+        let mut batch = vec![first];
+        while let Some(path) = paths.next_if(|path| bytes + path.len() < 12 * 1024) {
+            bytes += path.len() + 1;
+            batch.push(path);
+        }
+        let mut ancestors = Vec::<BTreeSet<&str>>::new();
+        for path in &batch {
+            for (depth, (end, _)) in path.match_indices('/').enumerate() {
+                if depth + 1 >= TREE_DEPTH_LIMIT {
+                    return Err(invalid("Saved tree exceeds inspection depth limit"));
+                }
+                if ancestors.len() == depth {
+                    ancestors.push(BTreeSet::new());
+                }
+                ancestors[depth].insert(&path[..end]);
+            }
+        }
+        let mut args = vec!["--literal-pathspecs", "ls-tree", "-z", "--full-tree"];
+        let fixed = args.len();
+        for level in ancestors {
+            args.extend([tree, "--"]);
+            args.extend(level);
+            let raw = read_git(root, &args, METADATA_LIMIT)?;
+            for record in nul_fields(&raw)? {
+                let (_, _, kind, _) = tree_record(record, tree.len())?;
+                if kind != "tree" {
+                    return Err(invalid("Saved untracked and index paths overlap"));
+                }
+            }
+            args.truncate(fixed);
+        }
+        args.extend(["-r", tree, "--"]);
+        args.extend(batch);
+        if !read_git(root, &args, METADATA_LIMIT)?.is_empty() {
+            return Err(invalid("Saved untracked and index paths overlap"));
+        }
+    }
+    Ok(())
+}
+
 fn parse_untracked(raw: &[u8], oid_len: usize) -> Result<BTreeMap<String, TreeEntry>, StashError> {
     let mut entries = BTreeMap::new();
     for record in nul_fields(raw)? {
-        let tab = record
-            .iter()
-            .position(|byte| *byte == b'\t')
-            .ok_or_else(|| invalid("Malformed saved untracked entry"))?;
-        let header = std::str::from_utf8(&record[..tab])
-            .map_err(|_| invalid("Invalid saved untracked header"))?;
-        let columns = header.split(' ').collect::<Vec<_>>();
-        if columns.len() != 3
-            || columns[1]
-                != if columns[0] == "160000" {
-                    "commit"
-                } else {
-                    "blob"
-                }
-        {
+        let (path, mode, kind, oid) = tree_record(record, oid_len)?;
+        validate_saved_path(path)?;
+        if kind == "tree" || oid.bytes().all(|b| b == b'0') {
             return Err(invalid("Invalid saved untracked object type").into());
         }
-        let entry = entry(columns[0], columns[2], oid_len)?
-            .ok_or_else(|| invalid("Missing saved untracked object"))?;
-        if entries.insert(path(&record[tab + 1..])?, entry).is_some() {
+        let entry = TreeEntry {
+            mode: mode.into(),
+            oid: oid.into(),
+        };
+        if entries.insert(path.into(), entry).is_some() {
             return Err(invalid("Duplicate saved untracked path").into());
         }
     }
@@ -526,42 +486,13 @@ fn content(root: &str, entry: Option<&TreeEntry>) -> Result<FileContent, StashEr
     let Some(entry) = entry else {
         return Ok(FileContent::Text(String::new()));
     };
-    if entry.mode == "160000" {
-        return Ok(FileContent::Missing(
-            "Submodule content cannot be displayed.".into(),
-        ));
-    }
-    // Literal type/size in one query: never peel a malformed tag into a blob.
-    let raw = read_git_input(
-        root,
-        &[
-            "cat-file",
-            "--batch-check=%(objectname) %(objecttype) %(objectsize)",
-        ],
-        256,
-        Some(format!("{}\n", entry.oid).as_bytes()),
-    )?;
-    let header = std::str::from_utf8(&raw).map_err(|_| invalid("Invalid saved blob metadata"))?;
-    let fields = header.trim_end_matches('\n').split(' ').collect::<Vec<_>>();
-    if fields.len() != 3 || fields[0] != entry.oid || fields[1] != "blob" {
-        return Err(invalid("Expected literal saved blob object").into());
-    }
-    let size = fields[2]
-        .parse::<u64>()
-        .map_err(|_| invalid("Invalid saved blob size"))?;
-    if size > STASH_CONTENT_LIMIT as u64 {
-        return Ok(FileContent::Missing(format!(
-            "Saved file exceeds the {} MiB inspection limit.",
-            STASH_CONTENT_LIMIT / 1024 / 1024
-        )));
-    }
-    Ok(classify_content(read_git(
-        root,
-        &["cat-file", "blob", &entry.oid],
-        STASH_CONTENT_LIMIT,
-    )?))
+    saved_content(root, entry)
 }
 
 #[cfg(test)]
 #[path = "../../tests/support/stash_read.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "stash_replacement_tests.rs"]
+mod replacement_tests;

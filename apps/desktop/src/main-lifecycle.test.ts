@@ -1,16 +1,17 @@
 // Real Electron service/Effect manager through trusted IPC, with host/forward
 // boundaries replaced. Carries the prior quit/update/prompt failure matrix.
 import { randomUUID } from "node:crypto";
-import { EventEmitter } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import type { DesktopSshEnvironment } from "./ssh/DesktopSshEnvironment.js";
 import type { SshEnvironmentManagerOptions } from "@gitgui/ssh";
 import type { EnvironmentDescriptor, SshHostResponse } from "@gitgui/contracts";
+import type { DesktopBridge } from "@gitgui/contracts/desktop";
 
 const environmentId = "11111111-1111-4111-8111-111111111111";
 const instanceId = "22222222-2222-4222-8222-222222222222";
@@ -23,6 +24,7 @@ const fixture = vi.hoisted(() => ({
   closeSsh: vi.fn(async () => {}), reopenSsh: vi.fn(async () => {}), disposeUpdates: vi.fn(), quit: vi.fn(),
   primaryInstance: true, ready: vi.fn(async () => {}), loadWindow: vi.fn(async () => {}), showErrorBox: vi.fn(),
   handlers: new Map<string, (...args: any[]) => any>(), windows: [] as any[], showMessageBox: vi.fn(),
+  bridge: undefined as unknown as DesktopBridge,
   dependencies: undefined as SshEnvironmentManagerOptions["dependencies"], pendingReadiness: false,
   manualStop: false, stopGate: undefined as unknown as Deferred.Deferred<void>,
   authKind: undefined as "password" | "trust" | undefined,
@@ -32,13 +34,22 @@ const fixture = vi.hoisted(() => ({
 
 vi.mock("electron", async () => {
   const { EventEmitter } = await import("node:events");
+  const ipcMain = Object.assign(new EventEmitter(), { handle: (channel: string, handler: (...args: any[]) => any) => fixture.handlers.set(channel, handler) });
+  const ipcRenderer = Object.assign(new EventEmitter(), {
+    send: (channel: string, ...args: unknown[]) => ipcMain.emit(channel, event(), ...args),
+  });
   class Window extends EventEmitter {
     constructor(..._args: unknown[]) { super(); fixture.windows.push(this); }
     destroyed = false;
     static getAllWindows() { return []; }
-    webContents = Object.assign(new EventEmitter(), { id: fixture.windows.length + 1, mainFrame: { url: "gitgui://app/" }, send: vi.fn(), setWindowOpenHandler: vi.fn() });
+    webContents = Object.assign(new EventEmitter(), {
+      id: fixture.windows.length + 1, mainFrame: { url: "gitgui://app/" },
+      send: vi.fn((channel: string, ...args: unknown[]) => ipcRenderer.emit(channel, {}, ...args)),
+      setWindowOpenHandler: vi.fn(), isLoadingMainFrame: vi.fn(() => false),
+    });
     loadURL = fixture.loadWindow;
     show() {} focus() {}
+    isMinimized() { return false; }
     isDestroyed() { return this.destroyed; }
     destroy() { this.destroyed = true; this.emit("closed"); }
   }
@@ -47,7 +58,8 @@ vi.mock("electron", async () => {
       whenReady: fixture.ready, getPath: () => fixture.directory, getVersion: () => "1.1.0", isPackaged: false }),
     autoUpdater: new EventEmitter(), BrowserWindow: Window, dialog: { showMessageBox: fixture.showMessageBox, showErrorBox: fixture.showErrorBox }, net: {},
     protocol: { registerSchemesAsPrivileged: vi.fn(), handle: vi.fn() },
-    ipcMain: Object.assign(new EventEmitter(), { handle: (channel: string, handler: (...args: any[]) => any) => fixture.handlers.set(channel, handler) }),
+    ipcMain, ipcRenderer,
+    contextBridge: { exposeInMainWorld: (_key: string, bridge: DesktopBridge) => { fixture.bridge = bridge; } },
   };
 });
 vi.mock("./ssh/DesktopSshEnvironment.js", async importOriginal => {
@@ -74,16 +86,38 @@ vi.mock("./updates/desktop-updates.js", () => ({ DesktopUpdates: class {
   dispose = fixture.disposeUpdates;
 } }));
 
+async function importMain() {
+  const electron = await import("electron");
+  electron.app.removeAllListeners();
+  electron.autoUpdater.removeAllListeners();
+  electron.ipcMain.removeAllListeners();
+  electron.ipcRenderer.removeAllListeners();
+  await import("./main.js");
+  return electron;
+}
+
 async function loadMain() {
   const { DesktopSshEnvironment } = await import("./ssh/DesktopSshEnvironment.js");
   fixture.closeSsh = vi.spyOn(DesktopSshEnvironment.prototype, "close");
   fixture.reopenSsh = vi.spyOn(DesktopSshEnvironment.prototype, "reopen");
-  const electron = await import("electron");
-  (electron.app as unknown as EventEmitter).removeAllListeners();
-  (electron.autoUpdater as unknown as EventEmitter).removeAllListeners();
-  await import("./main.js");
+  const electron = await importMain();
   await vi.waitFor(() => expect(fixture.handlers.has("desktop:ssh:ensure")).toBe(true));
   return electron;
+}
+
+// Vitest does not transform .cts here. Load the CommonJS preload with only
+// the mocked Electron bridge available, as in a fresh sandboxed document.
+async function loadPreload() {
+  const electron = await import("electron");
+  const ts = await import("typescript");
+  const source = await readFile(new URL("./preload.cts", import.meta.url), "utf8");
+  const { outputText } = ts.transpileModule(source, {
+    fileName: "preload.cts", compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+  });
+  runInNewContext(outputText, { exports: {}, require(name: string) {
+    if (name !== "electron") throw new Error("Unexpected preload dependency");
+    return electron;
+  } });
 }
 beforeEach(async () => {
   vi.resetModules(); vi.clearAllMocks();
@@ -128,19 +162,16 @@ function event() { const sender = fixture.windows[0].webContents; return { sende
 function ensureSsh(host = "fixture-host") {
   return fixture.handlers.get("desktop:ssh:ensure")!(event(), { kind: "ssh", host }, { operationId: randomUUID() });
 }
-const deferred = () => { let resolve!: () => void; const promise = new Promise<void>(done => { resolve = done; }); return { promise, resolve }; };
 
 describe("Electron startup failures", () => {
   it("cancels readiness as soon as the launcher requests quit, before native before-quit fires", async () => {
-    const readiness = deferred(); fixture.ready.mockReturnValueOnce(readiness.promise);
+    const readiness = Promise.withResolvers<void>(); fixture.ready.mockReturnValueOnce(readiness.promise);
     const previousSend = Object.getOwnPropertyDescriptor(process, "send");
     Object.defineProperty(process, "send", { configurable: true, value: vi.fn() });
     vi.stubEnv("GITGUI_DESKTOP_DEV_LAUNCHER", "1");
     const previousMessages = new Set(process.listeners("message"));
     try {
-      const electron = await import("electron");
-      electron.app.removeAllListeners(); electron.autoUpdater.removeAllListeners();
-      await import("./main.js");
+      await importMain();
       // Do not dispatch fixture data through Vitest's own worker IPC listener.
       const launcherMessages = process.listeners("message").filter(listener => !previousMessages.has(listener));
       expect(launcherMessages).toHaveLength(1);
@@ -156,10 +187,8 @@ describe("Electron startup failures", () => {
   });
 
   it("does not initialize services after quit while readiness was pending", async () => {
-    const readiness = deferred(); fixture.ready.mockReturnValueOnce(readiness.promise);
-    const electron = await import("electron");
-    electron.app.removeAllListeners(); electron.autoUpdater.removeAllListeners();
-    await import("./main.js");
+    const readiness = Promise.withResolvers<void>(); fixture.ready.mockReturnValueOnce(readiness.promise);
+    const electron = await importMain();
     electron.app.emit("before-quit", { preventDefault: vi.fn() });
     await vi.waitFor(() => expect(fixture.quit).toHaveBeenCalledOnce());
     readiness.resolve(); await readiness.promise;
@@ -168,9 +197,7 @@ describe("Electron startup failures", () => {
 
   it("quits a secondary instance before readiness, IPC, services or windows initialize", async () => {
     fixture.primaryInstance = false;
-    const electron = await import("electron");
-    electron.app.removeAllListeners(); electron.autoUpdater.removeAllListeners();
-    await import("./main.js");
+    const electron = await importMain();
     expect(fixture.quit).toHaveBeenCalledOnce();
     expect(fixture.ready).not.toHaveBeenCalled();
     expect(fixture.windows).toEqual([]); expect(fixture.handlers.size).toBe(0);
@@ -192,9 +219,7 @@ describe("Electron startup failures", () => {
   it("still quits if presenting the startup failure dialog throws", async () => {
     fixture.ready.mockRejectedValueOnce(new Error("Electron readiness failed"));
     fixture.showErrorBox.mockImplementationOnce(() => { throw new Error("dialog unavailable"); });
-    const electron = await import("electron");
-    electron.app.removeAllListeners(); electron.autoUpdater.removeAllListeners();
-    await import("./main.js");
+    await importMain();
     await vi.waitFor(() => expect(fixture.quit).toHaveBeenCalledOnce());
     expect(fixture.windows).toEqual([]); expect(fixture.handlers.size).toBe(0);
   });
@@ -206,6 +231,75 @@ describe("Electron startup failures", () => {
     electron.app.emit("activate");
     await vi.waitFor(() => expect(fixture.showErrorBox).toHaveBeenCalledOnce());
     expect(fixture.quit).toHaveBeenCalledOnce();
+  });
+});
+
+describe("desktop deep links", () => {
+  it("waits for the new document's workspace and delivers links received during and after reload in order", async () => {
+    const { app, ipcMain, ipcRenderer } = await loadMain();
+    await loadPreload();
+    const previous = vi.fn();
+    fixture.bridge.onDeepLink(previous);
+    const contents = event().sender;
+    contents.emit("did-finish-load");
+    app.emit("second-instance", {}, ["gitgui", "gitgui://repo/before"]);
+    expect(previous).toHaveBeenCalledExactlyOnceWith("gitgui://repo/before");
+
+    contents.isLoadingMainFrame.mockReturnValue(true);
+    app.emit("second-instance", {}, ["gitgui", "gitgui://repo/during"]);
+    expect(previous).toHaveBeenCalledOnce();
+    ipcRenderer.removeAllListeners(); // Reload discards the old preload without an explicit unsubscribe.
+    contents.emit("did-navigate");
+    await loadPreload();
+    contents.isLoadingMainFrame.mockReturnValue(false);
+    contents.emit("did-finish-load");
+    contents.emit("did-stop-loading");
+    app.emit("open-url", { preventDefault: vi.fn() }, "gitgui://settings");
+    app.emit("second-instance", {}, ["gitgui", "gitgui://app/"]);
+    ipcMain.emit("desktop:deep-link:subscription", { ...event(), senderFrame: {} }, true);
+
+    const current = vi.fn();
+    const off = fixture.bridge.onDeepLink(current);
+    contents.emit("did-stop-loading");
+    expect(current.mock.calls).toEqual([["gitgui://repo/during"], ["gitgui://settings"]]);
+    off();
+    app.emit("second-instance", {}, ["gitgui", "gitgui://repo/later"]);
+    expect(current).toHaveBeenCalledTimes(2);
+    const next = vi.fn();
+    fixture.bridge.onDeepLink(next);
+    expect(next).toHaveBeenCalledExactlyOnceWith("gitgui://repo/later");
+  });
+
+  it("flushes once after loading when the new document subscribes early", async () => {
+    const { app } = await loadMain();
+    await loadPreload();
+    const contents = event().sender;
+    contents.isLoadingMainFrame.mockReturnValue(true);
+    contents.emit("did-navigate");
+    app.emit("second-instance", {}, ["gitgui", "gitgui://repo/early"]);
+    const listener = vi.fn();
+    const off = fixture.bridge.onDeepLink(vi.fn());
+    fixture.bridge.onDeepLink(listener);
+    off();
+    expect(listener).not.toHaveBeenCalled();
+    contents.isLoadingMainFrame.mockReturnValue(false);
+    contents.emit("did-stop-loading");
+    contents.emit("did-stop-loading");
+    expect(listener).toHaveBeenCalledExactlyOnceWith("gitgui://repo/early");
+  });
+
+  it("bounds the backlog while a crashed renderer has no subscriber", async () => {
+    const { app, ipcRenderer } = await loadMain();
+    await loadPreload();
+    fixture.bridge.onDeepLink(vi.fn());
+    event().sender.emit("render-process-gone");
+    ipcRenderer.removeAllListeners();
+    const links = Array.from({ length: 33 }, (_, index) => `gitgui://repo/${index}`);
+    for (const link of links) app.emit("second-instance", {}, ["gitgui", link]);
+    await loadPreload();
+    const received: string[] = [];
+    fixture.bridge.onDeepLink(url => received.push(url));
+    expect(received).toEqual(links.slice(1));
   });
 });
 
@@ -227,15 +321,31 @@ describe("Electron quit and updater handoff", () => {
     const staleQuit = { preventDefault: vi.fn() }; electron.app.emit("before-quit", staleQuit);
     expect(staleQuit.preventDefault).toHaveBeenCalledOnce(); expect(fixture.shutdown).not.toHaveBeenCalled(); expect(fixture.quit).not.toHaveBeenCalled();
   });
-  it("keeps ordinary quit under the existing shutdown owner and disposes SSH", async () => {
-    const electron = await loadMain(); const ordinaryQuit = { preventDefault: vi.fn() }; electron.app.emit("before-quit", ordinaryQuit);
-    expect(ordinaryQuit.preventDefault).toHaveBeenCalledOnce();
+  it("prevents every ordinary quit until the backend settles, then permits the final quit", async () => {
+    const { app } = await loadMain();
+    const stopped = Promise.withResolvers<void>();
+    fixture.shutdown.mockReturnValueOnce(stopped.promise);
+    const finalQuit = { preventDefault: vi.fn() };
+    fixture.quit.mockImplementationOnce(() => app.emit("before-quit", finalQuit));
+    const first = { preventDefault: vi.fn() };
+    app.emit("before-quit", first);
+    expect(first.preventDefault).toHaveBeenCalledOnce();
+    app.emit("window-all-closed");
+    app.emit("activate");
+    const repeated = { preventDefault: vi.fn() };
+    app.emit("before-quit", repeated);
+    expect(repeated.preventDefault).toHaveBeenCalledOnce();
+    expect(fixture.quit).not.toHaveBeenCalled();
+    expect(fixture.windows).toHaveLength(1);
+    expect(fixture.disposeUpdates).toHaveBeenCalledOnce();
+    stopped.resolve();
     await vi.waitFor(() => expect(fixture.quit).toHaveBeenCalledOnce());
+    expect(finalQuit.preventDefault).not.toHaveBeenCalled();
     expect(fixture.shutdown).toHaveBeenCalledOnce(); expect(fixture.closeSsh).toHaveBeenCalledOnce();
   });
   it("closes SSH admission before backend preparation and drains late setup before updater quit", async () => {
     fixture.manualStop = true; fixture.pendingReadiness = true;
-    const backendStopped = deferred(); fixture.shutdownForUpdate.mockReturnValueOnce(backendStopped.promise);
+    const backendStopped = Promise.withResolvers<void>(); fixture.shutdownForUpdate.mockReturnValueOnce(backendStopped.promise);
     const electron = await loadMain(); fixture.installActive = true;
     const setup = ensureSsh(); await vi.waitFor(() => expect(fixture.tunnels).toBe(1));
     let prepared = false; const stopping = fixture.hooks.stopForInstall().then(() => { prepared = true; });
@@ -248,7 +358,7 @@ describe("Electron quit and updater handoff", () => {
   });
   it("keeps reconnect blocked through recovery and restores SSH only after the backend", async () => {
     const electron = await loadMain(); expect((await ensureSsh()).ok).toBe(true); fixture.installActive = true; await fixture.hooks.stopForInstall();
-    const recovered = deferred(); fixture.recoverAfterUpdate.mockReturnValueOnce(recovered.promise); const recovery = fixture.hooks.recoverFromInstall();
+    const recovered = Promise.withResolvers<void>(); fixture.recoverAfterUpdate.mockReturnValueOnce(recovered.promise); const recovery = fixture.hooks.recoverFromInstall();
     expect(await ensureSsh()).toMatchObject({ ok: false, error: { category: "cancelled" } }); expect(fixture.launches).toBe(1);
     recovered.resolve(); await recovery; fixture.installActive = false;
     expect((await ensureSsh()).value.descriptor.environmentId).toBe(environmentId); expect(fixture.launches).toBe(2); expect(fixture.stops).toEqual([1]);
@@ -274,6 +384,9 @@ describe("Electron quit and updater handoff", () => {
     fixture.manualStop = true; fixture.pendingReadiness = true; const electron = await loadMain();
     const setup = ensureSsh(); await vi.waitFor(() => expect(fixture.tunnels).toBe(1)); electron.app.emit("before-quit", { preventDefault: vi.fn() });
     expect(await ensureSsh()).toMatchObject({ ok: false, error: { category: "cancelled" } }); await vi.waitFor(() => expect(fixture.stops).toEqual([1])); expect(fixture.quit).not.toHaveBeenCalled();
+    const repeated = { preventDefault: vi.fn() }; electron.app.emit("before-quit", repeated);
+    expect(repeated.preventDefault).toHaveBeenCalledOnce();
+    expect(fixture.closeSsh).toHaveBeenCalledOnce(); expect(fixture.shutdown).toHaveBeenCalledOnce();
     Deferred.doneUnsafe(fixture.stopGate, Effect.void); expect(await setup).toMatchObject({ ok: false, error: { category: "cancelled" } }); await vi.waitFor(() => expect(fixture.quit).toHaveBeenCalledOnce()); expect(fixture.launches).toBe(1);
   });
   it.each(["password", "trust"] as const)("cancels an unanswered %s prompt on ordinary quit", async kind => {

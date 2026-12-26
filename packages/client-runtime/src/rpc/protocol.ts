@@ -12,11 +12,17 @@
  *   declares the method registry and the payload and result types instead.
  * - The types come from the generated contract, which the Rust protocol crate
  *   produces with `ts-rs`, so a method, its payload, and its result are
- *   checked against the server's own definitions. `WS_METHOD_NAMES` is
- *   generated from the same crate and the test in `protocol.test.ts` fails if
- *   the registry and this table drift apart.
+ *   checked against the server's own definitions. GitGui re-exports the
+ *   generated `WS_METHOD_NAMES` tuple and checks the independent typed table
+ *   against it at compile time. Tests verify the aliases and stash subset.
+ * - The session normalizes git.apply_hunks and git.amend to the null results
+ *   declared here while preserving the server's empty-object wire format.
+ * - GitGui conflict review and resolution use index stages and a revision
+ *   checked by Rust before writing and staging one unmerged file.
  * - GitGui-owned branch rename/delete methods use reviewed local ref targets
  *   and return mutation outcomes before the client refreshes repository state.
+ * - GitGui branch restoration binds the reviewed saved tip, deletion time
+ *   and affected worktrees to a create-only local branch operation.
  * - Reviewed worktree removal also reports branch and catalog cleanup outcomes.
  * - Worktree creation accepts a branch ref or commit ID; the server selects
  *   a sibling directory of the main repository.
@@ -33,6 +39,8 @@
  *   and a reviewed rewrite-push uses an explicit remote lease.
  * - Branch-targeted pull and push carry an explicit local ref and expected tip.
  * - Commit checkout accepts a full object ID and switches to detached HEAD.
+ * - Pull and checkout inputs can request a stash bound to the reviewed checkout.
+ *   Integration can temporarily stash, and commit can explicitly stage all.
  */
 import type {
   GitIntegrationState, GitIntegrationReview, GitIntegrationReviewParams,
@@ -60,6 +68,7 @@ import type {
   GitTagDetails,
   GitBranchRenameParams,
   GitBranchDeleteParams,
+  GitBranchRestoreParams,
   GitWorktreeRemoveParams,
   GitWorktreeCreateParams,
   GitWorktreeRemoveResult,
@@ -73,12 +82,17 @@ import type {
   GitDiscardParams,
   GitDiscardResult,
   GitFetchResult,
+  GitConflictReview,
+  GitConflictReviewParams,
+  GitConflictResolveParams,
   GitHunkPreview,
   GitHunkPreviewParams,
   GitPathsParams,
   GitPullResult,
   GitPushResult,
   GitRepositoryParams,
+  GitPullParams,
+  GitCommitCheckoutParams,
   GitStageResult,
   GitStashPopParams,
   GitStashPopResult,
@@ -117,7 +131,7 @@ import type {
   ServerStatus,
   WorkingTreeFileDiffParams,
 } from "@gitgui/contracts";
-import { STASH_FEATURE_METHOD_NAMES } from "@gitgui/contracts";
+import { WS_METHOD_NAMES } from "@gitgui/contracts";
 import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type * as Stream from "effect/Stream";
@@ -177,6 +191,8 @@ export interface GitGuiRpcMethods {
   "git.stage": { readonly input: GitPathsParams; readonly output: GitStageResult };
   "git.unstage": { readonly input: GitPathsParams; readonly output: GitUnstageResult };
   "git.commit": { readonly input: GitCommitParams; readonly output: GitCommitResult };
+  "git.conflict.review": { readonly input: GitConflictReviewParams; readonly output: GitConflictReview };
+  "git.conflict.resolve": { readonly input: GitConflictResolveParams; readonly output: null };
   "git.hunk_preview": { readonly input: GitHunkPreviewParams; readonly output: GitHunkPreview };
   "git.apply_hunks": { readonly input: GitApplyHunksParams; readonly output: null };
   "git.discard_preview": { readonly input: GitPathsParams; readonly output: GitDiscardFile[] };
@@ -184,7 +200,7 @@ export interface GitGuiRpcMethods {
   "git.amend_info": { readonly input: GitRepositoryParams; readonly output: GitAmendInfo };
   "git.amend": { readonly input: GitAmendParams; readonly output: null };
   "git.fetch": { readonly input: GitRepositoryParams; readonly output: GitFetchResult };
-  "git.pull": { readonly input: GitRepositoryParams; readonly output: GitPullResult };
+  "git.pull": { readonly input: GitPullParams; readonly output: GitPullResult };
   "git.push": { readonly input: GitRepositoryParams; readonly output: GitPushResult };
   "git.branch.pull": { readonly input: GitBranchSyncParams; readonly output: GitPullResult };
   "git.branch.push": { readonly input: GitBranchSyncParams; readonly output: GitPushResult };
@@ -203,7 +219,7 @@ export interface GitGuiRpcMethods {
     readonly input: GitBranchSwitchParams;
     readonly output: GitBranchSwitchResult;
   };
-  "git.commit.checkout": { readonly input: CommitFilesParams; readonly output: GitBranchSwitchResult };
+  "git.commit.checkout": { readonly input: GitCommitCheckoutParams; readonly output: GitBranchSwitchResult };
   "git.tag.create": { readonly input: GitTagCreateParams; readonly output: GitTagCreateResult };
   "git.tag.delete": { readonly input: GitTagDeleteParams; readonly output: GitTagDeleteResult };
   "git.tag.checkout": { readonly input: GitTagTargetParams; readonly output: GitTagMutationResult };
@@ -212,6 +228,7 @@ export interface GitGuiRpcMethods {
   "git.tag.apply_fetch": { readonly input: GitTagApplyFetchParams; readonly output: GitTagMutationResult };
   "git.branch.rename": { readonly input: GitBranchRenameParams; readonly output: null };
   "git.branch.delete": { readonly input: GitBranchDeleteParams; readonly output: null };
+  "git.branch.restore": { readonly input: GitBranchRestoreParams; readonly output: null };
   "git.worktree.remove": { readonly input: GitWorktreeRemoveParams; readonly output: GitWorktreeRemoveResult };
   "git.worktree.create": { readonly input: GitWorktreeCreateParams; readonly output: GitBranchCreateResult };
   "git.stash.push": { readonly input: GitStashPushParams; readonly output: GitStashPushResult };
@@ -225,69 +242,8 @@ export interface GitGuiRpcMethods {
   "git.stash.file_diff": { readonly input: GitStashFileDiffParams; readonly output: GitStashFileDiffResult };
 }
 
-/**
- * Every accepted method the client can name.
- *
- * The list is the source of truth on this side; the generated contract holds
- * the server's accepted list, and tests prove the two agree.
- * Availability is determined only by advertised server capabilities.
- */
-export const WS_METHOD_NAMES = [
-  "server.get_info",
-  "server.get_status",
-  "repositories.list",
-  "repositories.open",
-  "repositories.create",
-  "repositories.remove",
-  "repositories.get_snapshot",
-  "repositories.get_graph",
-  "repositories.refresh",
-  "git.status",
-  "git.commit_files",
-  "git.commit_working_tree_files",
-  "git.commit_working_tree_file_diff",
-  "git.commit_file_diff",
-  "git.working_tree_file_diff",
-  "git.prefetch_commit_files",
-  "git.prefetch_commit_diffs",
-  "git.stage",
-  "git.unstage",
-  "git.commit",
-  "git.hunk_preview",
-  "git.apply_hunks",
-  "git.discard_preview",
-  "git.discard",
-  "git.amend_info",
-  "git.amend",
-  "git.fetch",
-  "git.pull",
-  "git.push",
-  "git.branch.pull",
-  "git.branch.push",
-  "git.integration.inspect",
-  "git.integration.review",
-  "git.integration.start",
-  "git.integration.recover",
-  "git.rewrite_push.review",
-  "git.rewrite_push.execute",
-  "git.branch.list",
-  "git.branch.create",
-  "git.tag.create",
-  "git.tag.delete",
-  "git.tag.checkout",
-  "git.tag.push",
-  "git.tag.details",
-  "git.tag.apply_fetch",
-  "git.branch.switch",
-  "git.commit.checkout",
-  "git.branch.rename",
-  "git.branch.delete",
-  "git.worktree.remove",
-  "git.worktree.create",
-  "git.stash.push",
-  "git.stash.pop",
-  ...STASH_FEATURE_METHOD_NAMES,
-] as const satisfies ReadonlyArray<keyof GitGuiRpcMethods>;
+/** Availability depends on the capabilities advertised by the connected server. */
+export { WS_METHOD_NAMES };
 
 export type GitGuiRpcMethod = (typeof WS_METHOD_NAMES)[number];
 
@@ -328,6 +284,8 @@ export const WS_METHODS = {
   gitStage: "git.stage",
   gitUnstage: "git.unstage",
   gitCommit: "git.commit",
+  gitConflictReview: "git.conflict.review",
+  gitConflictResolve: "git.conflict.resolve",
   gitHunkPreview: "git.hunk_preview",
   gitApplyHunks: "git.apply_hunks",
   gitDiscardPreview: "git.discard_preview",
@@ -357,6 +315,7 @@ export const WS_METHODS = {
   gitRewritePushReview: "git.rewrite_push.review",
   gitRewritePushExecute: "git.rewrite_push.execute",
   gitBranchDelete: "git.branch.delete",
+  gitBranchRestore: "git.branch.restore",
   gitWorktreeRemove: "git.worktree.remove",
   gitWorktreeCreate: "git.worktree.create",
   gitStashPush: "git.stash.push",
@@ -385,7 +344,6 @@ export class GitGuiRpcError extends Schema.TaggedError<GitGuiRpcError>()("GitGui
   details: Schema.optionalKey(Schema.Unknown),
 }) {}
 
-/** One request the client is waiting for. */
 export interface GitGuiRpcProtocolClient {
   /**
    * Sends one request over the session and waits for its response.

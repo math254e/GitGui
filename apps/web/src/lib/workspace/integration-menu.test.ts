@@ -14,7 +14,9 @@ describe("integration recovery context menu", () => {
     const items = integrationRecoveryMenuItems({ kind: "merge", unresolvedPaths: [] }, true);
     expect(items.map((item) => item.id)).toEqual(["continue", "abort"]);
     expect(items[0].disabled).toBe(false);
-    expect(integrationRecoveryMenuItems({ kind: "merge", unresolvedPaths: [] }, false).every((item) => item.disabled)).toBe(true);
+    expect(integrationRecoveryMenuItems({ kind: "merge", unresolvedPaths: [] }, false)).toMatchObject([
+      { id: "continue", disabled: true }, { id: "abort", disabled: true },
+    ]);
     expect(integrationRecoveryMenuItems({ kind: "unknown", unresolvedPaths: [] }, true)).toEqual([]);
   });
 });

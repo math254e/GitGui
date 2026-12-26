@@ -1,4 +1,4 @@
-import type { CommitFile, CommitInfo, RepositorySnapshot, StashInfo } from "$lib/types/repository";
+import type { CommitFile, CommitInfo, RepositorySnapshot, StashInfo } from "@gitgui/contracts";
 
 export function buildFileDiffSelectionKey(
   repositoryId: string,
@@ -10,7 +10,7 @@ export function buildFileDiffSelectionKey(
 ): string {
   const commitSource = source === "commit" || source === "commitWorkingTree";
   if (source === "stash") return [environmentId, repositoryId, source, stash?.selector ?? "", stash?.hash ?? "", file.path, file.originalPath ?? ""].join("\0");
-  return [repositoryId, source, commitSource ? commit?.hash ?? "" : "",
+  return [environmentId, repositoryId, source, commitSource ? commit?.hash ?? "" : "",
     source === "commit" ? commit?.parents[0] ?? "" : "", file.path, file.originalPath ?? ""].join("\0");
 }
 
@@ -24,19 +24,8 @@ export function buildFileDiffRequestKey(
   stash?: StashInfo | null,
   environmentId = "",
 ): string {
-  const commitSource = source === "commit" || source === "commitWorkingTree";
-  if (source === "stash") return buildFileDiffSelectionKey(repositoryId, source, commit, file, stash, environmentId);
-  const commitHash = commitSource ? commit?.hash ?? "" : snapshot.status.headOid ?? "";
-  const parentHash = source === "commit" ? commit?.parents[0] ?? "" : "";
-
-  return [
-    repositoryId,
-    source,
-    commitHash,
-    parentHash,
-    file.path,
-    file.originalPath ?? "",
-    file.status,
-    source === "commit" ? "" : contentRevision,
-  ].join("\0");
+  const selection = buildFileDiffSelectionKey(repositoryId, source, commit, file, stash, environmentId);
+  if (source === "stash") return selection;
+  const head = source === "workingTree" || source === "staged" ? snapshot.status.headOid ?? "" : "";
+  return [selection, head, file.status, source === "commit" ? "" : contentRevision].join("\0");
 }

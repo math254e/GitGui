@@ -30,21 +30,29 @@
     | null = $state(null);
 
   const snippets = $derived([pane0, pane1, pane2]);
+  // The graph keeps its grid slot while a diff is open, but has no resize edge.
+  function isVisible(pane: ResizablePane) {
+    return pane.flexible || (pane.width ?? pane.minWidth) > 0;
+  }
+
+  const nextPanes = $derived(panes.map((pane, index) =>
+    isVisible(pane) ? panes.slice(index + 1).find(isVisible) : undefined,
+  ));
   const gridTemplateColumns = $derived(
     panes
       .flatMap((pane, index) => [
         pane.flexible ? `minmax(${pane.minWidth}px, 1fr)` : `${pane.width ?? pane.minWidth}px`,
-        ...(index < panes.length - 1 ? ["0px"] : []),
+        ...(nextPanes[index] ? ["0px"] : []),
       ])
       .join(" "),
   );
 
   function startResize(event: PointerEvent, beforeIndex: number) {
     const before = panes[beforeIndex];
-    const after = panes[beforeIndex + 1];
+    const after = nextPanes[beforeIndex];
     const pane = before.flexible ? after : before;
 
-    if (!pane || pane.flexible || typeof pane.width !== "number") {
+    if (activeResize || !pane || pane.flexible || typeof pane.width !== "number") {
       return;
     }
 
@@ -60,7 +68,7 @@
   }
 
   function resize(event: PointerEvent) {
-    if (!activeResize) {
+    if (activeResize?.pointerId !== event.pointerId) {
       return;
     }
 
@@ -75,7 +83,7 @@
   }
 
   function stopResize(event: PointerEvent) {
-    if (!activeResize) {
+    if (activeResize?.pointerId !== event.pointerId) {
       return;
     }
 
@@ -111,15 +119,13 @@
 >
   {#each panes as pane, index (pane.id)}
     <div class="resizable-pane h-full min-h-0 min-w-0 overflow-hidden">
-      {#if snippets[index]}
-        {@render snippets[index]?.()}
-      {/if}
+      {@render snippets[index]?.()}
     </div>
 
-    {#if index < panes.length - 1}
+    {#if nextPanes[index]}
       <div
         aria-hidden="true"
-        class="relative z-10 h-full w-0 cursor-col-resize"
+        class="relative z-10 h-full w-0 cursor-col-resize touch-none"
         onpointerdown={(event) => startResize(event, index)}
       >
         <div class="absolute top-0 bottom-0 left-1/2 w-3 -translate-x-1/2"></div>

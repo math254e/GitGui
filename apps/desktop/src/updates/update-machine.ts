@@ -1,8 +1,9 @@
 /**
  * Adapted from T3 Code apps/desktop/src/updates/updateMachine.ts,
  * 70cd258d8aac43ea57494527b00bf36de3efa6c0.
- * Divergences: GitGui's separate desktop bridge uses optional fields and `phase`;
- * stable Windows/Linux only, plain-text release notes, explicit installing state.
+ * GitGui's desktop bridge uses optional fields and `phase`, stable Windows/Linux,
+ * plain-text notes and an explicit installing state. Verified installers use
+ * the same completed state after a download and after a recheck.
  */
 import type { DesktopUpdateStatus } from "@gitgui/contracts/desktop";
 export { releaseNotesText } from "./release-notes.js";
@@ -19,8 +20,7 @@ export function startCheck(state: DesktopUpdateStatus, checkedAt: string): Deskt
 
 export function noUpdate(state: DesktopUpdateStatus): DesktopUpdateStatus {
   return state.downloadedVersion
-    ? { ...state, phase: "downloaded", availableVersion: state.downloadedVersion, version: state.downloadedVersion,
-      downloadPercent: 100, message: undefined, errorContext: undefined }
+    ? downloadComplete(state, state.downloadedVersion)
     : { ...state, phase: "current", version: state.currentVersion, availableVersion: undefined,
       releaseNotes: undefined, releaseUrl: undefined, downloadPercent: undefined, message: undefined, errorContext: undefined };
 }

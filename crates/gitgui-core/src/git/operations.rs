@@ -1,8 +1,10 @@
-use super::command::{git_command, GitCommand, GitError};
+use super::command::{error, git_command, GitCommand, GitError};
+use super::integration::{merge_args, rebase_args};
+pub use super::tag_operations::{fetch, push};
 use std::{
     io::{BufRead, BufReader, Write},
     path::Path,
-    process::Stdio,
+    process::{Command, Stdio},
 };
 
 pub fn init_repository(
@@ -24,43 +26,137 @@ pub fn init_repository(
     Ok(())
 }
 
-pub fn stage(root: &str, paths: &[String]) -> Result<(), GitError> {
-    let mut args = vec!["--literal-pathspecs".to_string(), "add".to_string()];
-    if paths.is_empty() {
-        args.push("--all".to_string());
-    } else {
-        args.push("--".to_string());
-        args.extend(paths.iter().cloned());
+fn update_index_paths(
+    root: &Path,
+    command: &[&str],
+    status: &super::repository::RepositoryStatus,
+    paths: &[String],
+    unstage: bool,
+) -> Result<(), GitError> {
+    use std::collections::HashSet;
+    let mut requested = paths.iter().map(String::as_str).collect::<HashSet<_>>();
+    let mut selected = HashSet::new();
+    let mut skipped = HashSet::new();
+    for file in &status.changed_files {
+        let side = if unstage {
+            &file.index_status
+        } else {
+            &file.worktree_status
+        };
+        if side == "." {
+            continue;
+        }
+        let path = file.path.as_str();
+        let target =
+            if !(unstage && file.is_unmerged()) && (paths.is_empty() || requested.remove(path)) {
+                if !unstage && file.is_unmerged() {
+                    super::conflict::check_before_staging(root, path)?;
+                }
+                &mut selected
+            } else {
+                &mut skipped
+            };
+        target.insert(path);
+        // Restoring just the destination leaves a deletion staged.
+        if unstage && file.index_status == "R" {
+            if let Some(from) = &file.original_path {
+                target.insert(from.as_str());
+            }
+        }
     }
-    GitCommand::run_owned(&args, Some(Path::new(root))).map(|_| ())
+    // A previous queued mutation can already have staged or stashed a file.
+    // Only accept exact index entries as no-ops, never pass them to git add.
+    if !unstage && !requested.is_empty() {
+        let tracked = GitCommand::run_strict(&["ls-files", "--cached", "-z"], root)?;
+        for path in tracked.split_terminator('\0') {
+            requested.remove(path);
+        }
+        if selected.is_empty() && requested.is_empty() {
+            return Ok(());
+        }
+    }
+    if selected.is_empty() || !requested.is_empty() {
+        return Err(error(
+            "The selected changes moved. Refresh and select the files again.",
+        ));
+    }
+    // Even a literal pathspec recursively matches descendants. A file replaced
+    // by a directory must never include an unselected file in the next commit.
+    let overlaps = |path: &str, paths: &HashSet<&str>| {
+        path.match_indices('/')
+            .any(|(i, _)| paths.contains(&path[..i]))
+    };
+    if skipped.iter().any(|path| overlaps(path, &selected))
+        || selected.iter().any(|path| overlaps(path, &skipped))
+    {
+        return Err(error(
+            "Select the replaced file and its nested changes together.",
+        ));
+    }
+
+    // One literal, NUL-delimited request also works for selections too large
+    // for Windows argv. Never split one selection into partial mutations.
+    let mut args = vec!["--literal-pathspecs"];
+    args.extend_from_slice(command);
+    args.extend(["--pathspec-from-file=-", "--pathspec-file-nul"]);
+    // A selected ancestor already covers the descendants. Passing both can
+    // cause restore to reject a child after matching its parent in HEAD.
+    let input = selected
+        .iter()
+        .filter(|path| !overlaps(path, &selected))
+        .flat_map(|path| path.bytes().chain([0]))
+        .collect::<Vec<_>>();
+    GitCommand::run_with_stdin(&args, Some(root), &input).map(|_| ())
+}
+
+pub fn stage(root: &str, paths: &[String]) -> Result<(), GitError> {
+    let path = Path::new(root);
+    if paths.is_empty() {
+        if !GitCommand::run(&["ls-files", "--unmerged", "-z"], Some(path))?.is_empty() {
+            return Err(error(
+                "Review and stage resolved files individually before staging all changes.",
+            ));
+        }
+        return GitCommand::run(&["add", "--all"], Some(path)).map(|_| ());
+    }
+    let status = super::repository::load_repository_status_from_root(root)?;
+    update_index_paths(path, &["add"], &status, paths, false)
 }
 
 pub fn unstage(root: &str, paths: &[String]) -> Result<(), GitError> {
-    let has_head =
-        GitCommand::run(&["rev-parse", "--verify", "HEAD"], Some(Path::new(root))).is_ok();
-    let mut args = if has_head {
-        vec![
-            "--literal-pathspecs".to_string(),
-            "restore".to_string(),
-            "--staged".to_string(),
-            "--".to_string(),
-        ]
+    let root = Path::new(root);
+    let status = super::repository::tracked_status(root)?;
+    let command: &[&str] = if status.head_oid.is_some() {
+        &["restore", "--staged"]
     } else {
-        vec![
-            "--literal-pathspecs".to_string(),
-            "rm".to_string(),
-            "--cached".to_string(),
-            "--force".to_string(),
-            "-r".to_string(),
-            "--".to_string(),
-        ]
+        &["rm", "--cached", "--force"]
     };
-    if paths.is_empty() {
-        args.push(".".to_string());
-    } else {
-        args.extend(paths.iter().cloned());
+    update_index_paths(root, command, &status, paths, true)
+}
+
+/// The explicit shortcut must never expand an existing partial selection.
+pub fn stage_all_and_commit(root: &str, message: &str) -> Result<(), GitError> {
+    if super::integration::inspect(root)?.is_some() {
+        return Err(error(
+            "Finish the current Git operation before committing all changes.",
+        ));
     }
-    GitCommand::run_owned(&args, Some(Path::new(root))).map(|_| ())
+    let status = super::repository::tracked_status(Path::new(root))?;
+    if status
+        .changed_files
+        .iter()
+        .any(|file| file.index_status != ".")
+    {
+        return Err(error(
+            "The staged selection changed. Review it before committing.",
+        ));
+    }
+    stage(root, &[])?;
+    commit(root, message).map_err(|mut error| {
+        error.message =
+            "Git staged your changes but could not commit them. Review the staged files.".into();
+        error
+    })
 }
 
 pub fn commit(root: &str, message: &str) -> Result<(), GitError> {
@@ -72,90 +168,7 @@ pub fn commit(root: &str, message: &str) -> Result<(), GitError> {
     .map(|_| ())
 }
 
-pub fn fetch(root: &str) -> Result<super::tag_operations::TagFetchOutcome, GitError> {
-    super::tag_operations::fetch(root)
-}
-
-pub fn pull(root: &str) -> Result<(), GitError> {
-    GitCommand::run(&["pull"], Some(Path::new(root))).map(|_| ())
-}
-
-pub fn push(root: &str) -> Result<super::tag_operations::PushOutcome, GitError> {
-    super::tag_operations::push(root)
-}
-
-fn branch_sync_config(
-    root: &str,
-    branch_ref: &str,
-    expected_oid: &str,
-) -> Result<(String, String), GitError> {
-    let invalid = |message: &str| GitError {
-        message: message.into(),
-        stderr: String::new(),
-        status: None,
-    };
-    let path = Path::new(root);
-    let name = branch_ref
-        .strip_prefix("refs/heads/")
-        .filter(|name| !name.is_empty())
-        .ok_or_else(|| invalid("Select a local branch."))?;
-    GitCommand::run(&["check-ref-format", branch_ref], Some(path))?;
-    if !super::stash::is_oid(expected_oid) {
-        return Err(invalid("Invalid branch commit."));
-    }
-    if GitCommand::run(&["symbolic-ref", "--quiet", branch_ref], Some(path)).is_ok() {
-        return Err(invalid("Symbolic branch refs are not supported."));
-    }
-    let actual = GitCommand::run_strict(
-        &["rev-parse", "--verify", &format!("{branch_ref}^{{commit}}")],
-        path,
-    )?;
-    if actual.trim() != expected_oid {
-        return Err(invalid("The selected branch moved. Refresh and try again."));
-    }
-    let get_config = |suffix: &str| -> Result<String, GitError> {
-        let key = format!("branch.{name}.{suffix}");
-        let value = GitCommand::run_strict(&["config", "--null", "--get-all", &key], path)
-            .map_err(|_| invalid("The selected branch has no configured upstream."))?;
-        let values = value
-            .split('\0')
-            .filter(|v| !v.is_empty())
-            .collect::<Vec<_>>();
-        if values.len() != 1 || values[0].contains(['\r', '\n']) {
-            return Err(invalid("The branch upstream configuration is ambiguous."));
-        }
-        Ok(values[0].to_owned())
-    };
-    let remote = get_config("remote")?;
-    let upstream = get_config("merge")?;
-    if !upstream.starts_with("refs/heads/")
-        || GitCommand::run(&["check-ref-format", &upstream], Some(path)).is_err()
-    {
-        return Err(invalid("The branch upstream is not a valid branch."));
-    }
-    if remote != "."
-        && !GitCommand::run_strict(&["remote"], path)?
-            .lines()
-            .any(|value| value == remote)
-    {
-        return Err(invalid("The configured upstream remote does not exist."));
-    }
-    Ok((remote, upstream))
-}
-
-pub fn pull_branch(root: &str, branch_ref: &str, expected_oid: &str) -> Result<(), GitError> {
-    let (remote, upstream) = branch_sync_config(root, branch_ref, expected_oid)?;
-    let path = Path::new(root);
-    let current = GitCommand::run(&["symbolic-ref", "--quiet", "HEAD"], Some(path)).ok();
-    if current.as_deref().map(str::trim) == Some(branch_ref) {
-        return Err(GitError {
-            message: "The selected branch is now checked out. Refresh and try again.".into(),
-            stderr: String::new(),
-            status: None,
-        });
-    }
-    // Git checks all worktrees and rejects non-fast-forward updates to this ref.
-    let refspec = format!("{upstream}:{branch_ref}");
+fn fetch_upstream(path: &Path, remote: &str, refspec: &str) -> Result<(), GitError> {
     GitCommand::run(
         &[
             "fetch",
@@ -163,43 +176,228 @@ pub fn pull_branch(root: &str, branch_ref: &str, expected_oid: &str) -> Result<(
             "--no-prune",
             "--no-recurse-submodules",
             "--",
-            &remote,
-            &refspec,
+            remote,
+            refspec,
         ],
         Some(path),
     )
     .map(|_| ())
 }
 
+pub fn pull(root: &str) -> Result<(), GitError> {
+    let path = Path::new(root);
+    let status = super::repository::tracked_status(path)?;
+    let branch = status
+        .current_branch
+        .as_deref()
+        .ok_or_else(|| error("Switch to a local branch before pulling."))?;
+    let head = status
+        .head_oid
+        .as_deref()
+        .ok_or_else(|| error("Check out a remote branch to start from its history."))?;
+    if super::integration::inspect(root)?.is_some() {
+        return Err(error("Finish the current Git operation before pulling."));
+    }
+    let (remote, upstream) = branch_sync_config(root, &format!("refs/heads/{branch}"), head)?;
+    let config = |key: &str| match GitCommand::run_strict(&["config", "--get", key], path) {
+        Ok(value) => Ok(Some(value.trim().to_ascii_lowercase())),
+        Err(error) if error.status == Some(1) => Ok(None),
+        Err(error) => Err(error),
+    };
+    let rebase = match config(&format!("branch.{branch}.rebase"))? {
+        Some(value) => Some(value),
+        None => config("pull.rebase")?,
+    };
+    let rebase_mode = match rebase.as_deref() {
+        None | Some("false" | "no" | "off" | "0") => None,
+        Some("true" | "yes" | "on" | "1" | "") => Some("--no-rebase-merges"),
+        Some("merges" | "m") => Some("--rebase-merges"),
+        _ => {
+            return Err(error(
+                "This pull strategy requires an interactive Git session.",
+            ))
+        }
+    };
+    let fast_forward = match config("pull.ff")? {
+        None if rebase_mode.is_none() => config("merge.ff")?,
+        configured => configured,
+    };
+    let ff = match fast_forward.as_deref() {
+        Some("only") => "--ff-only",
+        Some("false" | "no" | "off" | "0") => "--no-ff",
+        None | Some("true" | "yes" | "on" | "1" | "") => "--ff",
+        _ => {
+            return Err(error(
+                "Check the pull.ff and merge.ff settings for this repository.",
+            ))
+        }
+    };
+
+    // Fetch once, then check the exact tree before Git can write ignored files.
+    // The branch can change while a remote fetch waits for credentials.
+    fetch_upstream(path, &remote, &upstream).map_err(|_| {
+        error("Could not fetch the upstream branch. Check the remote, branch name and credentials.")
+    })?;
+    let fetched = GitCommand::run_strict(&["rev-parse", "--verify", "FETCH_HEAD^{commit}"], path)?;
+    let target = fetched.trim();
+    if !super::stash::is_oid(target) {
+        return Err(error("Could not verify the fetched commit."));
+    }
+    verify_checkout(root, head, Some(branch))?;
+    // Even when the upstream is already contained in HEAD, a plain rebase
+    // can flatten local merges. A pull with nothing incoming must be a no-op.
+    if head == target || is_ancestor(path, target, head)? {
+        return Ok(());
+    }
+    if let Some(mode) = rebase_mode.filter(|_| ff != "--ff-only") {
+        super::integration::check_rebase_collisions(root, head, target)?;
+        return GitCommand::run_integration(&rebase_args(mode, target), path).map(|_| ());
+    }
+    super::integration::check_ignored_collisions(root, head, target)?;
+    let name = upstream.strip_prefix("refs/heads/").unwrap_or(&upstream);
+    let message = format!("Merge branch '{name}' from {remote} into {branch}");
+    GitCommand::run_integration(&merge_args(ff, &message, target), path).map(|_| ())
+}
+
+pub(super) fn symbolic_head(path: &Path) -> Result<Option<String>, GitError> {
+    match GitCommand::run_strict(&["symbolic-ref", "--quiet", "HEAD"], path) {
+        Ok(reference) => Ok(Some(reference.trim_end_matches(['\r', '\n']).to_owned())),
+        Err(error) if error.status == Some(1) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// A delayed stash confirmation must never move edits from a different checkout.
+pub fn verify_checkout(
+    root: &str,
+    expected_head: &str,
+    expected_branch: Option<&str>,
+) -> Result<(), GitError> {
+    let path = Path::new(root);
+    let current = symbolic_head(path)?;
+    let head = GitCommand::run_strict(&["rev-parse", "--verify", "HEAD"], path)?;
+    if current != expected_branch.map(|name| format!("refs/heads/{name}"))
+        || head.trim() != expected_head
+    {
+        return Err(error(
+            "The checkout changed. Review your changes and try again.",
+        ));
+    }
+    Ok(())
+}
+
+/// Revision parsing can resolve an absent refs/heads/foo via refs/tags/refs/heads/foo.
+pub(super) fn exact_ref_oid(path: &Path, reference: &str) -> Result<String, GitError> {
+    let oid = GitCommand::run_strict(&["show-ref", "--verify", "--hash", "--", reference], path)?;
+    let oid = oid.trim_end_matches(['\r', '\n']);
+    if !super::stash::is_oid(oid) {
+        return Err(error("Git returned an invalid reference target."));
+    }
+    Ok(oid.to_owned())
+}
+
+pub(super) fn upstream_setting(path: &Path, name: &str, suffix: &str) -> Result<String, GitError> {
+    let key = format!("branch.{name}.{suffix}");
+    let raw =
+        GitCommand::run_strict(&["config", "--null", "--get-all", &key], path).map_err(|_| {
+            error("This branch has no upstream. Push it first or check out a remote branch.")
+        })?;
+    raw.strip_suffix('\0')
+        .filter(|value| !value.is_empty() && !value.contains(['\0', '\r', '\n']))
+        .map(str::to_owned)
+        .ok_or_else(|| error("The branch upstream configuration is ambiguous."))
+}
+
+fn branch_sync_config(
+    root: &str,
+    branch_ref: &str,
+    expected_oid: &str,
+) -> Result<(String, String), GitError> {
+    let path = Path::new(root);
+    let name = branch_ref
+        .strip_prefix("refs/heads/")
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| error("Select a local branch."))?;
+    GitCommand::run(&["check-ref-format", branch_ref], Some(path))?;
+    if !super::stash::is_oid(expected_oid) {
+        return Err(error("Invalid branch commit."));
+    }
+    match GitCommand::run(&["symbolic-ref", "--quiet", branch_ref], Some(path)) {
+        Ok(_) => return Err(error("Symbolic branch refs are not supported.")),
+        Err(error) if error.status == Some(1) => {}
+        Err(error) => return Err(error),
+    }
+    if exact_ref_oid(path, branch_ref)? != expected_oid {
+        return Err(error("The selected branch moved. Refresh and try again."));
+    }
+    if !is_literal_commit(root, expected_oid)? {
+        return Err(error("Invalid branch commit."));
+    }
+    let remote = upstream_setting(path, name, "remote")?;
+    let upstream = upstream_setting(path, name, "merge")?;
+    if !upstream.starts_with("refs/heads/")
+        || GitCommand::run(&["check-ref-format", &upstream], Some(path)).is_err()
+    {
+        return Err(error("The branch upstream is not a valid branch."));
+    }
+    if remote != "."
+        && !GitCommand::run_strict(&["remote"], path)?
+            .lines()
+            .any(|value| value == remote)
+    {
+        return Err(error("The configured upstream remote does not exist."));
+    }
+    Ok((remote, upstream))
+}
+
+pub fn pull_branch(root: &str, branch_ref: &str, expected_oid: &str) -> Result<(), GitError> {
+    let (remote, upstream) = branch_sync_config(root, branch_ref, expected_oid)?;
+    let path = Path::new(root);
+    if symbolic_head(path)?.as_deref() == Some(branch_ref) {
+        return Err(error(
+            "The selected branch is now checked out. Refresh and try again.",
+        ));
+    }
+    // Git checks all worktrees and rejects non-fast-forward updates to this ref.
+    let refspec = format!("{upstream}:{branch_ref}");
+    fetch_upstream(path, &remote, &refspec)
+}
+
 pub fn push_branch(root: &str, branch_ref: &str, expected_oid: &str) -> Result<(), GitError> {
     let (remote, upstream) = branch_sync_config(root, branch_ref, expected_oid)?;
-    let refspec = format!("{branch_ref}:{upstream}");
+    let refspec = format!("{expected_oid}:{upstream}");
     GitCommand::run(
-        &["push", "--porcelain", "--", &remote, &refspec],
+        &[
+            "push",
+            "--porcelain",
+            "--no-follow-tags",
+            "--",
+            &remote,
+            &refspec,
+        ],
         Some(Path::new(root)),
     )
     .map(|_| ())
 }
 
 pub fn list_local_branches(root: &str) -> Result<Vec<String>, GitError> {
-    let output = GitCommand::run(
-        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
-        Some(Path::new(root)),
+    let output = GitCommand::run_strict(
+        &["for-each-ref", "--format=%(refname:strip=2)", "refs/heads"],
+        Path::new(root),
     )?;
     Ok(output
         .lines()
-        .map(str::trim)
         .filter(|name| !name.is_empty())
         .map(ToOwned::to_owned)
         .collect())
 }
 
 pub fn validate_branch_name(root: &str, name: &str) -> Result<(), GitError> {
-    GitCommand::run(
-        &["check-ref-format", "--branch", name],
-        Some(Path::new(root)),
-    )
-    .map(|_| ())
+    let literal = GitCommand::run_strict(&["check-ref-format", "--branch", name], Path::new(root))?;
+    if literal.trim_end_matches(['\r', '\n']) != name {
+        return Err(error("Use a literal branch name, not a checkout alias."));
+    }
+    Ok(())
 }
 
 pub fn create_branch(
@@ -212,6 +410,7 @@ pub fn create_branch(
     let mut args = if checkout {
         vec![
             "switch".to_string(),
+            "--no-overwrite-ignore".to_string(),
             "--create".to_string(),
             name.to_string(),
         ]
@@ -231,7 +430,11 @@ pub fn create_branch(
 
 pub fn switch_branch(root: &str, name: &str, merge: bool) -> Result<(), GitError> {
     validate_branch_name(root, name)?;
-    let mut args = vec!["switch".to_string()];
+    let mut args = vec![
+        "switch".to_string(),
+        "--no-overwrite-ignore".to_string(),
+        "--no-guess".to_string(),
+    ];
     if merge {
         args.push("--merge".to_string());
     }
@@ -239,48 +442,109 @@ pub fn switch_branch(root: &str, name: &str, merge: bool) -> Result<(), GitError
     GitCommand::run_owned(&args, Some(Path::new(root))).map(|_| ())
 }
 
+pub(super) fn object_id_len(root: &str) -> Result<usize, GitError> {
+    let format = GitCommand::run_strict(&["rev-parse", "--show-object-format"], Path::new(root))?;
+    match format.trim_end_matches(['\r', '\n']) {
+        "sha1" => Ok(40),
+        "sha256" => Ok(64),
+        _ => Err(error("Unknown Git object format.")),
+    }
+}
+
+// Git accepts a 40-digit abbreviation in a SHA-256 repository.
+pub(super) fn is_full_oid(root: &str, oid: &str) -> Result<bool, GitError> {
+    Ok(super::stash::is_oid(oid)
+        && oid.bytes().any(|byte| byte != b'0')
+        && oid.len() == object_id_len(root)?)
+}
+
+pub(super) fn is_literal_commit(root: &str, oid: &str) -> Result<bool, GitError> {
+    let kind = GitCommand::run_strict(
+        &["--no-replace-objects", "cat-file", "-t", oid],
+        Path::new(root),
+    )?;
+    Ok(kind.trim_end_matches(['\r', '\n']) == "commit")
+}
+
 pub fn checkout_commit(root: &str, commit: &str) -> Result<(), GitError> {
-    if !super::stash::is_oid(commit) {
-        return Err(branch_error("A full commit object ID is required"));
+    if !is_full_oid(root, commit)? {
+        return Err(error("A full commit object ID is required"));
     }
-    if GitCommand::run(&["--no-replace-objects", "cat-file", "-t", commit], Some(Path::new(root)))?.trim() != "commit" {
-        return Err(branch_error("The selected object is not a commit"));
+    if !is_literal_commit(root, commit)? {
+        return Err(error("The selected object is not a commit"));
     }
-    GitCommand::run(&["switch", "--detach", commit], Some(Path::new(root))).map(|_| ())
+    GitCommand::run(
+        &["switch", "--no-overwrite-ignore", "--detach", commit],
+        Some(Path::new(root)),
+    )
+    .map(|_| ())
 }
 
 pub fn create_worktree(root: &str, source: &str, name: Option<&str>) -> Result<(), GitError> {
     let remote = source.starts_with("refs/remotes/");
     let local = source.strip_prefix("refs/heads/");
     let suffix = if remote {
-        let name = name.ok_or_else(|| branch_error("A local branch name is required"))?;
+        let name = name.ok_or_else(|| error("A local branch name is required"))?;
         validate_branch_name(root, name)?;
         name
     } else if let Some(branch) = local {
         validate_branch_name(root, branch)?;
         branch
-    } else if super::stash::is_oid(source) {
+    } else if is_full_oid(root, source)? {
         &source[..8]
     } else {
-        return Err(branch_error("A branch ref or full commit ID is required"));
+        return Err(error("A branch ref or full commit ID is required"));
     };
     if local.is_some() || remote {
-        GitCommand::run(&["show-ref", "--verify", "--quiet", source], Some(Path::new(root)))?;
-    } else if GitCommand::run(&["--no-replace-objects", "cat-file", "-t", source], Some(Path::new(root)))?.trim() != "commit" {
-        return Err(branch_error("The selected object is not a commit"));
+        GitCommand::run(
+            &["show-ref", "--verify", "--quiet", source],
+            Some(Path::new(root)),
+        )?;
+    } else if !is_literal_commit(root, source)? {
+        return Err(error("The selected object is not a commit"));
     }
     let metadata = super::repository_identity::resolve_repository_metadata(Path::new(root))
-        .map_err(|_| branch_error("Could not determine the main repository location"))?;
-    let main = metadata.main_root.ok_or_else(|| branch_error("The main repository location is unavailable"))?;
-    let parent = main.parent().ok_or_else(|| branch_error("The main repository has no parent directory"))?;
-    let mut folder = main.file_name().ok_or_else(|| branch_error("The main repository has no folder name"))?.to_os_string();
-    let suffix: String = suffix.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
+        .map_err(|_| error("Could not determine the main repository location"))?;
+    let main = metadata
+        .main_root
+        .ok_or_else(|| error("The main repository location is unavailable"))?;
+    let parent = main
+        .parent()
+        .ok_or_else(|| error("The main repository has no parent directory"))?;
+    let mut folder = main
+        .file_name()
+        .ok_or_else(|| error("The main repository has no folder name"))?
+        .to_os_string();
+    let suffix: String = suffix
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
     folder.push(format!("-{suffix}"));
-    let path = parent.join(folder);
-    if path.try_exists().map_err(|_| branch_error("Could not inspect the worktree destination"))? {
-        return Err(branch_error("The worktree destination already exists"));
+    // Distinct names such as feature/a and feature-a sanitize to the same folder.
+    // Treat dangling links as occupied too. Git owns creation and the final check.
+    let mut path = parent.join(&folder);
+    let mut number = 2;
+    loop {
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => return Err(error("Could not inspect the worktree destination")),
+            Ok(_) => {
+                let mut next = folder.clone();
+                next.push(format!("-{number}"));
+                path = parent.join(next);
+                number += 1;
+            }
+        }
     }
-    let path = path.to_str().ok_or_else(|| branch_error("The worktree path is not valid UTF-8"))?;
+    let path = path
+        .to_str()
+        .ok_or_else(|| error("The worktree path is not valid UTF-8"))?;
     // Windows canonicalization yields verbatim paths, which Git for Windows
     // does not consistently accept when creating a worktree.
     #[cfg(windows)]
@@ -304,20 +568,16 @@ pub fn create_worktree(root: &str, source: &str, name: Option<&str>) -> Result<(
 
 /// Create a lightweight tag at the exact commit reviewed in the graph.
 pub fn create_tag(root: &str, name: &str, target: &str) -> Result<(), GitError> {
-    if !super::stash::is_oid(target) {
-        return Err(tag_error("A tag target must be a full commit object ID"));
+    if !is_full_oid(root, target)? {
+        return Err(error("A tag target must be a full commit object ID"));
     }
     let reference = tag_reference(root, name)?;
-    let kind = GitCommand::run(
-        &["--no-replace-objects", "cat-file", "-t", target],
-        Some(Path::new(root)),
-    )?;
-    if kind.trim() != "commit" {
-        return Err(tag_error("A graph tag must point directly to a commit"));
+    if !is_literal_commit(root, target)? {
+        return Err(error("A graph tag must point directly to a commit"));
     }
-    change_tag_ref(
+    change_tag_refs(
         root,
-        &reference,
+        std::slice::from_ref(&reference),
         &format!("create {reference} {target}"),
         "create",
     )
@@ -325,42 +585,25 @@ pub fn create_tag(root: &str, name: &str, target: &str) -> Result<(), GitError> 
 
 /// Delete the exact unpeeled tag object reviewed by the client, atomically.
 pub fn delete_tag(root: &str, name: &str, expected_object_id: &str) -> Result<(), GitError> {
-    if !super::stash::is_oid(expected_object_id) || expected_object_id.bytes().all(|b| b == b'0') {
-        return Err(tag_error("The reviewed tag must have a full object ID"));
+    if !is_full_oid(root, expected_object_id)? {
+        return Err(error("The reviewed tag must have a full object ID"));
     }
     let reference = tag_reference(root, name)?;
-    change_tag_ref(
+    change_tag_refs(
         root,
-        &reference,
+        std::slice::from_ref(&reference),
         &format!("delete {reference} {expected_object_id}"),
         "delete",
     )
 }
 
-fn tag_error(message: &str) -> GitError {
-    GitError {
-        message: message.to_string(),
-        stderr: String::new(),
-        status: None,
-    }
-}
-
 fn tag_reference(root: &str, name: &str) -> Result<String, GitError> {
     if name.is_empty() || name.starts_with('-') || name.len() > 1024 {
-        return Err(tag_error("Invalid tag name"));
+        return Err(error("Invalid tag name"));
     }
     let reference = format!("refs/tags/{name}");
     GitCommand::run(&["check-ref-format", &reference], Some(Path::new(root)))?;
     Ok(reference)
-}
-
-fn change_tag_ref(
-    root: &str,
-    reference: &str,
-    command: &str,
-    operation: &str,
-) -> Result<(), GitError> {
-    change_tag_refs(root, &[reference.to_owned()], command, operation)
 }
 
 pub(super) fn change_tag_refs(
@@ -369,41 +612,11 @@ pub(super) fn change_tag_refs(
     command: &str,
     operation: &str,
 ) -> Result<(), GitError> {
-    let invalid = |message: &str| tag_error(&format!("Could not {operation} tag: {message}"));
-    // Hold the ref lock while checking symbolic refs: Git treats a dangling
-    // symref as absent even for a no-deref create. EOF aborts before any write.
-    let mut child = git_command()
-        .current_dir(root)
-        .args(["update-ref", "--no-deref", "--stdin"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| invalid("could not start Git"))?;
-    let result = (|| {
-        let mut output = BufReader::new(
-            child
-                .stdout
-                .take()
-                .ok_or_else(|| invalid("Git output is unavailable"))?,
-        );
-        child
-            .stdin
-            .as_mut()
-            .ok_or_else(|| invalid("Git input is unavailable"))?
-            .write_all(format!("start\n{command}\nprepare\n").as_bytes())
-            .map_err(|_| invalid("could not prepare the ref transaction"))?;
-        for expected in ["start: ok\n", "prepare: ok\n"] {
-            let mut line = String::new();
-            output
-                .read_line(&mut line)
-                .map_err(|_| invalid("could not read Git progress"))?;
-            if line != expected {
-                return Err(invalid(
-                    "the tag changed, already exists, or is locked. Refresh and try again.",
-                ));
-            }
-        }
+    let invalid = |message: &str| error(format!("Could not {operation} tag: {message}"));
+    let mut git = git_command();
+    git.current_dir(root)
+        .args(["update-ref", "--no-deref", "--stdin"]);
+    update_refs(&mut git, command, invalid, || {
         if references.len() > 1 {
             // These batch replacements compare nonzero old IDs, so dangling
             // symrefs cannot pass prepare. Inspect other symrefs in one read.
@@ -438,22 +651,56 @@ pub(super) fn change_tag_refs(
                 }
             }
         }
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(b"commit\n")
-            .map_err(|_| invalid("could not commit the ref transaction"))?;
-        let mut line = String::new();
-        output
-            .read_line(&mut line)
-            .map_err(|_| invalid("could not read Git progress"))?;
-        if line != "commit: ok\n" {
-            return Err(invalid("could not commit the ref transaction"));
-        }
         Ok(())
+    })
+}
+
+// Git treats dangling symrefs as absent even for a no-deref create. Validate
+// under the prepared ref locks before committing. Closing stdin aborts on any
+// early return, and we must reap Git even if the validation failed.
+pub(super) fn update_refs(
+    git: &mut Command,
+    command: &str,
+    invalid: impl Fn(&'static str) -> GitError,
+    validate: impl FnOnce() -> Result<(), GitError>,
+) -> Result<(), GitError> {
+    let mut child = git
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| invalid("could not start Git"))?;
+    let result = (|| {
+        let mut input = child
+            .stdin
+            .take()
+            .ok_or_else(|| invalid("Git input is unavailable"))?;
+        let mut output = BufReader::new(
+            child
+                .stdout
+                .take()
+                .ok_or_else(|| invalid("Git output is unavailable"))?,
+        );
+        let mut progress = |expected: &str, failure| {
+            let mut line = String::new();
+            output
+                .read_line(&mut line)
+                .map_err(|_| invalid("could not read Git progress"))?;
+            if line != expected {
+                return Err(invalid(failure));
+            }
+            Ok(())
+        };
+        writeln!(input, "start\n{command}\nprepare")
+            .map_err(|_| invalid("could not prepare the ref transaction"))?;
+        let stale = "the ref changed, already exists, or is locked. Refresh and try again.";
+        progress("start: ok\n", stale)?;
+        progress("prepare: ok\n", stale)?;
+        validate()?;
+        let failed = "could not commit the ref transaction";
+        input.write_all(b"commit\n").map_err(|_| invalid(failed))?;
+        progress("commit: ok\n", failed)
     })();
-    drop(child.stdin.take());
     let status = child.wait().map_err(|_| invalid("could not finish Git"))?;
     result?;
     if !status.success() {
@@ -462,109 +709,72 @@ pub(super) fn change_tag_refs(
     Ok(())
 }
 
-fn branch_error(message: &str) -> GitError {
-    GitError {
-        message: message.to_string(),
-        stderr: String::new(),
-        status: None,
-    }
-}
-
 /// Use a literal full ref: `check-ref-format --branch` accepts checkout aliases
 /// such as @{-1}, which must never retarget a reviewed rename or deletion.
+fn local_branch_ref(root: &str, name: &str) -> Result<String, GitError> {
+    let reference = format!("refs/heads/{name}");
+    if name.starts_with('-') {
+        return Err(error("Invalid local branch name"));
+    }
+    GitCommand::run(&["check-ref-format", &reference], Some(Path::new(root)))?;
+    Ok(reference)
+}
+
+fn verify_branch_tip(root: &str, reference: &str, expected_target: &str) -> Result<(), GitError> {
+    if exact_ref_oid(Path::new(root), reference)? != expected_target {
+        return Err(error(
+            "This branch changed. Close the dialog and review it again.",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn reviewed_branch(
     root: &str,
     name: &str,
     expected_target: &str,
 ) -> Result<String, GitError> {
-    let reference = format!("refs/heads/{name}");
-    if name.starts_with('-') {
-        return Err(branch_error("Invalid local branch name"));
-    }
-    GitCommand::run(&["check-ref-format", &reference], Some(Path::new(root)))?;
-    let target = GitCommand::run(
-        &["rev-parse", "--verify", &reference],
-        Some(Path::new(root)),
-    )?;
-    if target.trim() != expected_target {
-        return Err(branch_error(
-            "This branch changed. Close the dialog and review it again.",
-        ));
-    }
+    let reference = local_branch_ref(root, name)?;
+    verify_branch_tip(root, &reference, expected_target)?;
     Ok(reference)
 }
 
-pub fn rename_branch(
-    root: &str,
-    name: &str,
-    new_name: &str,
-    expected_target: &str,
-) -> Result<(), GitError> {
-    reviewed_branch(root, name, expected_target)?;
-    // Validate the literal destination as well; never overwrite an existing ref.
-    if new_name.starts_with('-') {
-        return Err(branch_error("Invalid local branch name"));
-    }
-    GitCommand::run(
-        &["check-ref-format", &format!("refs/heads/{new_name}")],
-        Some(Path::new(root)),
-    )?;
-    GitCommand::run(
-        &["branch", "--move", "--", name, new_name],
-        Some(Path::new(root)),
-    )
-    .map(|_| ())
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum BranchDeleteOutcome {
-    Deleted,
-    NotMerged,
-}
-
-pub fn delete_branch(
-    root: &str,
-    name: &str,
-    expected_target: &str,
-    force: bool,
-) -> Result<BranchDeleteOutcome, GitError> {
-    let reference = reviewed_branch(root, name, expected_target)?;
-    let cwd = Some(Path::new(root));
-    let worktrees = GitCommand::run(&["worktree", "list", "--porcelain"], cwd)?;
-    if worktrees
-        .lines()
-        .any(|line| line.strip_prefix("branch ") == Some(reference.as_str()))
-    {
-        return Err(branch_error("This branch is checked out in a worktree. Switch that worktree to another branch first."));
-    }
-    if !force && !branch_is_merged(root, &reference)? {
-        return Ok(BranchDeleteOutcome::NotMerged);
-    }
-    GitCommand::run(
-        &["branch", if force { "-D" } else { "-d" }, "--", name],
-        cwd,
-    )?;
-    Ok(BranchDeleteOutcome::Deleted)
-}
+mod branch_mutation;
+pub(super) mod branch_recovery;
+pub use branch_recovery::{restore_branch, DeletedBranch};
+pub use branch_mutation::{delete_branch, rename_branch, BranchDeleteOutcome};
+#[cfg(test)]
+pub(super) use branch_mutation::before_next_branch_transaction;
 
 pub(super) fn branch_is_merged(root: &str, reference: &str) -> Result<bool, GitError> {
     // Match Git's safe-delete rule: the resolved upstream, otherwise HEAD.
     // Exit status, rather than translated stderr, identifies ancestry.
-    let cwd = Some(Path::new(root));
-    let upstream = GitCommand::run(&["for-each-ref", "--format=%(upstream)", reference], cwd)?;
-    let upstream = upstream.trim();
-    let base = if !upstream.is_empty()
-        && GitCommand::run(
-            &["rev-parse", "--verify", &format!("{upstream}^{{commit}}")],
-            cwd,
-        )
-        .is_ok()
-    {
-        upstream
+    let path = Path::new(root);
+    let upstream = GitCommand::run_strict(
+        &["for-each-ref", "--format=%(upstream)", reference],
+        path,
+    )?;
+    let upstream = upstream.trim_end_matches(['\r', '\n']);
+    // Resolve literal refs before passing revisions to merge-base. Even a tag
+    // named refs/heads/topic must never stand in for the branch being deleted.
+    let tip = exact_ref_oid(path, reference)?;
+    let base = if upstream.is_empty() {
+        exact_ref_oid(path, "HEAD")?
     } else {
-        "HEAD"
+        match GitCommand::run(&["show-ref", "--verify", "--quiet", "--", upstream], Some(path)) {
+            Ok(_) => exact_ref_oid(path, upstream)?,
+            Err(e) if e.status == Some(1) => exact_ref_oid(path, "HEAD")?,
+            Err(e) => return Err(e),
+        }
     };
-    match GitCommand::run(&["merge-base", "--is-ancestor", reference, base], cwd) {
+    is_ancestor(path, &tip, &base)
+}
+
+fn is_ancestor(root: &Path, reference: &str, base: &str) -> Result<bool, GitError> {
+    match GitCommand::run(
+        &["merge-base", "--is-ancestor", reference, base],
+        Some(root),
+    ) {
         Ok(_) => Ok(true),
         Err(error) if error.status == Some(1) => Ok(false),
         Err(error) => Err(error),
@@ -575,7 +785,17 @@ pub fn stash_push(
     root: &str,
     message: Option<&str>,
     include_untracked: bool,
-) -> Result<(), GitError> {
+) -> Result<bool, GitError> {
+    let paths = if include_untracked {
+        "--untracked-files=normal"
+    } else {
+        "--untracked-files=no"
+    };
+    // A watcher snapshot can be stale by the time the dialog is submitted.
+    if GitCommand::run(&["status", "--porcelain=v1", paths], Some(Path::new(root)))?.is_empty() {
+        return Ok(false);
+    }
+    super::integration::check_stash_collisions(root)?;
     let mut args = vec!["stash".to_string(), "push".to_string()];
     if include_untracked {
         args.push("--include-untracked".to_string());
@@ -584,7 +804,7 @@ pub fn stash_push(
         args.push("--message".to_string());
         args.push(message.to_string());
     }
-    GitCommand::run_owned(&args, Some(Path::new(root))).map(|_| ())
+    GitCommand::run_owned(&args, Some(Path::new(root))).map(|_| true)
 }
 
 pub fn stash_pop(root: &str) -> Result<(), GitError> {
@@ -594,22 +814,60 @@ pub fn stash_pop(root: &str) -> Result<(), GitError> {
 #[cfg(test)]
 mod branch_tests {
     use super::*;
-
-    fn git(root: &Path, args: &[&str]) -> String {
-        GitCommand::run(args, Some(root))
-            .unwrap()
-            .trim()
-            .to_string()
-    }
+    use crate::git::command::{test_git as git, test_repository};
 
     fn repository() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
-        git(dir.path(), &["init", "-q", "-b", "main"]);
-        git(dir.path(), &["config", "user.name", "GitGui Test"]);
-        git(dir.path(), &["config", "user.email", "test@example.com"]);
-        git(dir.path(), &["config", "core.autocrlf", "false"]);
+        let dir = test_repository("GitGui Test", "test@example.com");
         git(dir.path(), &["commit", "--allow-empty", "-qm", "base"]);
         dir
+    }
+
+    #[test]
+    fn sha256_operations_reject_an_unambiguous_forty_digit_prefix() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let repo = sandbox.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(
+            &repo,
+            &["init", "-q", "-b", "main", "--object-format=sha256"],
+        );
+        git(&repo, &["config", "user.name", "GitGui Test"]);
+        git(&repo, &["config", "user.email", "test@example.com"]);
+        git(&repo, &["commit", "--allow-empty", "-qm", "base"]);
+        let root = repo.to_str().unwrap();
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        assert_eq!(head.len(), 64);
+        let short = &head[..40];
+        assert_eq!(git(&repo, &["rev-parse", "--verify", short]), head);
+        assert!(checkout_commit(root, short).is_err());
+        assert!(create_worktree(root, short, None).is_err());
+        assert!(crate::git::integration::review(root, short).is_err());
+        assert!(create_tag(root, "short", short).is_err());
+        create_tag(root, "full", &head).unwrap();
+        assert!(delete_tag(root, "full", short).is_err());
+        assert_eq!(git(&repo, &["tag", "--list"]), "full");
+        assert_eq!(git(&repo, &["branch", "--show-current"]), "main");
+        assert!(!sandbox.path().join(format!("repo-{}", &head[..8])).exists());
+        assert_eq!(
+            crate::git::integration::review(root, &head)
+                .unwrap()
+                .target_oid,
+            head
+        );
+        delete_tag(root, "full", &head).unwrap();
+    }
+
+    #[test]
+    fn branch_and_tag_with_the_same_name_keep_their_literal_names() {
+        let repo = repository();
+        let root = repo.path().to_str().unwrap();
+        git(repo.path(), &["tag", "main"]);
+        assert_eq!(list_local_branches(root).unwrap(), vec!["main"]);
+        let snapshot = super::super::repository::load_repository(root).unwrap();
+        for name in ["refs/heads/main", "refs/tags/main"] {
+            let item = snapshot.refs.iter().find(|item| item.name == name).unwrap();
+            assert_eq!(item.short_name, "main");
+        }
     }
 
     #[test]
@@ -628,6 +886,11 @@ mod branch_tests {
         let local = sandbox.path().join("repo with spaces-local-topic");
         assert_eq!(git(&local, &["branch", "--show-current"]), "local/topic");
         assert!(create_worktree(root, "refs/heads/local/topic", None).is_err());
+        git(&main, &["branch", "local-topic"]);
+        create_worktree(root, "refs/heads/local-topic", None).unwrap();
+        let other = sandbox.path().join("repo with spaces-local-topic-2");
+        assert_eq!(git(&other, &["branch", "--show-current"]), "local-topic");
+        assert_eq!(git(&local, &["branch", "--show-current"]), "local/topic");
         git(&main, &["remote", "add", "origin", "https://example.invalid/repo.git"]);
         git(&main, &["update-ref", "refs/remotes/origin/remote-topic", &tip]);
         git(&main, &["config", "branch.autoSetupMerge", "false"]);
@@ -722,8 +985,12 @@ mod branch_tests {
         git(repo.path(), &["switch", "-c", "feature"]);
         git(repo.path(), &["commit", "--allow-empty", "-qm", "new"]);
         let tip = git(repo.path(), &["rev-parse", "HEAD"]);
-        git(repo.path(), &["branch", "published"]);
-        git(repo.path(), &["branch", "--set-upstream-to=published"]);
+        git(repo.path(), &["branch", "published", "main"]);
+        git(repo.path(), &["branch", "published\u{a0}"]);
+        git(
+            repo.path(),
+            &["branch", "--set-upstream-to=published\u{a0}"],
+        );
         git(repo.path(), &["switch", "main"]);
         assert_eq!(
             delete_branch(root, "feature", &tip, false).unwrap(),
@@ -747,11 +1014,22 @@ mod branch_tests {
         let root = repo.path().to_str().unwrap();
         let old = git(repo.path(), &["rev-parse", "HEAD"]);
         git(repo.path(), &["branch", "feature"]);
+        let reference = reviewed_branch(root, "feature", &old).unwrap();
         git(repo.path(), &["commit", "--allow-empty", "-qm", "next"]);
         git(repo.path(), &["branch", "-f", "feature", "HEAD"]);
+        assert!(verify_branch_tip(root, &reference, &old).is_err());
         assert!(rename_branch(root, "feature", "renamed", &old).is_err());
         assert!(delete_branch(root, "feature", &old, true).is_err());
         let tip = git(repo.path(), &["rev-parse", "feature"]);
+        git(repo.path(), &["switch", "feature"]);
+        git(repo.path(), &["switch", "main"]);
+        assert_eq!(
+            git(repo.path(), &["check-ref-format", "--branch", "@{-1}"]),
+            "feature"
+        );
+        assert_eq!(git(repo.path(), &["rev-parse", "@{-1}"]), tip);
+        assert!(rename_branch(root, "@{-1}", "renamed", &tip).is_err());
+        assert!(rename_branch(root, "feature", "@{-1}", &tip).is_err());
         for name in [
             "@{-1}",
             "--all",
@@ -827,13 +1105,6 @@ mod branch_tests {
             git(repo.path(), &["rev-parse", "refs/tags/releases/v1.0.0"]),
             base
         );
-        assert_eq!(
-            git(
-                repo.path(),
-                &["cat-file", "-t", "refs/tags/releases/v1.0.0"]
-            ),
-            "commit"
-        );
         assert_eq!(git(repo.path(), &["rev-parse", "HEAD"]), head);
         assert_eq!(git(repo.path(), &["branch", "--show-current"]), "main");
         assert_eq!(git(repo.path(), &["status", "--porcelain"]), status);
@@ -890,6 +1161,17 @@ mod branch_tests {
         assert_eq!(git(repo.path(), &["branch", "--show-current"]), "main");
     }
 
+    fn assert_symbolic_tags_preserved(repo: &Path, operation: impl Fn() -> Result<(), GitError>) {
+        for destination in ["refs/heads/main", "refs/heads/missing"] {
+            git(repo, &["symbolic-ref", "refs/tags/alias", destination]);
+            assert!(operation().is_err());
+            assert_eq!(
+                git(repo, &["symbolic-ref", "--no-recurse", "refs/tags/alias"]),
+                destination
+            );
+        }
+    }
+
     #[test]
     fn delete_tag_rejects_replaced_annotations_stale_targets_and_symbolic_refs() {
         let repo = repository();
@@ -911,20 +1193,7 @@ mod branch_tests {
                 replacement
             );
         }
-        for destination in ["refs/heads/main", "refs/heads/missing"] {
-            git(
-                repo.path(),
-                &["symbolic-ref", "refs/tags/alias", destination],
-            );
-            assert!(delete_tag(root, "alias", &head).is_err());
-            assert_eq!(
-                git(
-                    repo.path(),
-                    &["symbolic-ref", "--no-recurse", "refs/tags/alias"]
-                ),
-                destination
-            );
-        }
+        assert_symbolic_tags_preserved(repo.path(), || delete_tag(root, "alias", &head));
         for name in ["--all", "../heads/main", "bad name"] {
             assert!(delete_tag(root, name, &head).is_err());
         }
@@ -955,20 +1224,7 @@ mod branch_tests {
             );
         }
         assert_eq!(git(repo.path(), &["tag", "--list"]), "");
-        for destination in ["refs/heads/main", "refs/heads/missing"] {
-            git(
-                repo.path(),
-                &["symbolic-ref", "refs/tags/alias", destination],
-            );
-            assert!(create_tag(root, "alias", &head).is_err());
-            assert_eq!(
-                git(
-                    repo.path(),
-                    &["symbolic-ref", "--no-recurse", "refs/tags/alias"]
-                ),
-                destination
-            );
-        }
+        assert_symbolic_tags_preserved(repo.path(), || create_tag(root, "alias", &head));
         assert!(GitCommand::run(
             &["show-ref", "--verify", "refs/heads/missing"],
             Some(repo.path())

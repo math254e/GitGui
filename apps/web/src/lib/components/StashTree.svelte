@@ -7,6 +7,7 @@
   import { dismissContextMenu, showContextMenu } from "$lib/contextMenu";
   import { stashMenuItems, type StashCapabilities } from "$lib/workspace/stash-menu";
   import type { StashAction } from "$lib/workspace/stash-operations";
+  import { highlightMenuRow, treeBaseCSS, treeFileRow, treeKeyboardRow } from "./sidebar-tree";
 
   let { stashes, selectedStash = null, contextKey, capabilities, onSelect, onAction, commitsByHash = new Map<string, CommitInfo>() }: {
     stashes: StashInfo[];
@@ -63,9 +64,7 @@
           padding-right: 6px;
           white-space: nowrap;
         }
-        [data-file-tree-virtualized-scroll="true"] { scrollbar-gutter: auto; }
-        [data-type="item"][data-item-focused="true"]::before,
-        [data-type="item"]:focus-visible::before { outline: none; }
+        ${treeBaseCSS}
         [data-item-section="content"] { display: none; }
         [data-item-section="decoration"] {
           flex: 1 1 auto;
@@ -140,12 +139,6 @@
     } finally { syncingSelection = false; }
   }
 
-  function contextRow(event: Event) {
-    return event.composedPath().find((value): value is HTMLElement =>
-      value instanceof HTMLElement && value.getAttribute("data-type") === "item" && value.getAttribute("data-item-type") === "file",
-    );
-  }
-
   function syncRowLabels() {
     for (const row of host?.shadowRoot?.querySelectorAll<HTMLElement>('[data-type="item"]') ?? []) {
       const stash = stashByPath.get(row.dataset.itemPath ?? "");
@@ -161,13 +154,8 @@
     const captured = { ...stash };
     // Keep the current selection/diff when opening a menu on another stash.
     const menu = showContextMenu(stashMenuItems(capabilities), position, owner, { width: 250 });
-    const highlight = document.createElement("style");
+    const highlight = highlightMenuRow(host, path);
     highlight.dataset.stashMenuHighlight = "true";
-    highlight.textContent = `[data-type="item"][data-item-path="${CSS.escape(path)}"] {
-      background-color: var(--trees-bg-muted);
-      --truncate-marker-background-overlay-color: var(--trees-bg-muted);
-    }`;
-    host?.shadowRoot?.append(highlight);
     void menu.then((action) => {
       highlight.remove();
       if (!destroyed && key === contextKey && stashByPath.has(path) && action && capabilities[action]) onAction(action, captured);
@@ -175,14 +163,14 @@
   }
 
   function handleContextMenu(event: MouseEvent) {
-    const row = contextRow(event);
+    const row = treeFileRow(event.composedPath());
     if (!row) return;
     event.preventDefault();
     openMenu(row, { x: event.clientX, y: event.clientY });
   }
 
   function handleClick(event: MouseEvent) {
-    const row = contextRow(event);
+    const row = treeFileRow(event.composedPath());
     const path = row?.dataset.itemPath;
     // A selected row must still reopen its details when its diff is visible.
     if (event.button === 0 && path === selectedPath) {
@@ -192,7 +180,7 @@
   }
 
   function handleKeydown(event: KeyboardEvent) {
-    const row = contextRow(event) ?? host?.shadowRoot?.querySelector<HTMLElement>('[data-item-focused="true"][data-item-type="file"]');
+    const row = treeKeyboardRow(event, host);
     if (!row) return;
     if (event.key === "Enter" && row.dataset.itemPath === selectedPath) {
       event.preventDefault();

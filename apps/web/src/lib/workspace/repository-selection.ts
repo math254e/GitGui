@@ -1,5 +1,5 @@
 import { reconcileWorkingTreeFile } from "$lib/client-runtime/file-selection";
-import type { RepositorySnapshot } from "$lib/types/repository";
+import type { RepositorySnapshot } from "@gitgui/contracts";
 import { reconcileSelectedStash } from "./stash-selection";
 import type { SelectedGraphItem, WorkspaceRepo } from "./types";
 
@@ -26,15 +26,15 @@ function reconcileGraphSelection(selection: SelectedGraphItem | null, snapshot: 
     const commit = snapshot.commits.find((candidate) => candidate.hash === selection.commit.hash);
     if (commit) return { type: "commit", commit };
   }
-  if (selection.type === "changes" && snapshot.status.changedFiles.length) return { type: "changes" };
   return initialGraphSelection(snapshot);
 }
 
 function reconcileFileSelection(previous: WorkspaceRepo | undefined, graph: SelectedGraphItem | null, snapshot: RepositorySnapshot | undefined): WorkspaceRepo["selectedFile"] {
   if (!snapshot) return previous?.selectedFile ?? null;
   if (graph?.type === "changes") {
-    return reconcileWorkingTreeFile(previous?.selectedFile ?? null,
-      previous?.selectedFileSource === "staged" ? "staged" : "workingTree", snapshot);
+    if (previous?.selectedGraphItem?.type !== "changes") return null;
+    return reconcileWorkingTreeFile(previous.selectedFile,
+      previous.selectedFileSource === "staged" ? "staged" : "workingTree", snapshot);
   }
   if (graph?.type === "commit" && previous?.selectedGraphItem?.type === "commit" &&
       graph.commit.hash === previous.selectedGraphItem.commit.hash) return previous.selectedFile;
@@ -55,7 +55,7 @@ export function reconcileRepositorySelection(previous: WorkspaceRepo | undefined
     selectedGraphItem: graph,
     selectionInitialized: previous?.selectionInitialized || Boolean(snapshot),
     selectedFile: file,
-    selectedFileSource: graph?.type === "changes" && file ? previous?.selectedFileSource ?? "workingTree" : null,
+    selectedFileSource: file ? previous?.selectedFileSource ?? "workingTree" : null,
     selectedChangePaths: previous?.selectedChangePaths ?? [],
     selectedChangeSource: graph?.type === "changes" ? previous?.selectedChangeSource ?? "workingTree" : null,
   };

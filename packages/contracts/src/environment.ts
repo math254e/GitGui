@@ -8,13 +8,7 @@
  */
 import * as Schema from "effect/Schema";
 
-const isNonBlank = Schema.makeFilter((value: string) => value.trim().length > 0, {
-  expected: "a non-blank string",
-  toJsonSchema: () => [{ minLength: 1 }, true],
-  arbitraryConstraint: { minLength: 1 },
-});
-
-export const TrimmedNonEmptyString = Schema.Trimmed.check(isNonBlank);
+export const TrimmedNonEmptyString = Schema.Trimmed.check(Schema.isNonEmpty());
 
 export const EnvironmentId = TrimmedNonEmptyString.pipe(
   Schema.brand<"EnvironmentId">("EnvironmentId"),
@@ -55,7 +49,9 @@ export type EnvironmentAuthPolicy = typeof EnvironmentAuthPolicy.Type;
 /** Stable, versioned description of one running backend environment. */
 export const EnvironmentDescriptor = Schema.Struct({
   schemaVersion: Schema.Number,
-  environmentId: EnvironmentId,
+  environmentId: EnvironmentId.check(Schema.makeFilter(isValidEnvironmentId, {
+    expected: "an environment ID without control characters and at most 256 UTF-8 bytes",
+  })),
   label: Schema.String,
   serverVersion: Schema.String,
   protocolVersion: Schema.Number,

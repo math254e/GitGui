@@ -1,4 +1,5 @@
 import { sameRepository, scopedRepositoryKey } from "@gitgui/client-runtime/workspace";
+import type { RepositorySummary } from "@gitgui/contracts";
 import type { RepositoryRouteAdapter, RepositoryRouteCandidate } from "./repository-routing";
 import type { WorkspaceStore } from "./workspace-store.svelte";
 
@@ -6,21 +7,18 @@ import type { WorkspaceStore } from "./workspace-store.svelte";
 export function createApplicationRouteAdapter(store: WorkspaceStore, legacySelectedEnvironmentId?: string): RepositoryRouteAdapter {
   return {
     get snapshot() {
-      const entries = store.environmentEntries;
-      const environmentIds = entries.map((entry) => entry.registration.environmentId);
+      const environmentIds: string[] = [];
       const candidates = new Map<string, RepositoryRouteCandidate>();
-      const add = (environmentId: string, repositoryId: string, path: string) => {
-        const entry = entries.find((item) => item.registration.environmentId === environmentId);
-        if (!entry) return;
-        const target = { environmentId, repositoryId };
-        candidates.set(scopedRepositoryKey(target), { target, environmentLabel: entry.registration.displayName, path });
-      };
-      for (const environmentId of environmentIds) {
-        for (const repository of store.environmentCatalogs[environmentId]?.repositories ?? []) {
-          add(environmentId, repository.id, repository.root || repository.path);
-        }
+      for (const { registration } of store.environmentEntries) {
+        const { environmentId, displayName } = registration;
+        environmentIds.push(environmentId);
+        const add = (repository: RepositorySummary) => {
+          const target = { environmentId, repositoryId: repository.id };
+          candidates.set(scopedRepositoryKey(target), { target, environmentLabel: displayName, path: repository.root || repository.path });
+        };
+        for (const repository of store.environmentCatalogs[environmentId]?.repositories ?? []) add(repository);
         for (const item of Object.values(store.environmentViews[environmentId]?.workspaceState?.repositories ?? {})) {
-          add(environmentId, item.repository.id, item.repository.root || item.repository.path);
+          add(item.repository);
         }
       }
       const activeTarget = store.activeApplicationTab?.target ?? null;

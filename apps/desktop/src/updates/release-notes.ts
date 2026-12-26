@@ -1,11 +1,9 @@
 /**
  * Adapted from T3 Code apps/desktop/src/updates/releaseNotes.ts,
  * 70cd258d8aac43ea57494527b00bf36de3efa6c0.
- * Divergences: GitGui displays bounded plain text instead of normalized release
- * groups; it keeps at most six notes and bounds input/output size. Numeric
- * entities yielding surrogate code points are retained literally because they
- * are not Unicode scalar values; own-property lookup preserves unknown named
- * entities, and control stripping runs after decoding to cover encoded controls.
+ * GitGui displays at most six notes as bounded plain text. Unknown named
+ * entities and non-scalar numeric references stay literal. A single pass
+ * removes controls, including encoded carriage returns, after decoding.
  */
 
 const HTML_ENTITY_REPLACEMENTS: Readonly<Record<string, string>> = {
@@ -18,13 +16,8 @@ const HTML_ENTITY_REPLACEMENTS: Readonly<Record<string, string>> = {
 };
 
 function decodeCodePoint(codePoint: number, entity: string): string {
-  // Keep malformed and non-scalar numeric references intact instead of throwing.
-  if (
-    !Number.isInteger(codePoint) ||
-    codePoint < 0 ||
-    codePoint > 0x10ffff ||
-    (codePoint >= 0xd800 && codePoint <= 0xdfff)
-  ) {
+  // The entity matcher supplies only unsigned decimal or hexadecimal digits.
+  if (codePoint > 0x10ffff || (codePoint >= 0xd800 && codePoint <= 0xdfff)) {
     return `&${entity};`;
   }
   return String.fromCodePoint(codePoint);
@@ -65,7 +58,6 @@ export function releaseNotesText(value: unknown): string {
 
   // Decode after markup removal so decoded angle brackets remain literal text.
   return decodeHtmlEntities(plainText)
-    .replace(/\r/g, "")
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, "")
+    .replace(/[\u0000-\u0008\u000b-\u001f]/g, "")
     .trim().slice(0, 8_000);
 }

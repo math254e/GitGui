@@ -1,15 +1,12 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { modalDialog } from "./modal-dialog";
   import type { StashDialog } from "$lib/workspace/stash-operations";
   let { review, onSubmit, onCancel }: { review: StashDialog; onSubmit: (value: string) => void; onCancel: () => void } = $props();
-  let dialog: HTMLDialogElement;
-  let cancel: HTMLButtonElement;
   let value = $state("");
   const title = $derived(review.action === "selected" ? `Stash ${review.source} changes` : review.action === "drop" ? "Delete stash?" : review.action === "pop" ? "Pop stash?" : "Create branch from stash");
-  onMount(() => { dialog.showModal(); cancel.focus(); });
 </script>
 
-<dialog bind:this={dialog} class="m-auto w-[calc(100%-2rem)] max-w-md rounded-none border border-[var(--app-theme-border)] bg-[var(--app-theme-surface-overlay)] p-4 text-[var(--app-theme-text)] shadow-xl backdrop:bg-black/50"
+<dialog use:modalDialog class="m-auto w-[calc(100%-2rem)] max-w-md rounded-none border border-[var(--app-theme-border)] bg-[var(--app-theme-surface-overlay)] p-4 text-[var(--app-theme-text)] shadow-xl backdrop:bg-black/50"
   aria-labelledby="stash-review-title" oncancel={(event) => { event.preventDefault(); onCancel(); }}>
   <form onsubmit={(event) => { event.preventDefault(); if (review.action !== "branch" || value.trim()) onSubmit(value); }}>
     <h2 id="stash-review-title" class="text-base font-semibold">{title}</h2>
@@ -38,7 +35,7 @@
         autocomplete="off" bind:value required={review.action === "branch"} />
     {/if}
     <div class="mt-3 flex justify-end gap-2">
-      <button bind:this={cancel} type="button" class="border border-[var(--app-theme-border)] px-3 py-1.5 text-sm hover:bg-[var(--app-theme-sidebar-row-hover)]" onclick={onCancel}>Cancel</button>
+      <button data-dialog-initial-focus type="button" class="border border-[var(--app-theme-border)] px-3 py-1.5 text-sm hover:bg-[var(--app-theme-sidebar-row-hover)]" onclick={onCancel}>Cancel</button>
       <button type="submit" class="border border-[var(--app-theme-border)] px-3 py-1.5 text-sm hover:bg-[var(--app-theme-sidebar-row-hover)] disabled:opacity-45" disabled={review.action === "branch" && !value.trim()}>
         {review.action === "selected" ? "Stash changes" : review.action === "drop" ? "Delete stash" : review.action === "pop" ? "Pop stash" : "Create branch"}
       </button>

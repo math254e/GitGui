@@ -4,8 +4,7 @@ import type { UpdateEngineEvents } from "./desktop-updates.js";
 import type { UpdateDiagnostic } from "./update-diagnostics.js";
 
 const { updater } = vi.hoisted(() => ({ updater: {
-  logger: undefined as unknown, autoDownload: true, autoInstallOnAppQuit: true,
-  allowPrerelease: true, channel: "nightly", allowDowngrade: true, disableWebInstaller: false,
+  logger: undefined as unknown,
   setFeedURL: vi.fn(), on: vi.fn(), removeListener: vi.fn(),
 } }));
 vi.mock("electron-updater", () => ({ default: { autoUpdater: updater, CancellationToken: class {} } }));
@@ -31,7 +30,6 @@ describe("packaged updater diagnostic boundary", () => {
     expect(() => engine.configure()).toThrow(mode === "invalid" ? "Invalid update feed" : "Could not configure update feed");
     expect(records).toEqual([{ component: "desktop-updates", operation: "feed", channel: "latest",
       errorTag: "ElectronUpdaterFeedConfigurationError" }]);
-    expect(JSON.stringify(records)).not.toContain("secret");
   });
 
   it("keeps free-form library logging disabled and reports late errors after unsubscription", () => {
@@ -51,7 +49,6 @@ describe("packaged updater diagnostic boundary", () => {
     expect(events.error).toHaveBeenCalledOnce();
     expect(records).toEqual([{ component: "desktop-updates", operation: "background", channel: "latest",
       errorTag: "DesktopUpdaterReportedError" }]);
-    expect(JSON.stringify(records)).not.toContain("secret");
     // Re-subscribing the same engine replaces its late-error observer.
     const unsubscribeAgain = engine.subscribe(events);
     expect(emitter.listenerCount("error")).toBe(1);

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { GitGuiClient } from "@gitgui/client-runtime";
 import type { CommitFileDiff, RepositorySnapshot, StashInfo } from "@gitgui/contracts";
-import { canMutateFileDiff, requestFileDiff } from "./file-diff-source";
+import { canMutateFileDiff, fileDiffStatus, requestFileDiff } from "./file-diff-source";
 import { buildFileDiffRequestKey } from "./file-diff-request-key";
 import { resolveFileDiffPatch } from "./file-diff-response";
 
@@ -42,4 +42,14 @@ describe("stash read-only diff source", () => {
     expect(key(stash, "other-env")).not.toBe(key());
     expect(key(stash, "env", "other-repo")).not.toBe(key());
   });
+});
+
+it("labels the displayed side independently of other local changes and rename scores", () => {
+  expect(fileDiffStatus("commit", "R100")).toBe("R");
+  expect(fileDiffStatus("commitWorkingTree", "C080")).toBe("C");
+  expect(fileDiffStatus("workingTree", "AD")).toBe("D");
+  expect(fileDiffStatus("staged", "AD")).toBe("A");
+  expect(fileDiffStatus("staged", "RM")).toBe("R");
+  expect(fileDiffStatus("workingTree", "AA")).toBe("U");
+  expect(fileDiffStatus("workingTree", "UD")).toBe("U");
 });

@@ -1,17 +1,15 @@
 <script lang="ts">
   import { displayHostPath } from "$lib/display-host-path";
   import { connectionStatusLabel } from "./connection-status";
-  export interface GroupedRepositoryTarget {
-    readonly environmentId: string;
-    readonly repositoryId: string;
-  }
+  import type { ScopedRepositoryRef } from "@gitgui/client-runtime/workspace";
 
   export interface GroupedRepositoryLocation {
-    readonly target: GroupedRepositoryTarget;
+    readonly target: ScopedRepositoryRef;
     readonly environmentLabel: string;
     readonly local?: boolean;
     readonly environmentStatus?: "connected" | "offline" | "connecting" | "blocked" | string;
     readonly path: string;
+    readonly openTitle?: string;
     readonly missing?: boolean;
     readonly removeAvailability?: { readonly allowed: boolean; readonly reason: string };
   }
@@ -28,8 +26,8 @@
     onRemoveLocation,
   }: {
     repositories: readonly GroupedRepository[];
-    onOpenLocation: (target: GroupedRepositoryTarget) => void;
-    onRemoveLocation?: (target: GroupedRepositoryTarget) => void | Promise<void>;
+    onOpenLocation: (target: ScopedRepositoryRef) => void;
+    onRemoveLocation?: (target: ScopedRepositoryRef) => void | Promise<void>;
   } = $props();
 
   let search = $state("");
@@ -68,15 +66,49 @@
     return connectionStatusLabel(status);
   }
 
-  function locationLabel(repository: GroupedRepository, location: GroupedRepositoryLocation) {
-    const state = location.missing ? ", Missing" : statusLabel(location.environmentStatus) ? `, ${statusLabel(location.environmentStatus)}` : "";
-    return `${repository.title}, ${location.local ? "Local" : location.environmentLabel}, ${displayHostPath(location.path)}${state}`;
-  }
-
   function disclosureId(groupId: string, environmentId: string) {
     return `grouped-repository-${encodeURIComponent(groupId)}-${encodeURIComponent(environmentId)}`;
   }
 </script>
+
+{#snippet locationControls(repository: GroupedRepository, location: GroupedRepositoryLocation, mode: "single" | "nested" | "direct")}
+  {@const path = displayHostPath(location.path)}
+  {@const status = statusLabel(location.environmentStatus)}
+  <button
+    class="flex min-h-8 min-w-0 flex-1 items-center gap-2 rounded-sm px-2 text-left text-sm text-[var(--app-theme-text-secondary)] hover:bg-[var(--app-theme-sidebar-row-hover)] hover:text-[var(--app-theme-text)] focus-visible:outline-2 focus-visible:outline-[var(--app-theme-focus)]"
+    type="button"
+    title={location.openTitle ?? path}
+    aria-label={[repository.title, location.local ? "Local" : location.environmentLabel, path, location.missing && "Missing", status].filter(Boolean).join(", ")}
+    onclick={() => onOpenLocation(location.target)}
+  >
+    {#if !location.local && location.environmentLabel}
+      {#if mode === "single"}
+        <span class="max-w-[40%] shrink-0 truncate text-xs font-medium text-[var(--app-theme-text-muted)]" title={location.environmentLabel}>{location.environmentLabel}</span>
+      {:else if mode === "direct"}
+        <span class="shrink-0 text-[var(--app-theme-text)]">{location.environmentLabel}</span>
+      {/if}
+    {/if}
+    <span class="min-w-0 flex-1 truncate font-mono text-xs" title={mode === "single" ? path : undefined}>{path}</span>
+    {#if location.missing}
+      <span class="shrink-0 rounded-sm border border-[var(--app-theme-error-border)] bg-[var(--app-theme-error-surface)] px-1.5 text-xs font-medium leading-5 text-[var(--app-theme-error-foreground)]">Missing</span>
+    {/if}
+    {#if status}
+      <span class="shrink-0 text-xs font-medium text-[var(--app-theme-warning-foreground)]">{status}</span>
+    {/if}
+  </button>
+  {#if onRemoveLocation}
+    {@const allowed = location.removeAvailability?.allowed === true}
+    {@const reason = location.removeAvailability?.reason || "Session authorization is unavailable."}
+    <button
+      class="absolute right-1 top-1/2 inline-flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-sm text-[var(--app-theme-error-foreground)] opacity-100 transition-colors hover:bg-[var(--app-theme-error-surface)] focus-visible:outline-2 focus-visible:outline-[var(--app-theme-focus)] aria-disabled:cursor-not-allowed aria-disabled:opacity-40 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
+      type="button"
+      aria-label={`Remove ${repository.title} at ${path} from GitGui${allowed ? "" : `. ${reason}`}`}
+      title={allowed ? "Remove from GitGui (files stay on disk)" : reason}
+      aria-disabled={!allowed}
+      onclick={() => { if (location.removeAvailability?.allowed === true) void onRemoveLocation(location.target); }}
+    ><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m18 6-12 12M6 6l12 12" /></svg></button>
+  {/if}
+{/snippet}
 
 <div class="relative mt-4">
   <svg aria-hidden="true" class="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-[var(--app-theme-text-muted)]" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
@@ -109,34 +141,8 @@
           </div>
 
           {#if repository.locations.length === 1}
-            {@const location = repository.locations[0]}
-              <div class="group relative flex min-w-0 items-center pr-9">
-              <button
-                class="flex min-h-8 min-w-0 flex-1 items-center gap-2 rounded-sm px-2 text-left text-sm text-[var(--app-theme-text-secondary)] hover:bg-[var(--app-theme-sidebar-row-hover)] hover:text-[var(--app-theme-text)] focus-visible:outline-2 focus-visible:outline-[var(--app-theme-focus)]"
-                type="button"
-                title={displayHostPath(location.path)}
-                aria-label={locationLabel(repository, location)}
-                onclick={() => onOpenLocation(location.target)}
-              >
-                {#if !location.local}<span class="max-w-[40%] shrink-0 truncate text-xs font-medium text-[var(--app-theme-text-muted)]" title={location.environmentLabel}>{location.environmentLabel}</span>{/if}
-                <span class="min-w-0 flex-1 truncate font-mono text-xs" title={displayHostPath(location.path)}>{displayHostPath(location.path)}</span>
-                {#if location.missing}
-                  <span class="shrink-0 rounded-sm border border-[var(--app-theme-error-border)] bg-[var(--app-theme-error-surface)] px-1.5 text-xs font-medium leading-5 text-[var(--app-theme-error-foreground)]">Missing</span>
-                {/if}
-                {#if statusLabel(location.environmentStatus)}
-                  <span class="shrink-0 text-xs font-medium text-[var(--app-theme-warning-foreground)]">{statusLabel(location.environmentStatus)}</span>
-                {/if}
-              </button>
-              {#if onRemoveLocation}
-                <button
-                  class="absolute right-1 top-1/2 inline-flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-sm text-[var(--app-theme-error-foreground)] opacity-100 transition-colors hover:bg-[var(--app-theme-error-surface)] focus-visible:outline-2 focus-visible:outline-[var(--app-theme-focus)] aria-disabled:cursor-not-allowed aria-disabled:opacity-40 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
-                  type="button"
-                  aria-label={`Remove ${repository.title} at ${displayHostPath(location.path)} from GitGui${location.removeAvailability?.allowed ? "" : `. ${location.removeAvailability?.reason || "Session authorization is unavailable."}`}`}
-                  title={location.removeAvailability?.allowed ? "Remove from GitGui (files stay on disk)" : location.removeAvailability?.reason || "Session authorization is unavailable."}
-                  aria-disabled={location.removeAvailability?.allowed !== true}
-                  onclick={() => { if (location.removeAvailability?.allowed === true) void onRemoveLocation(location.target); }}
-                ><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m18 6-12 12M6 6l12 12" /></svg></button>
-              {/if}
+            <div class="group relative flex min-w-0 items-center pr-9">
+              {@render locationControls(repository, repository.locations[0], "single")}
             </div>
           {:else}
             <ul class="mt-0.5">
@@ -159,65 +165,15 @@
                       <ul id={disclosureId(repository.groupId, environment.environmentId)} class="ml-5 border-l border-[var(--app-theme-border-subtle)] pl-2">
                         {#each environment.locations as location (location.target.repositoryId)}
                           <li class="group relative flex min-w-0 items-center pr-8">
-                            <button
-                              class="flex min-h-8 min-w-0 flex-1 items-center gap-2 rounded-sm px-2 text-left text-sm text-[var(--app-theme-text-secondary)] hover:bg-[var(--app-theme-sidebar-row-hover)] hover:text-[var(--app-theme-text)] focus-visible:outline-2 focus-visible:outline-[var(--app-theme-focus)]"
-                              type="button"
-                              title={displayHostPath(location.path)}
-                              aria-label={locationLabel(repository, location)}
-                              onclick={() => onOpenLocation(location.target)}
-                            >
-                              <span class="min-w-0 flex-1 truncate font-mono text-xs">{displayHostPath(location.path)}</span>
-                              {#if location.missing}
-                                <span class="shrink-0 rounded-sm border border-[var(--app-theme-error-border)] bg-[var(--app-theme-error-surface)] px-1.5 text-xs font-medium leading-5 text-[var(--app-theme-error-foreground)]">Missing</span>
-                              {/if}
-                              {#if statusLabel(location.environmentStatus)}
-                                <span class="shrink-0 text-xs font-medium text-[var(--app-theme-warning-foreground)]">{statusLabel(location.environmentStatus)}</span>
-                              {/if}
-                            </button>
-                            {#if onRemoveLocation}
-                              <button
-                                class="absolute right-1 top-1/2 inline-flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-sm text-[var(--app-theme-error-foreground)] opacity-100 transition-colors hover:bg-[var(--app-theme-error-surface)] focus-visible:outline-2 focus-visible:outline-[var(--app-theme-focus)] aria-disabled:cursor-not-allowed aria-disabled:opacity-40 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
-                                type="button"
-                                aria-label={`Remove ${repository.title} at ${displayHostPath(location.path)} from GitGui${location.removeAvailability?.allowed ? "" : `. ${location.removeAvailability?.reason || "Session authorization is unavailable."}`}`}
-                                title={location.removeAvailability?.allowed ? "Remove from GitGui (files stay on disk)" : location.removeAvailability?.reason || "Session authorization is unavailable."}
-                                aria-disabled={location.removeAvailability?.allowed !== true}
-                                onclick={() => { if (location.removeAvailability?.allowed === true) void onRemoveLocation(location.target); }}
-                              ><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m18 6-12 12M6 6l12 12" /></svg></button>
-                            {/if}
+                            {@render locationControls(repository, location, "nested")}
                           </li>
                         {/each}
                       </ul>
                     </details>
                   </li>
                 {:else}
-                  {@const location = environment.locations[0]}
                   <li class="group relative flex min-w-0 items-center pr-8">
-                    <button
-                      class="flex min-h-8 min-w-0 flex-1 items-center gap-2 rounded-sm px-2 text-left text-sm text-[var(--app-theme-text-secondary)] hover:bg-[var(--app-theme-sidebar-row-hover)] hover:text-[var(--app-theme-text)] focus-visible:outline-2 focus-visible:outline-[var(--app-theme-focus)]"
-                      type="button"
-                      title={displayHostPath(location.path)}
-                      aria-label={locationLabel(repository, location)}
-                      onclick={() => onOpenLocation(location.target)}
-                    >
-                      {#if !location.local}<span class="shrink-0 text-[var(--app-theme-text)]">{environment.label}</span>{/if}
-                      <span class="min-w-0 flex-1 truncate font-mono text-xs">{displayHostPath(location.path)}</span>
-                      {#if location.missing}
-                        <span class="shrink-0 rounded-sm border border-[var(--app-theme-error-border)] bg-[var(--app-theme-error-surface)] px-1.5 text-xs font-medium leading-5 text-[var(--app-theme-error-foreground)]">Missing</span>
-                      {/if}
-                      {#if statusLabel(location.environmentStatus)}
-                        <span class="shrink-0 text-xs font-medium text-[var(--app-theme-warning-foreground)]">{statusLabel(location.environmentStatus)}</span>
-                      {/if}
-                    </button>
-                    {#if onRemoveLocation}
-                      <button
-                        class="absolute right-1 top-1/2 inline-flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-sm text-[var(--app-theme-error-foreground)] opacity-100 transition-colors hover:bg-[var(--app-theme-error-surface)] focus-visible:outline-2 focus-visible:outline-[var(--app-theme-focus)] aria-disabled:cursor-not-allowed aria-disabled:opacity-40 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
-                        type="button"
-                        aria-label={`Remove ${repository.title} at ${displayHostPath(location.path)} from GitGui${location.removeAvailability?.allowed ? "" : `. ${location.removeAvailability?.reason || "Session authorization is unavailable."}`}`}
-                        title={location.removeAvailability?.allowed ? "Remove from GitGui (files stay on disk)" : location.removeAvailability?.reason || "Session authorization is unavailable."}
-                        aria-disabled={location.removeAvailability?.allowed !== true}
-                        onclick={() => { if (location.removeAvailability?.allowed === true) void onRemoveLocation(location.target); }}
-                      ><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m18 6-12 12M6 6l12 12" /></svg></button>
-                    {/if}
+                    {@render locationControls(repository, environment.locations[0], "direct")}
                   </li>
                 {/if}
               {/each}

@@ -1,6 +1,6 @@
 import type { ContextMenuItem } from "$lib/contextMenu";
-import type { CommitRef, WorktreeInfo } from "$lib/types/repository";
-import { branchManagementMenu } from "./branch-menu";
+import type { CommitRef, WorktreeInfo } from "@gitgui/contracts";
+import { branchManagementItems } from "./branch-menu";
 
 type Options = {
   branches: CommitRef[];
@@ -23,6 +23,8 @@ type Options = {
   canCreateTag: boolean;
   canMerge: boolean;
   canRebase: boolean;
+  canApplyCommit?: boolean;
+  mergeCommit?: boolean;
   canRename: boolean;
   canDelete: boolean;
 };
@@ -34,14 +36,18 @@ export function commitMenuItems(options: Options): ContextMenuItem[] {
   const currentSelected = selected?.refType === "localBranch" && selected.shortName === currentBranch;
   const hideIntegration = currentSelected || options.isCurrentBranchContext === true;
   const headSelected = options.headOid === options.commitOid;
-  const elsewhere = (branch: CommitRef) => options.worktrees.some((worktree) => worktree.branch === branch.shortName && !worktree.current);
-  const checkoutBranches: ContextMenuItem[] = (options.worktreeBranches ?? branches).map((branch) => ({
-    id: `checkout-branch:${branch.name}`,
-    label: branch.shortName,
-    disabled: pending || (branch.refType === "remoteBranch" ? !options.canCheckoutRemoteBranch : !options.canSwitchBranch || branch.shortName === currentBranch || elsewhere(branch)),
-    disabledReason: branch.refType === "localBranch" && branch.shortName === currentBranch ? "This branch is already checked out in the current worktree."
-      : branch.refType === "localBranch" && elsewhere(branch) ? "This branch is already checked out in another worktree." : undefined,
-  }));
+  const checkoutBranches: ContextMenuItem[] = [];
+  const worktreeBranches: ContextMenuItem[] = [];
+  for (const branch of options.worktreeBranches ?? branches) {
+    const isCurrent = branch.refType === "localBranch" && branch.shortName === currentBranch;
+    const elsewhere = branch.refType === "localBranch" && options.worktrees.some((worktree) => worktree.branch === branch.shortName && !worktree.current);
+    const disabledReason = isCurrent ? "This branch is already checked out in the current worktree."
+      : elsewhere ? "This branch is already checked out in another worktree." : undefined;
+    const disabled = pending || isCurrent || elsewhere;
+    const canCheckout = branch.refType === "remoteBranch" ? options.canCheckoutRemoteBranch : options.canSwitchBranch;
+    checkoutBranches.push({ id: `checkout-branch:${branch.name}`, label: branch.shortName, disabled: disabled || !canCheckout, disabledReason });
+    worktreeBranches.push({ id: `worktree-branch:${branch.name}`, label: branch.shortName, disabled: disabled || !options.canCreateWorktree, disabledReason });
+  }
   const branchActions: ContextMenuItem[] = branches.flatMap((branch) => {
     const checkedOut = branch.refType !== "localBranch" || branch.shortName === currentBranch || options.worktrees.some((worktree) => worktree.branch === branch.shortName);
     const canRename = !pending && branch.refType === "localBranch" && options.canRename;
@@ -51,13 +57,12 @@ export function commitMenuItems(options: Options): ContextMenuItem[] {
       : checkedOut ? "Cannot delete a branch checked out in a worktree."
       : pending ? "Wait for the current operation to finish."
       : !options.canDelete ? "Branch deletion is currently unavailable." : undefined;
-    return (branchManagementMenu(branch, { canRename, canDelete, deleteDisabledReason }).children ?? []).map((item) =>
-      item.id.startsWith("solo:") ? { ...item, label: "Solo" } : item,
-    );
+    return branchManagementItems(branch, { label: branch.shortName, canRename, canDelete, deleteDisabledReason });
   });
   const sourceLabel = selected?.shortName ?? (branches.length ? "selected branch" : "this commit");
   const currentLabel = currentBranch ?? "current branch";
-  const worktreeBranches = options.worktreeBranches ?? branches;
+  const commitActionDisabled = pending || !currentBranch || !options.canApplyCommit || options.mergeCommit === true;
+  const commitActionReason = options.mergeCommit ? "Merge commits require a mainline parent." : undefined;
   return [
     ...(branches.some((branch) => branch.target === options.commitOid) ? [
       { id: "pull", label: "Pull", icon: "arrow-down-to-line", disabled: pending || !selected || selected.refType !== "localBranch" || !(currentSelected ? options.canPull : options.canPullOther) },
@@ -75,26 +80,16 @@ export function commitMenuItems(options: Options): ContextMenuItem[] {
     ] },
     ...(worktreeBranches.length === 0 ? [{ id: "worktree-commit", label: "Create worktree from this commit", icon: "folder", disabled: pending || !options.canCreateWorktree }] : [{ id: "worktree", label: "Create worktree", icon: "folder", disabled: pending || !options.canCreateWorktree, children: [
       { id: "worktree-commit", label: "This commit", disabled: pending || !options.canCreateWorktree },
-      ...worktreeBranches.map((branch) => {
-        const isCurrent = branch.refType === "localBranch" && branch.shortName === currentBranch;
-        const checkedOutElsewhere = branch.refType === "localBranch" && elsewhere(branch);
-        return {
-          id: `worktree-branch:${branch.name}`,
-          label: branch.shortName,
-          disabled: pending || !options.canCreateWorktree || isCurrent || checkedOutElsewhere,
-          disabledReason: isCurrent ? "This branch is already checked out in the current worktree."
-            : checkedOutElsewhere ? "This branch is already checked out in another worktree." : undefined,
-        };
-      }),
+      ...worktreeBranches,
     ] }]),
     { id: "create", label: "Create branch here…", icon: "git-branch", separatorBefore: true, disabled: pending || !options.canCreateBranch },
-    { id: "cherry-pick", label: "Cherry-pick commit", disabled: true },
+    { id: "cherry-pick", label: "Cherry-pick commit", disabled: commitActionDisabled || headSelected, disabledReason: commitActionReason ?? (headSelected ? "Already at this commit." : undefined) },
     { id: "reset", label: "Reset current branch to this commit", disabled: true, children: [
       { id: "reset-soft", label: "Soft", disabled: true },
       { id: "reset-mixed", label: "Mixed", disabled: true },
       { id: "reset-hard", label: "Hard", disabled: true },
     ] },
-    { id: "revert", label: "Revert commit", disabled: true },
+    { id: "revert", label: "Revert commit", disabled: commitActionDisabled, disabledReason: commitActionReason },
     { id: "compare", label: "Compare to working tree", icon: "git-branch" },
     ...branchActions.map((item, index) => index === 0 ? { ...item, separatorBefore: true } : item),
     { id: "createTag", label: "Create tag…", icon: "tag", separatorBefore: true, disabled: pending || !options.canCreateTag },

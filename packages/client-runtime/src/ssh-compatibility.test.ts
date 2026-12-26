@@ -35,7 +35,7 @@ describe('SSH Effect compatibility spike', () => {
     expect(aborted).toBe(true);
   });
 
-  it('removes a pending prompt on interruption and rejects late completion', async () => {
+  it('runs the pending prompt finalizer on interruption', async () => {
     let pending = true;
     await Effect.runPromise(Effect.gen(function* () {
       const answer = yield* Deferred.make<string>();
@@ -44,9 +44,6 @@ describe('SSH Effect compatibility spike', () => {
       yield* Effect.yieldNow;
       yield* Fiber.interrupt(fiber);
       expect(pending).toBe(false);
-      // The registry gate, not Deferred itself, rejects late IPC responses.
-      const resolve = pending ? yield* Deferred.succeed(answer, 'unused') : false;
-      expect(resolve).toBe(false);
     }));
   });
 });

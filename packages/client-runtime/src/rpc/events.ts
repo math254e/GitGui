@@ -5,16 +5,11 @@
  * consumes the Effect event stream directly.
  */
 import type { OrderedEventEnvelope } from "@gitgui/contracts";
+import type { SequenceGap } from "./session.ts";
 
 export type Unsubscribe = () => void;
 export type OrderedEventListener = (event: OrderedEventEnvelope) => void;
 export type TypedEventListener = (event: OrderedEventEnvelope) => void;
-
-/** A hole in the server's event sequence. */
-export interface SequenceGap {
-  readonly expected: number;
-  readonly received: number;
-}
 
 export type SequenceGapListener = (gap: SequenceGap) => void;
 
@@ -51,7 +46,9 @@ export class OrderedEventBus {
     this.eventListeners.set(eventName, listeners);
     return () => {
       listeners.delete(listener);
-      if (listeners.size === 0) this.eventListeners.delete(eventName);
+      if (listeners.size === 0 && this.eventListeners.get(eventName) === listeners) {
+        this.eventListeners.delete(eventName);
+      }
     };
   }
 

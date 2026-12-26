@@ -17,6 +17,45 @@ afterEach(async () => {
 });
 
 describe("repository open action", () => {
+  it("reserves space for Open outside the scrollable actions and keeps Pop reachable", () => {
+    const actions = [
+      ["Fetch from remote", "fetch", vi.fn()],
+      ["Pull from remote", "pull", vi.fn()],
+      ["Push to remote", "push", vi.fn()],
+      ["Manage branches", "switchBranch", vi.fn()],
+      ["Stash changes", "stash", vi.fn()],
+      ["Pop latest stash", "stashPop", vi.fn()],
+    ] as const;
+    component = mount(Harness, { target: document.body, props: { component: HistoryToolbar, initialProps: {
+      onFetch: actions[0][2], onPull: actions[1][2], onPush: actions[2][2],
+      onBranch: actions[3][2], onStash: actions[4][2], onPop: actions[5][2],
+      onOpenInVSCode: vi.fn(), onOpenInExplorer: vi.fn(), canOpenRepositoryLocally: true,
+    } } });
+    flushSync();
+    const toolbar = document.querySelector('[role="toolbar"]')!;
+    const scroller = toolbar.querySelector(".overflow-x-auto")!;
+    const open = toolbar.querySelector(".open-in-control")!.parentElement!;
+    expect(scroller.nextElementSibling).toBe(open);
+    expect(open.classList.contains("absolute")).toBe(false);
+    expect(open.classList.contains("shrink-0")).toBe(true);
+    const buttons = [...scroller.querySelectorAll("button")];
+    expect(buttons.map((button) => button.getAttribute("aria-label"))).toEqual(actions.map(([name]) => name));
+    expect(buttons[5].disabled).toBe(true);
+    for (const [index, [, kind, handler]] of actions.entries()) {
+      component.update({ canPop: true, pending: false, pendingKind: null });
+      flushSync();
+      buttons[index].click();
+      expect(handler).toHaveBeenCalledOnce();
+      component.update({ pending: true, pendingKind: kind });
+      flushSync();
+      expect(buttons.every((button) => button.disabled)).toBe(true);
+      expect(buttons.filter((button) => button.getAttribute("aria-busy") === "true")).toEqual([buttons[index]]);
+    }
+    component.update({ pendingKind: "createBranch" });
+    flushSync();
+    expect(buttons[3].getAttribute("aria-busy")).toBe("true");
+  });
+
   it("opens the chosen app and remembers it separately for each repository", async () => {
     const vscode = vi.fn().mockResolvedValue(undefined);
     const explorer = vi.fn().mockResolvedValue(undefined);

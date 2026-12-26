@@ -13,7 +13,6 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Socket from "effect/socket/Socket";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -43,6 +42,7 @@ const PREPARED_CONNECTION: PreparedConnection = {
 class FakeWebSocket implements Socket.WebSocketLike {
   readyState = 1;
   readonly sent: string[] = [];
+  nextControlResponse?: Record<string, unknown>;
   private readonly listeners = new Map<string, Set<(event: Socket.WebSocketEvent) => void>>();
 
   addEventListener(
@@ -72,6 +72,12 @@ class FakeWebSocket implements Socket.WebSocketLike {
     this.sent.push(raw);
     // The fake server answers the two methods the session itself uses.
     const request = JSON.parse(raw) as { id: string; method: string };
+    if (this.nextControlResponse && request.method?.startsWith("server.")) {
+      const response = this.nextControlResponse;
+      this.nextControlResponse = undefined;
+      queueMicrotask(() => this.deliver({ type: "response", id: request.id, ...response }));
+      return;
+    }
     if (request.method === "server.get_info") {
       queueMicrotask(() =>
         this.deliver({
@@ -112,7 +118,6 @@ class FakeWebSocket implements Socket.WebSocketLike {
     for (const listener of [...(this.listeners.get(type) ?? [])]) listener(event);
   }
 
-  /** Delivers one server message. */
   deliver(message: unknown): void {
     this.emit("message", { data: JSON.stringify(message) });
   }
@@ -130,11 +135,10 @@ class FakeWebSocket implements Socket.WebSocketLike {
 
 const makeSession = Effect.fn("TestRpcSession.make")(function* (options?: {
   readonly sessionScopes?: readonly string[];
-  readonly socket?: FakeWebSocket;
   readonly requestTimeout?: Duration.Input;
   readonly welcomeTimeout?: Duration.Input;
 }) {
-  const socket = options?.socket ?? new FakeWebSocket();
+  const socket = new FakeWebSocket();
   const layer = Layer.provideMerge(
     RpcSession.layer({
       requestTimeout: options?.requestTimeout ?? "30 seconds",
@@ -151,7 +155,6 @@ const makeSession = Effect.fn("TestRpcSession.make")(function* (options?: {
   return { socket, session };
 });
 
-/** Waits until the fake server has seen what the test is waiting for. */
 const waitFor = (predicate: () => boolean) =>
   Effect.gen(function* () {
     for (let attempt = 0; attempt < 100; attempt += 1) {
@@ -203,10 +206,9 @@ describe("the GitGui RPC session", () => {
         yield* Effect.promise(() => call);
 
         const entry = diagnostic.mock.calls.find(([label]) => label === "[GitGui RPC diagnostic]");
-        expect(entry).toBeDefined();
+        expect(entry?.[1]).toMatchObject({ method: "git.working_tree_file_diff", ok: true });
         expect(JSON.stringify(entry)).not.toContain("private/source.ts");
         expect(JSON.stringify(entry)).not.toContain("must not be logged");
-        expect(entry?.[1]).toMatchObject({ method: "git.working_tree_file_diff", ok: true });
         expect((entry?.[1] as { responseBytes: number }).responseBytes).toBeGreaterThan(0);
       } finally {
         diagnostic.mockRestore();
@@ -239,8 +241,14 @@ describe("the GitGui RPC session", () => {
 
         const entry = diagnostic.mock.calls.find(([label]) => label === "[GitGui RPC diagnostic]");
         expect(failure).toBeInstanceOf(GitGuiRpcError);
+        expect(failure).toMatchObject({ code: "repository_error", message: "safe error" });
         expect(entry?.[1]).toMatchObject({ method: "git.hunk_preview", ok: false });
-        expect((entry?.[1] as { responseBytes: number }).responseBytes).toBeGreaterThan(0);
+        const { responseBytes, writerWaitMs, roundTripMs } = entry?.[1];
+        expect(responseBytes).toBeGreaterThan(0);
+        for (const timing of [writerWaitMs, roundTripMs]) {
+          expect(Number.isFinite(timing)).toBe(true);
+          expect(timing).toBeGreaterThanOrEqual(0);
+        }
         expect(JSON.stringify(entry)).not.toContain("private/source.ts");
       } finally {
         diagnostic.mockRestore();
@@ -253,6 +261,7 @@ describe("the GitGui RPC session", () => {
       const { socket, session } = yield* makeSession();
       socket.deliver(welcome());
       yield* session.ready;
+      expect(yield* session.pendingRequests).toBe(0);
       const first = yield* Effect.forkChild(session.client.call("repositories.list", {}));
       const second = yield* Effect.forkChild(session.client.call("git.status", { repositoryId: "repo" }));
       yield* waitFor(() => socket.requestsFor("git.status").length === 1);
@@ -262,11 +271,61 @@ describe("the GitGui RPC session", () => {
       const failure = yield* Fiber.join(second).pipe(Effect.flip);
       expect(failure.requestId).toBe(b.id);
       expect(failure.code).toBe("forbidden");
+      expect(failure.message).toBe("Denied");
       expect(failure.details).toEqual({ requiredScope: "repository:read" });
       expect(yield* session.pendingRequests).toBe(1);
+      socket.deliver({ type: "response", id: b.id, ok: true });
       socket.deliver({ type: "response", id: a.id, ok: true, result: { repositories: [] } });
       expect((yield* Fiber.join(first)).repositories).toEqual([]);
       expect(yield* session.pendingRequests).toBe(0);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("normalizes released empty mutation results and preserves explicit null replies", () =>
+    Effect.gen(function* () {
+      const { socket, session } = yield* makeSession();
+      socket.deliver(welcome());
+      yield* session.ready;
+      const calls = yield* Effect.forkChild(Effect.all([
+        session.client.call("git.apply_hunks", {
+          repositoryId: "repo", filePath: "a.txt", staged: false, revision: "review", hunkIds: [1],
+        }),
+        session.client.call("git.amend", { repositoryId: "repo", expectedHead: "a".repeat(40), summary: "Amend" }),
+        session.client.call("git.integration.inspect", { repositoryId: "repo" }),
+      ], { concurrency: "unbounded" }));
+      for (const method of ["git.apply_hunks", "git.amend", "git.integration.inspect"]) {
+        yield* waitFor(() => socket.requestsFor(method).length === 1);
+        const { id } = socket.requestsFor(method)[0]!;
+        socket.deliver({ type: "response", id, ok: true, result: method === "git.integration.inspect" ? null : {} });
+      }
+      expect(yield* Fiber.join(calls)).toEqual([null, null, null]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("rejects a matching success without a result before it reaches the Promise caller", () =>
+    Effect.gen(function* () {
+      const { socket, session } = yield* makeSession();
+      socket.deliver({ ...welcome(), capabilities: [CAPABILITY_RPC_CANCEL] });
+      yield* session.ready;
+      const client = new GitGuiClient({ client: session.client, welcome: yield* session.welcome });
+      try {
+        const list = client.listRepositories().catch((error: unknown) => error);
+        const other = yield* Effect.forkChild(session.client.call("git.status", { repositoryId: "repo" }));
+        yield* waitFor(() => socket.requestsFor("repositories.list").length === 1 && socket.requestsFor("git.status").length === 1);
+        const { id } = socket.requestsFor("repositories.list")[0]!;
+        socket.deliver({ type: "response", id, ok: true });
+        expect(yield* Effect.promise(() => list)).toMatchObject({
+          name: "GitGuiClientError", code: "invalid_response", requestId: id,
+        });
+        expect(yield* Effect.flip(Fiber.join(other))).toMatchObject({ code: "disconnected" });
+        expect(yield* Effect.flip(session.closed)).toMatchObject({
+          _tag: "ConnectionBlockedError", reason: "unsupported", failureCause: "invalid_response",
+        });
+        expect(yield* session.pendingRequests).toBe(0);
+        expect(socket.sent.some((raw) => JSON.parse(raw).type === "cancel")).toBe(false);
+      } finally {
+        client.dispose();
+      }
     }).pipe(Effect.scoped),
   );
 
@@ -307,7 +366,6 @@ describe("the GitGui RPC session", () => {
       yield* waitFor(() => socket.requestsFor("repositories.get_snapshot").length === 1);
       controller.abort();
       const errors = yield* Effect.promise(() => Promise.all(old));
-      expect(errors).toHaveLength(4);
       for (const error of errors) expect(error).toEqual(expect.objectContaining({ code: "request_cancelled" }));
       expect(yield* session.pendingRequests).toBe(0);
       expect(socket.sent.filter((raw) => JSON.parse(raw).type === "cancel")).toHaveLength(4);
@@ -340,14 +398,6 @@ describe("the GitGui RPC session", () => {
       for (const request of requests) expect((yield* Fiber.join(request).pipe(Effect.flip)).code).toBe("disconnected");
       expect(yield* session.pendingRequests).toBe(0);
       expect(socket.sent.filter((raw) => JSON.parse(raw).type === "cancel")).toHaveLength(0);
-    }).pipe(Effect.scoped),
-  );
-  it.effect("greets the server and becomes ready", () =>
-    Effect.gen(function* () {
-      const { socket, session } = yield* makeSession();
-      socket.deliver(welcome());
-      yield* session.ready;
-      expect(yield* session.pendingRequests).toBe(0);
     }).pipe(Effect.scoped),
   );
 
@@ -391,7 +441,7 @@ describe("the GitGui RPC session", () => {
       yield* session.ready;
 
       socket.close(1006, "The server went away.");
-      yield* session.closed.pipe(Effect.flip);
+      expect((yield* session.closed.pipe(Effect.flip))._tag).toBe("ConnectionTransientError");
       const error = yield* session.client.call("repositories.list", {}).pipe(Effect.flip);
       expect((error as GitGuiRpcError).code).toBe("session_closed");
     }).pipe(Effect.scoped),
@@ -409,6 +459,140 @@ describe("the GitGui RPC session", () => {
     }).pipe(Effect.provide(TestClock.layer()), Effect.scoped),
   );
 
+  it.effect("fails readiness on socket loss before welcome without waiting for its deadline", () =>
+    Effect.gen(function* () {
+      const { socket, session } = yield* makeSession();
+      const handshake = yield* Effect.forkChild(Effect.flip(session.ready));
+      socket.close(1006);
+      const closed = yield* Effect.flip(session.closed);
+      const failure = yield* Fiber.join(handshake);
+      expect(failure).toBe(closed);
+      expect(failure.reason).toBe("transport");
+    }).pipe(Effect.provide(TestClock.layer()), Effect.scoped),
+  );
+
+  it.effect("blocks malformed frames before they corrupt sequence tracking or trigger a reconnect loop", () =>
+    Effect.gen(function* () {
+      const { socket, session } = yield* makeSession();
+      socket.emit("message", { data: "{broken" });
+      expect(yield* Effect.flip(session.ready)).toMatchObject({
+        _tag: "ConnectionBlockedError", reason: "unsupported", failureCause: "invalid_response",
+      });
+      const connected = yield* makeSession();
+      connected.socket.deliver(welcome());
+      yield* connected.session.ready;
+      connected.socket.deliver({ type: "event", sequence: "2", event: "repository.changed", payload: {} });
+      expect(yield* Effect.flip(connected.session.closed)).toMatchObject({
+        _tag: "ConnectionBlockedError", reason: "unsupported", failureCause: "invalid_response",
+      });
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("rejects malformed capabilities before using them for cancellation", () =>
+    Effect.gen(function* () {
+      const { socket, session } = yield* makeSession();
+      socket.deliver({ ...welcome(), capabilities: null });
+      const failure = yield* Effect.flip(session.ready);
+      expect(failure).toMatchObject({ _tag: "ConnectionBlockedError", reason: "unsupported", failureCause: "invalid_response" });
+      expect(socket.requests()).toEqual([]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("blocks a second welcome before it can enable cancellation", () =>
+    Effect.gen(function* () {
+      const { socket, session } = yield* makeSession();
+      socket.deliver(welcome());
+      yield* session.ready;
+      const request = yield* Effect.forkChild(session.client.call("repositories.list", {}));
+      yield* waitFor(() => socket.requestsFor("repositories.list").length === 1);
+      socket.deliver({ ...welcome(), capabilities: [CAPABILITY_RPC_CANCEL] });
+      expect(yield* Effect.flip(session.closed)).toMatchObject({
+        _tag: "ConnectionBlockedError", reason: "unsupported", failureCause: "invalid_response",
+      });
+      expect((yield* session.welcome).capabilities).toEqual([]);
+      expect((yield* Effect.flip(Fiber.join(request))).code).toBe("invalid_frame");
+      expect(socket.sent.some((raw) => JSON.parse(raw).type === "cancel")).toBe(false);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("preserves a protocol block when two welcomes arrive before the first control call", () =>
+    Effect.gen(function* () {
+      const { socket, session } = yield* makeSession();
+      socket.deliver(welcome());
+      socket.deliver(welcome());
+      const failure = yield* Effect.flip(session.closed);
+      expect(failure).toMatchObject({ _tag: "ConnectionBlockedError", reason: "unsupported" });
+      expect(yield* Effect.flip(session.ready)).toBe(failure);
+      expect(yield* Effect.flip(session.probe)).toBe(failure);
+      expect(socket.requests()).toEqual([]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("requires server info to match the environment that greeted the client", () =>
+    Effect.gen(function* () {
+      const { socket, session } = yield* makeSession();
+      socket.nextControlResponse = { ok: true, result: { ...welcome(), environment_id: "different" } };
+      socket.deliver(welcome());
+      const failure = yield* Effect.flip(session.ready);
+      expect(failure).toMatchObject({ _tag: "ConnectionBlockedError", reason: "configuration" });
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("blocks a missing control method or malformed health reply without blocking busy servers", () =>
+    Effect.gen(function* () {
+      const incompatible = yield* makeSession();
+      incompatible.socket.nextControlResponse = { ok: false, error: { code: "method_not_found" } };
+      incompatible.socket.deliver(welcome());
+      expect(yield* Effect.flip(incompatible.session.ready)).toMatchObject({
+        _tag: "ConnectionBlockedError", reason: "unsupported",
+      });
+      const { socket, session } = yield* makeSession();
+      socket.deliver(welcome());
+      yield* session.ready;
+      socket.nextControlResponse = { ok: false, error: { code: "server_busy" } };
+      expect(yield* Effect.flip(session.probe)).toMatchObject({ _tag: "ConnectionTransientError" });
+      for (const fields of [{}, { ready: true, lifecycle: "unknown" }, { ready: "yes", lifecycle: "ready" }]) {
+        socket.nextControlResponse = { ok: true, result: { ...welcome(), ...fields } };
+        expect(yield* Effect.flip(session.probe)).toMatchObject({
+          _tag: "ConnectionBlockedError", reason: "unsupported", failureCause: "invalid_response",
+        });
+      }
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("preserves permission and compatibility errors before the welcome", () =>
+    Effect.gen(function* () {
+      for (const [code, reason] of [["forbidden", "permission"], ["invalid_request", "unsupported"]]) {
+        const { socket, session } = yield* makeSession();
+        socket.deliver({ type: "protocol_error", error: { code } });
+        expect(yield* Effect.flip(session.ready)).toMatchObject({ _tag: "ConnectionBlockedError", reason });
+      }
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("blocks unauthorized control requests and treats an unready host as transient", () =>
+    Effect.gen(function* () {
+      const limited = yield* makeSession();
+      limited.socket.nextControlResponse = { ok: false, error: { code: "forbidden", message: "No read grant" } };
+      limited.socket.deliver(welcome());
+      expect(yield* Effect.flip(limited.session.ready)).toMatchObject({
+        _tag: "ConnectionBlockedError", reason: "permission",
+      });
+      const { socket, session } = yield* makeSession();
+      socket.deliver(welcome());
+      yield* session.ready;
+      yield* session.probe;
+      socket.nextControlResponse = { ok: true, result: { ...welcome(), ready: false, lifecycle: "stopping" } };
+      expect(yield* Effect.flip(session.probe)).toMatchObject({
+        _tag: "ConnectionTransientError", reason: "remote-unavailable",
+      });
+      socket.nextControlResponse = { ok: false, error: { code: "unauthorized", message: "Expired" } };
+      expect(yield* Effect.flip(session.probe)).toMatchObject({
+        _tag: "ConnectionBlockedError", reason: "authentication",
+      });
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("keeps a blocked session blocked when the socket closes", () =>
     Effect.gen(function* () {
       const { socket, session } = yield* makeSession();
@@ -422,18 +606,6 @@ describe("the GitGui RPC session", () => {
       const closedError = yield* session.closed.pipe(Effect.flip);
       expect(closedError).toBeInstanceOf(ConnectionBlockedError);
       expect((closedError as ConnectionBlockedError).reason).toBe("unsupported");
-    }).pipe(Effect.scoped),
-  );
-
-  it.effect("reports a closed session as transient", () =>
-    Effect.gen(function* () {
-      const { socket, session } = yield* makeSession();
-      socket.deliver(welcome());
-      yield* session.ready;
-
-      socket.close(1006, "The server went away.");
-      const error = yield* session.closed.pipe(Effect.flip);
-      expect(error._tag).toBe("ConnectionTransientError");
     }).pipe(Effect.scoped),
   );
 
@@ -504,6 +676,31 @@ describe("the GitGui RPC session", () => {
     }).pipe(Effect.scoped),
   );
 
+  for (const sequence of [2, 3]) {
+    it.effect(`blocks event sequence ${sequence} after 3 before publishing it to raw subscribers`, () =>
+      Effect.gen(function* () {
+        const { socket, session } = yield* makeSession();
+        socket.deliver(welcome());
+        yield* session.ready;
+        const received: number[] = [];
+        const collector = yield* Effect.forkChild(
+          Stream.runForEach(session.client.events, (event) => Effect.sync(() => received.push(event.sequence))),
+        );
+        yield* Effect.yieldNow;
+        const event = { type: "event", event: "repository.changed", payload: {} };
+        socket.deliver({ ...event, sequence: 3 });
+        yield* waitFor(() => received.length === 1);
+        socket.deliver({ ...event, sequence });
+        socket.deliver({ ...event, sequence: 4 });
+        expect(yield* Effect.flip(session.closed)).toMatchObject({
+          _tag: "ConnectionBlockedError", reason: "unsupported", failureCause: "invalid_response",
+        });
+        yield* Fiber.interrupt(collector);
+        expect(received).toEqual([3]);
+      }).pipe(Effect.scoped),
+    );
+  }
+
   it.effect("reports a hole in the event sequence", () =>
     Effect.gen(function* () {
       const { socket, session } = yield* makeSession();
@@ -522,47 +719,6 @@ describe("the GitGui RPC session", () => {
       yield* Fiber.interrupt(collector);
 
       expect(gaps).toEqual([{ expected: 2, received: 3 }]);
-    }).pipe(Effect.scoped),
-  );
-
-  it.effect("answers a request with the server's response", () =>
-    Effect.gen(function* () {
-      const { socket, session } = yield* makeSession();
-      socket.deliver(welcome());
-      yield* session.ready;
-
-      const response = yield* Effect.forkChild(session.client.call("repositories.list", {}));
-      yield* waitFor(() => socket.requestsFor("repositories.list").length > 0);
-
-      const [request] = socket.requestsFor("repositories.list");
-      socket.deliver({ type: "response", id: request!.id, ok: true, result: { repositories: [] } });
-
-      const result = yield* Fiber.join(response);
-      expect(result.repositories).toEqual([]);
-      expect(yield* session.pendingRequests).toBe(0);
-    }).pipe(Effect.scoped),
-  );
-
-  it.effect("fails a request with the server's error", () =>
-    Effect.gen(function* () {
-      const { socket, session } = yield* makeSession();
-      socket.deliver(welcome());
-      yield* session.ready;
-
-      const response = yield* Effect.forkChild(session.client.call("repositories.list", {}));
-      yield* waitFor(() => socket.requestsFor("repositories.list").length > 0);
-
-      const [request] = socket.requestsFor("repositories.list");
-      socket.deliver({
-        type: "response",
-        id: request!.id,
-        ok: false,
-        error: { code: "forbidden", message: "The session lacks the scope." },
-      });
-
-      const error = yield* Fiber.join(response).pipe(Effect.flip);
-      expect((error as GitGuiRpcError).code).toBe("forbidden");
-      expect((error as GitGuiRpcError).message).toBe("The session lacks the scope.");
     }).pipe(Effect.scoped),
   );
 });

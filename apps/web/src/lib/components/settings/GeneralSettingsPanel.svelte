@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import { onMount } from "svelte";
   import { Info } from "@lucide/svelte";
+  import { useWebApplicationRuntime } from "$lib/connection/runtime";
   import {
     readBranchSwitchMergePreference,
-    resolveProjectsLocation,
+    readProjectsLocationPreference,
     writeProjectsLocationPreference,
     writeBranchSwitchMergePreference,
   } from "$lib/preferences";
@@ -15,26 +16,18 @@
   let branchSwitchMode = $state<BranchSwitchMode>(
     readBranchSwitchMergePreference() ? "merge" : "normal",
   );
-  let projectsLocation = $state("");
-  let projectsLocationCanBrowse = $state(false);
+  const { isDesktop } = useWebApplicationRuntime();
   const desktopUi = getDesktopUi();
+  const projectsLocationCanBrowse = desktopUi.pickFolder !== null;
+  let projectsLocation = $state(isDesktop ? readProjectsLocationPreference() : "");
   let updateSnapshot = $state<DesktopUpdateSnapshot | null>(desktopUi.updates?.getSnapshot() ?? null);
-  let updateUnsubscribe: (() => void) | undefined;
   let notice = $state("");
   const updateStatus = $derived(updateSnapshot?.status ?? { phase: "disabled" as const });
   const notesPreview = $derived(getReleaseNotesPreview(updateStatus.releaseNotes));
   const releaseUrl = $derived(getDesktopReleaseUrl(updateStatus));
   const updateBusy = $derived(Boolean(updateSnapshot?.pendingAction) || updateStatus.phase === "checking" || updateStatus.phase === "downloading" || updateStatus.phase === "installing");
 
-  onMount(() => {
-    projectsLocationCanBrowse = desktopUi.pickFolder !== null;
-    void loadProjectsLocation();
-    updateUnsubscribe = desktopUi.updates?.subscribe((next) => (updateSnapshot = next));
-  });
-
-  onDestroy(() => {
-    updateUnsubscribe?.();
-  });
+  onMount(() => desktopUi.updates?.subscribe((next) => (updateSnapshot = next)));
 
   function setBranchSwitchMode(mode: BranchSwitchMode) {
     branchSwitchMode = mode;
@@ -46,18 +39,12 @@
     setBranchSwitchMode(value === "merge" ? "merge" : "normal");
   }
 
-  async function loadProjectsLocation() {
-    projectsLocation = await resolveProjectsLocation();
-  }
-
   function handleProjectsLocationInput(event: Event) {
     projectsLocation = (event.currentTarget as HTMLInputElement).value;
     writeProjectsLocationPreference(projectsLocation);
   }
 
   async function browseProjectsLocation() {
-    if (!projectsLocationCanBrowse) return;
-
     try {
       const selectedPath = await desktopUi.pickFolder?.();
       if (typeof selectedPath === "string") {
@@ -68,10 +55,6 @@
     } catch {
       notice = "The default project location could not be selected.";
     }
-  }
-
-  function checkForUpdates() {
-    void desktopUi.updates?.check();
   }
 
   function statusSummary(status: typeof updateStatus): string {
@@ -88,36 +71,40 @@
 </script>
 
             <div class="divide-y divide-[var(--app-theme-border-subtle)]">
-              <section class="py-7" aria-labelledby="general-project-location">
-                <div class="mb-5">
-                  <h3 id="general-project-location" class="text-base font-semibold text-[var(--app-theme-text)]">Default project location</h3>
-                  <p class="mt-1 text-sm text-[var(--app-theme-text-subtle)]">New repositories start here by default.</p>
-                </div>
-                <label class="block max-w-[620px]" for="projects-location">
-                  <span class="mb-2 block text-xs font-medium text-[var(--app-theme-text-subtle)]">Location</span>
-                  <div class="flex gap-2">
-                    <input
-                      id="projects-location"
-                      class="h-8 min-w-0 flex-1 rounded-sm border border-[var(--app-theme-input)] bg-[var(--app-theme-canvas)] px-3 font-mono text-sm text-[var(--app-theme-text-secondary)] outline-none transition placeholder:text-[var(--app-theme-placeholder)] focus:border-[var(--app-theme-focus)] focus:ring-2 focus:ring-[var(--app-theme-focus-ring)]"
-                      type="text"
-                      autocomplete="off"
-                      spellcheck="false"
-                      placeholder="Documents"
-                      value={projectsLocation}
-                      oninput={handleProjectsLocationInput}
-                    />
-                    <button
-                      type="button"
-                      class="inline-flex h-8 items-center gap-2 rounded-sm border border-[var(--app-theme-border)] bg-[var(--app-theme-surface-raised)] px-3 text-sm font-semibold text-[var(--app-theme-text-muted)] transition hover:bg-[var(--app-theme-sidebar-row-hover)] disabled:cursor-not-allowed disabled:opacity-45"
-                      disabled={!projectsLocationCanBrowse}
-                      title={projectsLocationCanBrowse ? "Browse for a folder" : "Folder browsing is available in the desktop app"}
-                      onclick={() => void browseProjectsLocation()}
-                    >
-                      Browse
-                    </button>
+              {#if isDesktop}
+                <section class="py-7" aria-labelledby="general-project-location">
+                  <div class="mb-5">
+                    <h3 id="general-project-location" class="text-base font-semibold text-[var(--app-theme-text)]">Default project location</h3>
+                    <p class="mt-1 text-sm text-[var(--app-theme-text-subtle)]">
+                      New repositories on this computer start here by default. Choose a separate folder when creating a repository on a remote host.
+                    </p>
                   </div>
-                </label>
-              </section>
+                  <div class="max-w-[620px]">
+                    <label for="projects-location" class="mb-2 block text-xs font-medium text-[var(--app-theme-text-subtle)]">Location</label>
+                    <div class="flex gap-2">
+                      <input
+                        id="projects-location"
+                        class="h-8 min-w-0 flex-1 rounded-sm border border-[var(--app-theme-input)] bg-[var(--app-theme-canvas)] px-3 font-mono text-sm text-[var(--app-theme-text-secondary)] outline-none transition placeholder:text-[var(--app-theme-placeholder)] focus:border-[var(--app-theme-focus)] focus:ring-2 focus:ring-[var(--app-theme-focus-ring)]"
+                        type="text"
+                        autocomplete="off"
+                        spellcheck="false"
+                        placeholder="Enter a local folder"
+                        value={projectsLocation}
+                        oninput={handleProjectsLocationInput}
+                      />
+                      <button
+                        type="button"
+                        class="inline-flex h-8 items-center gap-2 rounded-sm border border-[var(--app-theme-border)] bg-[var(--app-theme-surface-raised)] px-3 text-sm font-semibold text-[var(--app-theme-text-muted)] transition hover:bg-[var(--app-theme-sidebar-row-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                        disabled={!projectsLocationCanBrowse}
+                        title={projectsLocationCanBrowse ? "Browse for a folder" : "Folder browsing is unavailable"}
+                        onclick={() => void browseProjectsLocation()}
+                      >
+                        Browse
+                      </button>
+                    </div>
+                  </div>
+                </section>
+              {/if}
 
               <section class="py-7">
                 <label class="flex flex-wrap items-center justify-between gap-4 py-3" for="branch-switch-mode">
@@ -154,7 +141,7 @@
                         {#if releaseUrl}<a class="mt-1 inline-block text-xs text-[var(--app-theme-accent)] underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-theme-focus)]" href={releaseUrl} target="_blank" rel="noreferrer">Release notes on GitHub</a>{/if}
                       {/if}
                     </div>
-                    <button type="button" onclick={checkForUpdates} disabled={updateBusy || updateStatus.phase === "disabled"} class="h-8 rounded-sm border border-[var(--app-theme-border)] bg-[var(--app-theme-surface-raised)] px-3 text-xs font-semibold text-[var(--app-theme-text-muted)] transition hover:bg-[var(--app-theme-sidebar-row-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-theme-focus)] disabled:cursor-not-allowed disabled:opacity-50">{updateBusy && updateStatus.phase === "checking" ? "Checking…" : "Check for updates"}</button>
+                    <button type="button" onclick={() => void desktopUi.updates?.check()} disabled={updateBusy || updateStatus.phase === "disabled"} class="h-8 rounded-sm border border-[var(--app-theme-border)] bg-[var(--app-theme-surface-raised)] px-3 text-xs font-semibold text-[var(--app-theme-text-muted)] transition hover:bg-[var(--app-theme-sidebar-row-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-theme-focus)] disabled:cursor-not-allowed disabled:opacity-50">{updateBusy && updateStatus.phase === "checking" ? "Checking…" : "Check for updates"}</button>
                   </div>
                 </section>
               {/if}

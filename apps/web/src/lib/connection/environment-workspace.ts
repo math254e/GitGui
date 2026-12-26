@@ -3,6 +3,7 @@
  * Inspected T3 70cd258d8aac43ea57494527b00bf36de3efa6c0:
  * connection/registry.ts (followStream) and rpc/client.ts (currentSession).
  * GitGui's legacy tab projection remains optional; no global tab owner lives here.
+ * The stable client and scoped view retire their welcomes before workspace notifications.
  */
 import { GitGuiClient } from "@gitgui/client-runtime";
 import { GitGuiRpcError, type GitGuiRpcMethod, type GitGuiRpcMethods } from "@gitgui/client-runtime/rpc";
@@ -99,13 +100,13 @@ export class EnvironmentWorkspaceData {
     if (this.disposed || session === this.session) return;
     this.session = session;
     this.generation += 1;
-    this.activation.abort();
-    this.activation = new AbortController();
-    this.workspace.stopUpdates();
-    this.client.replaceSessionSources({ welcome: this.offlineWelcome, client: { events: Stream.empty } });
     this.welcome = null;
     this.loading = session !== null;
     this.error = "";
+    this.client.replaceSessionSources({ welcome: this.offlineWelcome, client: { events: Stream.empty } });
+    this.activation.abort();
+    this.activation = new AbortController();
+    this.workspace.stopUpdates();
     this.options.onChange();
     if (session) void this.activate(session, this.generation, this.activation.signal);
   }

@@ -1,9 +1,20 @@
+import { isUnmerged } from "$lib/client-runtime/file-selection";
 import type { GitGuiClient } from "@gitgui/client-runtime";
 import type { CommitFile, CommitInfo, FileDiffResult, RepositorySnapshot, StashInfo } from "@gitgui/contracts";
 
 export type DiffSource = "commit" | "workingTree" | "staged" | "commitWorkingTree" | "stash";
 export function canMutateFileDiff(source: DiffSource): boolean {
   return source === "workingTree" || source === "staged";
+}
+
+/** Only live status uses XY pairs. Historical renames carry a similarity score. */
+export function fileDiffStatus(source: DiffSource, status: string): string {
+  const indexStatus = status.charAt(0);
+  const worktreeStatus = status.charAt(1);
+  if (!canMutateFileDiff(source)) return indexStatus || "?";
+  if (isUnmerged({ indexStatus, worktreeStatus })) return "U";
+  if (source === "workingTree" && worktreeStatus && worktreeStatus !== ".") return worktreeStatus;
+  return indexStatus || "?";
 }
 
 /** Stash reads never prepare a live-index hunk continuation. */

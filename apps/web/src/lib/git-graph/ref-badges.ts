@@ -1,4 +1,4 @@
-import type { CommitRef } from "$lib/types/repository";
+import type { CommitRef } from "@gitgui/contracts";
 
 export type RefBadges = { refs: CommitRef[]; additionalTags: number };
 

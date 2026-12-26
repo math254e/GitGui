@@ -8,8 +8,10 @@
  * - GitGui has no relay route, so the relay route id, kind, rank, label, and
  *   the relay branches of learned-route merging are gone.
  * - SSH route identity includes the identity file, matching the desktop manager.
- * - Learned routes may only borrow the credential of the bearer route they
- *   were learned over, because GitGui has no managed relay credential.
+ * - Plain HTTP eligibility follows the current environment grant. Learned IDs
+ *   still name their parent route for removal, including legacy ID parsing.
+ * - Match direct origins canonically, exclude wildcard and mapped loopback
+ *   advertisements, and retain explicit changes to network hints.
  */
 import type { SshEnvironmentTarget } from "@gitgui/contracts/environment";
 import {
@@ -73,14 +75,23 @@ export function routeHttpBaseUrl(route: ConnectionRoute): string | null {
   return profile?._tag === "BearerConnectionProfile" ? profile.httpBaseUrl : null;
 }
 
-function routeHostname(route: ConnectionRoute): string | null {
-  const httpBaseUrl = routeHttpBaseUrl(route);
+function httpEndpoint(httpBaseUrl: string | null): URL | null {
   if (httpBaseUrl === null) return null;
   try {
-    return new URL(httpBaseUrl).hostname;
+    const url = new URL(httpBaseUrl);
+    return url.protocol === "http:" || url.protocol === "https:" ? url : null;
   } catch {
     return null;
   }
+}
+
+function routeHostname(route: ConnectionRoute): string | null {
+  return httpEndpoint(routeHttpBaseUrl(route))?.hostname ?? null;
+}
+
+function isLoopback(hostname: string): boolean {
+  // URL serializes IPv4-mapped IPv6 addresses with two hexadecimal hextets.
+  return isLocalLoopbackHost(hostname) || /^\[::ffff:7f[\da-f]{2}:/u.test(hostname);
 }
 
 export function connectionRouteKind(route: ConnectionRoute): ConnectionRouteKind {
@@ -91,7 +102,7 @@ export function connectionRouteKind(route: ConnectionRoute): ConnectionRouteKind
     case "BearerConnectionTarget": {
       const hostname = routeHostname(route);
       if (hostname === null) return "public";
-      if (isLocalLoopbackHost(hostname)) return "loopback";
+      if (isLoopback(hostname)) return "loopback";
       const profile = Option.getOrNull(route.profile);
       const tailscale =
         profile?._tag === "BearerConnectionProfile" && profile.network === "tailscale";
@@ -145,8 +156,10 @@ export function findRouteToSameAddress(
 function routeAddressKey(route: ConnectionRoute): string | null {
   const profile = Option.getOrNull(route.profile);
   switch (profile?._tag) {
-    case "BearerConnectionProfile":
-      return `bearer:${profile.httpBaseUrl.replace(/\/+$/, "")}`;
+    case "BearerConnectionProfile": {
+      const url = httpEndpoint(profile.httpBaseUrl);
+      return url === null ? null : `bearer:${url.origin}`;
+    }
     case "SshConnectionProfile":
       return `ssh:${sshTargetKey(profile.target)}`;
     default:
@@ -200,43 +213,37 @@ export function mergeLearnedRoutes(input: {
   if (active._tag !== "BearerConnectionTarget") {
     return null;
   }
-  const sharedCredential = credentialConnectionId(active.connectionId);
+  const parentId = credentialConnectionId(active.connectionId);
+  const sourceId = entry.credentialSourceId ?? solePairedRouteId(saved);
   const reported = new Map<string, URL>();
   const tailscaleOrigins = new Set<string>();
   for (const endpoint of input.reported) {
-    let url: URL;
-    try {
-      url = new URL(endpoint.httpBaseUrl);
-    } catch {
-      continue;
-    }
-    if (url.protocol !== "http:" && url.protocol !== "https:") continue;
+    const url = httpEndpoint(endpoint.httpBaseUrl);
+    if (url === null) continue;
     if (url.protocol === "http:" && !input.allowInsecure) continue;
-    // A loopback address names whichever device opens it, never the server.
-    if (isLocalLoopbackHost(url.hostname)) continue;
+    // Neither loopback nor a wildcard bind address identifies the remote host.
+    const host = url.hostname;
+    if (isLoopback(host) || host === "0.0.0.0" || host === "[::]" || host === "[::ffff:0:0]") continue;
     reported.set(url.origin, url);
     if (endpoint.kind === "tailnet") tailscaleOrigins.add(url.origin);
   }
-  const normalized = (url: string) => url.replace(/\/+$/, "");
   const known = new Set(
     saved.flatMap((route) => {
-      const url = routeHttpBaseUrl(route);
-      return url === null || isLearned(route) ? [] : [normalized(url)];
+      const url = httpEndpoint(routeHttpBaseUrl(route));
+      return url === null || isLearned(route) ? [] : [url.origin];
     }),
   );
   const kept = saved.flatMap((route): ReadonlyArray<ConnectionRoute> => {
-    const url = routeHttpBaseUrl(route);
-    if (!isLearned(route)) {
-      return [
-        url === null || !reported.has(normalized(url))
-          ? route
-          : withNetwork(route, tailscaleOrigins.has(normalized(url))),
-      ];
+    const url = httpEndpoint(routeHttpBaseUrl(route));
+    if (url === null || !reported.has(url.origin)) {
+      return isLearned(route) ? [] : [route];
     }
-    if (url === null || !reported.has(normalized(url)) || known.has(normalized(url))) return [];
-    if (sendsTokenInClear(saved, route, tailscaleOrigins.has(normalized(url)))) return [];
-    known.add(normalized(url));
-    return [withNetwork(route, tailscaleOrigins.has(normalized(url)))];
+    const tailscale = tailscaleOrigins.has(url.origin);
+    if (isLearned(route)) {
+      if (known.has(url.origin) || sendsTokenInClear(saved, route, tailscale, sourceId)) return [];
+      known.add(url.origin);
+    }
+    return [withNetwork(route, tailscale)];
   });
   let next: ReadonlyArray<ConnectionRoute> = kept;
   for (const url of reported.values()) {
@@ -244,12 +251,12 @@ export function mergeLearnedRoutes(input: {
     if (
       url.protocol === "http:" &&
       !tailscaleOrigins.has(url.origin) &&
-      !tokenAllowsPlainHttp(saved, sharedCredential)
+      !tokenAllowsPlainHttp(saved, sourceId)
     ) {
       continue;
     }
     const httpBaseUrl = `${url.origin}/`;
-    const connectionId = learnedConnectionId(entry.target.environmentId, url.origin, sharedCredential);
+    const connectionId = learnedConnectionId(entry.target.environmentId, url.origin, parentId);
     next = insertRoute(next, {
       target: new BearerConnectionTarget({
         environmentId: entry.target.environmentId,
@@ -269,14 +276,14 @@ export function mergeLearnedRoutes(input: {
       ),
     });
   }
-  const signature = (routes: ReadonlyArray<ConnectionRoute>) =>
-    routes
-      .map(
-        (route) =>
-          `${connectionRouteId(route.target)} ${routeHttpBaseUrl(route) ?? ""} ${connectionRouteKind(route)}`,
-      )
-      .join("\n");
-  return signature(saved) === signature(next) ? null : next;
+  // withNetwork retains identity only when the explicit hint is unchanged.
+  return saved.length === next.length && saved.every((route, i) => route === next[i]) ? null : next;
+}
+
+// Without pairing metadata, only a single explicit route identifies the grant.
+function solePairedRouteId(routes: ReadonlyArray<ConnectionRoute>): string | undefined {
+  const paired = routes.filter((route) => !isLearned(route));
+  return paired.length === 1 ? connectionRouteId(paired[0]!.target) : undefined;
 }
 
 // A paired token goes to a plain HTTP address outside the tailnet only when
@@ -284,12 +291,13 @@ export function mergeLearnedRoutes(input: {
 // tailnet keeps to the transports it was issued for.
 function tokenAllowsPlainHttp(
   routes: ReadonlyArray<ConnectionRoute>,
-  credentialId: string,
+  credentialId: string | undefined,
 ): boolean {
   const credentialRoute = routes.find((route) => connectionRouteId(route.target) === credentialId);
   return (
-    credentialRoute !== undefined &&
-    routeHttpBaseUrl(credentialRoute)?.startsWith("http:") === true &&
+    credentialRoute?.target._tag === "BearerConnectionTarget" &&
+    !isLearned(credentialRoute) &&
+    httpEndpoint(routeHttpBaseUrl(credentialRoute))?.protocol === "http:" &&
     (connectionRouteKind(credentialRoute) === "lan" ||
       connectionRouteKind(credentialRoute) === "public")
   );
@@ -297,31 +305,31 @@ function tokenAllowsPlainHttp(
 
 /**
  * Whether connecting over `route` would send a paired token over plain HTTP
- * that it wasn't paired over. Checked against the token the route borrows,
- * so a route learned before this rule existed is refused too.
+ * that it wasn't paired over. Saved and learned routes share the same grant.
  */
 export function sendsTokenInClear(
   routes: ReadonlyArray<ConnectionRoute>,
   route: ConnectionRoute,
   tailscale?: boolean,
+  credentialSourceId = solePairedRouteId(routes),
 ): boolean {
   const profile = Option.getOrNull(route.profile);
   if (profile?._tag !== "BearerConnectionProfile") {
     return false;
   }
-  if ((tailscale ?? profile.network === "tailscale") || !profile.httpBaseUrl.startsWith("http:")) {
+  if ((tailscale ?? profile.network === "tailscale") || httpEndpoint(profile.httpBaseUrl)?.protocol !== "http:") {
     return false;
   }
-  const credentialId = credentialConnectionId(connectionRouteId(route.target));
   return (
-    credentialId !== connectionRouteId(route.target) && !tokenAllowsPlainHttp(routes, credentialId)
+    credentialSourceId !== connectionRouteId(route.target) &&
+    !tokenAllowsPlainHttp(routes, credentialSourceId)
   );
 }
 
 /** Routes a connect may use: none sends a paired token over plain HTTP it wasn't paired over. */
 export function usableRoutes(entry: ConnectionCatalogEntry): ReadonlyArray<ConnectionRoute> {
   const routes = connectionRoutes(entry);
-  return routes.filter((route) => !sendsTokenInClear(routes, route));
+  return routes.filter((route) => !sendsTokenInClear(routes, route, undefined, entry.credentialSourceId));
 }
 
 export interface ReportedEndpoint {
@@ -333,16 +341,12 @@ function withNetwork(route: ConnectionRoute, tailscale: boolean): ConnectionRout
   const profile = Option.getOrNull(route.profile);
   if (profile?._tag !== "BearerConnectionProfile") return route;
   if ((profile.network === "tailscale") === tailscale) return route;
+  const { network: _previous, ...rest } = profile;
   return {
     target: route.target,
     profile: Option.some(
       new BearerConnectionProfile({
-        connectionId: profile.connectionId,
-        environmentId: profile.environmentId,
-        label: profile.label,
-        httpBaseUrl: profile.httpBaseUrl,
-        wsBaseUrl: profile.wsBaseUrl,
-        ...(profile.learned === undefined ? {} : { learned: profile.learned }),
+        ...rest,
         ...(tailscale ? { network: "tailscale" as const } : {}),
       }),
     ),
@@ -352,11 +356,9 @@ function withNetwork(route: ConnectionRoute, tailscale: boolean): ConnectionRout
 function learnedConnectionId(
   environmentId: string,
   origin: string,
-  sharedCredential: string | undefined,
+  parentId: string,
 ): string {
-  return sharedCredential === undefined
-    ? `learned:${environmentId}:${origin}`
-    : `learned:${environmentId}:${origin}@${sharedCredential}`;
+  return `learned:${environmentId}:${origin}@${parentId}`;
 }
 
 export function credentialConnectionId(connectionId: string): string {
@@ -372,9 +374,7 @@ export function isLearned(route: ConnectionRoute): boolean {
 }
 
 /**
- * A learned route borrows the credential of the route it was learned over, so
- * it cannot outlive that route: removing a paired address removes routes that
- * borrow its token.
+ * A learned route cannot outlive the paired address it was learned over.
  */
 export function routesAfterRemoving(
   routes: ReadonlyArray<ConnectionRoute>,

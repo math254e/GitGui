@@ -1,18 +1,18 @@
 import type { ContextMenuItem } from "$lib/contextMenu";
-import type { CommitRef, WorktreeInfo } from "$lib/types/repository";
+import type { CommitRef, WorktreeInfo } from "@gitgui/contracts";
 import { worktreeMenuItems } from "./worktree-menu";
 
-export function branchManagementMenu(branch: CommitRef, options: { canRename: boolean; canDelete: boolean; deleteDisabledReason?: string }): ContextMenuItem {
-  return {
-    id: `branch-menu:${branch.name}`,
-    label: branch.shortName,
-    icon: "git-branch",
-    children: [
-      { id: `rename:${branch.name}`, label: `Rename ${branch.shortName}…`, icon: "pencil", disabled: !options.canRename },
-      { id: `delete:${branch.name}`, label: `Delete ${branch.shortName}…`, icon: "trash", destructive: true, disabled: !options.canDelete, disabledReason: options.deleteDisabledReason },
-      { id: `solo:${branch.name}`, label: `Solo ${branch.shortName}`, disabled: true },
-    ],
-  };
+export function branchManagementItems(branch: CommitRef, options: {
+  label: string;
+  canRename: boolean;
+  canDelete: boolean;
+  deleteDisabledReason?: string;
+}): ContextMenuItem[] {
+  return [
+    { id: `rename:${branch.name}`, label: `Rename ${options.label}…`, icon: "pencil", disabled: !options.canRename },
+    { id: `delete:${branch.name}`, label: `Delete ${options.label}…`, icon: "trash", destructive: true, disabled: !options.canDelete, disabledReason: options.deleteDisabledReason },
+    { id: `solo:${branch.name}`, label: "Solo", disabled: true },
+  ];
 }
 
 export function branchMenuItems(branch: CommitRef, options: {
@@ -33,8 +33,13 @@ export function branchMenuItems(branch: CommitRef, options: {
     { id: `merge:${branch.name}`, label: "Merge into current branch", icon: "git-branch", disabled: !options.canIntegrate || options.isCurrent },
     { id: `rebase:${branch.name}`, label: branch.refType === "localBranch" ? "Rebase onto this branch" : "Rebase current branch onto this commit", icon: "git-branch", disabled: !(options.canRebase ?? options.canIntegrate) || options.isCurrent },
   ];
-  const currentActions: ContextMenuItem[] = options.isCurrent ? [
-    ...(options.canRewritePush !== undefined ? [{ id: `rewrite-push:${branch.name}`, label: "Push rewritten branch…", icon: "upload", disabled: !options.canRewritePush }] : []),
+  if (branch.refType === "remoteBranch") return [
+    { id: `create-local:${branch.name}`, label: "Checkout branch", icon: "git-branch", disabled: !options.canCreateLocalBranch },
+    { id: `create-worktree:${branch.name}`, label: "Create worktree", icon: "folder", disabled: !options.canCreateWorktree },
+    ...integration,
+  ];
+  const currentActions: ContextMenuItem[] = options.isCurrent && options.canRewritePush !== undefined ? [
+    { id: `rewrite-push:${branch.name}`, label: "Push rewritten branch…", icon: "upload", disabled: !options.canRewritePush },
   ] : [];
   const worktreeCreation: ContextMenuItem[] = options.canCreateWorktree === undefined ? [] : [
     { id: `create-worktree:${branch.name}`, label: "Create worktree", icon: "folder", disabled: !options.canCreateWorktree || options.checkedOut || Boolean(options.worktree) },
@@ -45,7 +50,8 @@ export function branchMenuItems(branch: CommitRef, options: {
     disabledReason: options.isCurrent ? "This branch is already checked out in the current worktree."
       : options.checkedOut || options.worktree ? "This branch is already checked out in another worktree." : undefined,
   }];
-  const management = branchManagementMenu(branch, {
+  const management = branchManagementItems(branch, {
+    label: "branch",
     canRename: branch.refType === "localBranch" && options.canRename,
     canDelete: branch.refType === "localBranch" && options.canDelete && !options.checkedOut && !options.worktree,
     deleteDisabledReason: options.isCurrent || options.worktree?.current
@@ -54,31 +60,16 @@ export function branchMenuItems(branch: CommitRef, options: {
         ? "Cannot delete a branch checked out in a worktree."
         : !options.canDelete ? "Branch deletion is currently unavailable." : undefined,
   });
-  if (branch.refType === "remoteBranch") return [
-    { id: `create-local:${branch.name}`, label: "Checkout branch", icon: "git-branch", disabled: !options.canCreateLocalBranch },
-    { id: `create-worktree:${branch.name}`, label: "Create worktree", icon: "folder", disabled: !options.canCreateWorktree },
-    ...integration,
-  ];
-  const managementItems = (management.children ?? []).map((item) => ({
+  const items = [...checkout, ...integration, ...currentActions, ...worktreeCreation, ...management];
+  if (options.worktree?.isMain !== false) return items;
+  const removals = worktreeMenuItems(options.worktree, {
+    canRename: options.canRename,
+    canRemove: options.canRemoveWorktree ?? false,
+    canDeleteBranch: options.canDelete,
+  }).filter((item) => item.id !== "rename").map((item) => ({
     ...item,
-    label: item.id.startsWith("rename:") ? "Rename branch…" : item.id.startsWith("delete:") ? "Delete branch…" : "Solo",
+    id: `${item.id}:${branch.name}`,
+    label: item.id === "remove-worktree" ? "Remove worktree…" : item.label,
   }));
-  if (options.worktree?.isMain === false) {
-    return [...checkout, ...integration, ...currentActions, ...worktreeCreation, ...managementItems, ...worktreeMenuItems(options.worktree, {
-      canRename: options.canRename,
-      canRemove: options.canRemoveWorktree ?? false,
-      canDeleteBranch: options.canDelete,
-    }).filter((item) => item.id !== "rename").map((item) => ({
-      ...item,
-      id: `${item.id}:${branch.name}`,
-      label: item.id === "remove-worktree" ? "Remove worktree…" : item.id === "remove-worktree-branch" ? "Remove worktree and delete branch…" : item.label,
-    }))];
-  }
-  return [
-    ...checkout,
-    ...integration,
-    ...currentActions,
-    ...worktreeCreation,
-    ...managementItems,
-  ];
+  return [...items, ...removals];
 }

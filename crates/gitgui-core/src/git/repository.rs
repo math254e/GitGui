@@ -1,8 +1,8 @@
-use super::command::{git_command, GitCommand, GitError};
-use super::graph::{build_commit_graph, sort_commits};
+use super::command::{error as content_error, git_command, GitCommand, GitError};
+use super::graph::{build_commit_graph, index_commits, sort_commits};
 pub use super::graph::{CommitGraph, GraphCommit, GraphEdge, GraphEdgeType};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
@@ -25,6 +25,8 @@ pub struct RepositorySnapshot {
     pub refs: Vec<CommitRef>,
     pub stashes: Vec<StashInfo>,
     pub worktrees: Vec<WorktreeInfo>,
+    #[serde(default)]
+    pub deleted_branches: Vec<super::operations::DeletedBranch>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -36,9 +38,7 @@ pub struct RepositoryGraph {
 
 /// Lightweight repository result for server status requests.
 ///
-/// This deliberately contains no commit history, graph, or ref data. It is
-/// the reusable core operation used by the standalone server's first Git RPC
-/// slice.
+/// This deliberately contains no commit history, graph, or ref data.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepositoryStatusSnapshot {
@@ -65,7 +65,41 @@ pub struct ChangedFile {
     pub worktree_status: String,
 }
 
+impl RepositoryStatus {
+    pub fn file_for_diff(&self, path: &str, staged: bool) -> Option<&ChangedFile> {
+        // A staged deletion and its untracked replacement are separate status
+        // records. A recreated rename source also wins over an alias match.
+        self.changed_files
+            .iter()
+            .filter(|file| file.path == path || file.original_path.as_deref() == Some(path))
+            .min_by_key(|file| (file.changed_side(staged).is_none(), file.path != path))
+    }
+}
+
+impl ChangedFile {
+    pub(super) fn changed_side(&self, staged: bool) -> Option<&str> {
+        let side = if staged {
+            self.index_status.as_str()
+        } else {
+            self.worktree_status.as_str()
+        };
+        match side {
+            "." | " " => None,
+            "?" if staged => None,
+            _ => Some(side),
+        }
+    }
+
+    pub(super) fn is_unmerged(&self) -> bool {
+        matches!(
+            (self.index_status.as_str(), self.worktree_status.as_str()),
+            ("U", _) | (_, "U") | ("A", "A") | ("D", "D")
+        )
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(test, derive(PartialEq))]
 #[serde(rename_all = "camelCase")]
 pub struct CommitInfo {
     pub hash: String,
@@ -103,6 +137,9 @@ pub struct CommitRef {
     pub name: String,
     pub short_name: String,
     pub target: String,
+    /// Full upstream ref, so a client can reuse an existing tracking branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
     /// Literal tag object ID before peeling, used to review destructive actions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object_id: Option<String>,
@@ -123,6 +160,13 @@ pub struct CommitFile {
     pub path: String,
     pub original_path: Option<String>,
     pub status: String,
+}
+
+impl CommitFile {
+    fn original_side_path(&self) -> Option<&str> {
+        (!self.status.starts_with('A'))
+            .then_some(self.original_path.as_deref().unwrap_or(&self.path))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -162,7 +206,12 @@ struct PreparedRepository {
 fn load_repository_impl(path: &str, display: bool) -> Result<RepositorySnapshot, GitError> {
     let prepared = prepare_repository(path, display)?;
     let graph = build_commit_graph(&prepared.commits, prepared.status.head_oid.as_deref());
+    // A recovery catalog read failure must not make the checkout inaccessible.
+    let deleted_branches = super::operations::branch_recovery::available(
+        &prepared.info.root, &prepared.refs, &prepared.worktrees,
+    ).unwrap_or_default();
     Ok(RepositorySnapshot {
+        deleted_branches,
         info: prepared.info,
         status: prepared.status,
         commits: prepared.commits,
@@ -174,7 +223,7 @@ fn load_repository_impl(path: &str, display: bool) -> Result<RepositorySnapshot,
 }
 
 fn prepare_repository(path: &str, display: bool) -> Result<PreparedRepository, GitError> {
-    let info = detect_repository(path)?;
+    let info = resolve_repository(path)?;
     let root = Path::new(&info.root);
     let status = repository_status(root)?;
     // A stash is user-facing history; its synthetic baseline, index and
@@ -182,7 +231,7 @@ fn prepare_repository(path: &str, display: bool) -> Result<PreparedRepository, G
     // original HEAD before laying out the visible graph.
     // A failed listing is not evidence that the repository has no stashes.
     // Returning an error preserves the distinction for snapshot consumers.
-    let (stashes, mut stash_helper_hashes) = load_stashes(root, display)?;
+    let (stashes, mut stash_helper_hashes) = load_stashes(&info.root, display)?;
     let worktrees = load_worktrees(root)?;
     let refs = load_refs(root)?;
     let history = load_commits(root, status.head_oid.as_deref(), &stashes, &worktrees)?;
@@ -264,9 +313,9 @@ fn prepare_repository(path: &str, display: bool) -> Result<PreparedRepository, G
     })
 }
 
-/// Loads only the commits reachable from the requested targets and lays out a
-/// graph for that reduced history. Target hashes are treated as untrusted
-/// lookups; unknown targets simply contribute no commits.
+/// Reads and sorts the visible history, then returns and lays out only commits
+/// reachable from the requested targets. Target hashes are untrusted lookups.
+/// Unknown targets simply contribute no commits.
 pub fn load_repository_graph(
     path: &str,
     target_hashes: &[String],
@@ -279,10 +328,7 @@ pub fn load_repository_graph(
 }
 
 fn reachable_commits(commits: &[CommitInfo], target_hashes: &[String]) -> Vec<CommitInfo> {
-    let commit_by_hash: HashMap<&str, &CommitInfo> = commits
-        .iter()
-        .map(|commit| (commit.hash.as_str(), commit))
-        .collect();
+    let commit_by_hash = index_commits(commits);
     let mut pending = target_hashes.to_vec();
     let mut reachable = HashSet::new();
 
@@ -305,12 +351,18 @@ fn reachable_commits(commits: &[CommitInfo], target_hashes: &[String]) -> Vec<Co
 
 /// Resolves a path to its Git repository without loading history or status.
 pub fn resolve_repository(path: &str) -> Result<RepositoryInfo, GitError> {
-    detect_repository(path)
+    let selected_path = Path::new(path);
+    let root = GitCommand::run_strict(&["rev-parse", "--show-toplevel"], selected_path)?;
+
+    Ok(RepositoryInfo {
+        path: selected_path.display().to_string(),
+        root: root.strip_suffix('\n').unwrap_or(&root).to_string(),
+    })
 }
 
 /// Resolves a repository and loads only its current working-tree status.
 pub fn load_repository_status(path: &str) -> Result<RepositoryStatusSnapshot, GitError> {
-    let info = detect_repository(path)?;
+    let info = resolve_repository(path)?;
     let status = repository_status(Path::new(&info.root))?;
 
     Ok(RepositoryStatusSnapshot { info, status })
@@ -329,19 +381,21 @@ pub fn load_commit_files_from_root(
     // Merge commits have more than one possible comparison base. Keep the
     // file list aligned with the commit diff viewer by comparing to the first
     // parent, which presents the merge as one ordinary two-way change.
-    let output = GitCommand::run(
+    let output = GitCommand::run_strict(
         &[
+            "--no-replace-objects",
             "show",
             "--name-status",
+            "-z",
             "--format=",
             "--find-renames",
             "--diff-merges=first-parent",
             commit_hash,
         ],
-        Some(root),
+        root,
     )?;
 
-    Ok(output.lines().filter_map(parse_commit_file).collect())
+    parse_comparison_files(&output)
 }
 
 /// Lists paths that differ between a commit and the current working directory.
@@ -352,6 +406,7 @@ pub fn load_commit_working_tree_files(
     let root = Path::new(repo_root);
     let output = GitCommand::run_strict(
         &[
+            "--no-replace-objects",
             "diff",
             "--name-status",
             "-z",
@@ -397,12 +452,19 @@ pub fn load_commit_working_tree_files(
         let temporary = tempfile::tempdir().map_err(content_error)?;
         let index = temporary.path().join("index");
         GitCommand::run_with_index(
-            &["-c", "core.splitIndex=false", "read-tree", commit_hash],
+            &[
+                "--no-replace-objects",
+                "-c",
+                "core.splitIndex=false",
+                "read-tree",
+                commit_hash,
+            ],
             root,
             &index,
         )?;
         let output = GitCommand::run_with_index(
             &[
+                "--no-replace-objects",
                 "diff",
                 "--name-status",
                 "-z",
@@ -434,7 +496,7 @@ pub fn load_commit_working_tree_files(
     Ok(files)
 }
 
-fn parse_comparison_files(output: &str) -> Result<Vec<CommitFile>, GitError> {
+pub(super) fn parse_comparison_files(output: &str) -> Result<Vec<CommitFile>, GitError> {
     let mut fields = output.split_terminator('\0');
     let mut files = Vec::new();
     let missing_path = || content_error("Git returned an incomplete comparison path");
@@ -468,11 +530,10 @@ pub fn load_commit_working_tree_file_diff(
     file: &CommitFile,
 ) -> Result<CommitFileDiff, GitError> {
     let root = Path::new(repo_root);
-    let original_path = file.original_path.as_deref().unwrap_or(&file.path);
-    let original_content = if file.status.starts_with('A') {
-        FileContent::Text(String::new())
-    } else {
-        load_file_at_revision(root, commit_hash, original_path)?
+    let original_path = file.original_side_path();
+    let original_content = match original_path {
+        Some(path) => load_file_at_revision(root, commit_hash, path)?,
+        None => FileContent::Text(String::new()),
     };
     let mut modified_content = if file.status.starts_with('D') {
         FileContent::Text(String::new())
@@ -480,7 +541,7 @@ pub fn load_commit_working_tree_file_diff(
         super::working_tree::safe_path(root, &file.path)?;
         load_file_from_working_tree(root, &file.path)?
     };
-    if !file.status.starts_with('A') {
+    if original_path.is_some() {
         if let (FileContent::Text(_), FileContent::Text(worktree)) =
             (&original_content, &mut modified_content)
         {
@@ -488,11 +549,7 @@ pub fn load_commit_working_tree_file_diff(
         }
     }
     file_diff(
-        if file.status.starts_with('A') {
-            None
-        } else {
-            Some(original_path.to_string())
-        },
+        original_path.map(str::to_owned),
         file.path.clone(),
         original_content,
         modified_content,
@@ -532,27 +589,20 @@ pub fn load_commit_file_diff(
     file: &CommitFile,
 ) -> Result<CommitFileDiff, GitError> {
     let root = Path::new(repo_root);
-    let status = file.status.chars().next().unwrap_or('M');
-    let original_path = file.original_path.as_deref().unwrap_or(&file.path);
-
-    let original_content = if status == 'A' || parent_hash.is_none() {
-        FileContent::Text(String::new())
-    } else {
-        load_file_at_revision(root, parent_hash.unwrap_or(commit_hash), original_path)?
+    let original_path = file.original_side_path();
+    let original_content = match parent_hash.zip(original_path) {
+        Some((parent, path)) => load_file_at_revision(root, parent, path)?,
+        None => FileContent::Text(String::new()),
     };
 
-    let modified_content = if status == 'D' {
+    let modified_content = if file.status.starts_with('D') {
         FileContent::Text(String::new())
     } else {
         load_file_at_revision(root, commit_hash, &file.path)?
     };
 
     file_diff(
-        if status == 'A' {
-            None
-        } else {
-            Some(original_path.to_string())
-        },
+        original_path.map(str::to_owned),
         file.path.clone(),
         original_content,
         modified_content,
@@ -589,33 +639,41 @@ pub(crate) fn load_working_tree_file_diff_with_content(
     };
     let original_path = file.original_path.as_deref().unwrap_or(&file.path);
 
-    let original_content = if staged {
-        if index_status == '?' || index_status == 'A' || head_hash.is_none() {
+    let conflict = matches!(
+        file.status.as_str(),
+        "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU"
+    );
+    let original_content = if conflict {
+        // Unmerged paths have no stage zero. Compare the user's resolution
+        // (including any markers) against Git's stage-two checkout side.
+        if matches!(file.status.as_str(), "DD" | "UA" | "DU") {
             FileContent::Text(String::new())
         } else {
-            load_file_at_revision(root, head_hash.unwrap_or("HEAD"), original_path)?
+            load_file_from_git_spec(root, &format!(":2:{}", file.path), &[])?
+        }
+    } else if staged {
+        // This is the base of Git's ordinary staged diff, which follows HEAD
+        // replacements just like status and the hunk preview.
+        match head_hash {
+            Some(head) if !matches!(index_status, '?' | 'A') => {
+                load_file_from_git_spec(root, &format!("{head}:{original_path}"), &[])?
+            }
+            _ => FileContent::Text(String::new()),
         }
     } else if worktree_status == '?' {
         FileContent::Text(String::new())
     } else {
-        // The index is always the base for unstaged changes, including before
-        // the repository's first commit.
-        match load_file_from_index(root, &file.path) {
-            Err(_)
-                if matches!(
-                    file.status.as_str(),
-                    "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU"
-                ) =>
-            {
-                FileContent::Missing("Resolve conflicts before selecting hunks.".into())
-            }
-            result => result?,
-        }
+        // The index is also the unstaged base before the first commit.
+        load_file_from_index(root, &file.path)?
     };
 
-    let modified_content = if status == 'D' {
+    let modified_content = if (!conflict && status == 'D')
+        || (conflict
+            && fs::symlink_metadata(root.join(&file.path))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+    {
         FileContent::Text(String::new())
-    } else if staged {
+    } else if staged && !conflict {
         load_file_from_index(root, &file.path)?
     } else if let Some(bytes) = worktree_content {
         classify_content(bytes)
@@ -624,7 +682,9 @@ pub(crate) fn load_working_tree_file_diff_with_content(
     };
 
     file_diff(
-        if status == '?' || status == 'A' {
+        if conflict {
+            Some(file.path.clone())
+        } else if status == '?' || status == 'A' {
             None
         } else if !staged && status_is_present(index_status) && index_status != '?' {
             Some(file.path.clone())
@@ -699,29 +759,29 @@ pub(crate) fn file_diff(
     })
 }
 
-fn detect_repository(path: &str) -> Result<RepositoryInfo, GitError> {
-    let selected_path = Path::new(path);
-    let root = GitCommand::run(&["rev-parse", "--show-toplevel"], Some(selected_path))?;
-
-    Ok(RepositoryInfo {
-        path: selected_path.display().to_string(),
-        root: root.trim().to_string(),
-    })
+fn repository_status(root: &Path) -> Result<RepositoryStatus, GitError> {
+    read_status(root, "--untracked-files=all")
 }
 
-fn repository_status(root: &Path) -> Result<RepositoryStatus, GitError> {
-    let output = GitCommand::run(
-        &[
-            "status",
-            "--porcelain=v2",
-            "--branch",
-            "--untracked-files=all",
-        ],
-        Some(root),
-    )?;
-    let mut status = RepositoryStatus::default();
+pub(super) fn tracked_status(root: &Path) -> Result<RepositoryStatus, GitError> {
+    read_status(root, "--untracked-files=no")
+}
 
-    for line in output.lines() {
+fn read_status(root: &Path, untracked: &str) -> Result<RepositoryStatus, GitError> {
+    // Paths feed back into mutations. Never unquote or replace invalid bytes
+    // with another filename that might also exist in the repository.
+    let output = GitCommand::run_strict(
+        &["status", "--porcelain=v2", "-z", "--branch", untracked],
+        root,
+    )?;
+    parse_status(&output)
+}
+
+fn parse_status(output: &str) -> Result<RepositoryStatus, GitError> {
+    let mut status = RepositoryStatus::default();
+    let mut saw_head = false;
+    let mut records = output.split_terminator('\0');
+    while let Some(line) = records.next() {
         if let Some(branch) = line.strip_prefix("# branch.head ") {
             if branch != "(detached)" {
                 status.current_branch = Some(branch.to_string());
@@ -730,7 +790,11 @@ fn repository_status(root: &Path) -> Result<RepositoryStatus, GitError> {
         }
 
         if let Some(oid) = line.strip_prefix("# branch.oid ") {
+            saw_head = true;
             if oid != "(initial)" {
+                if !super::stash::is_oid(oid) {
+                    return Err(content_error("Invalid HEAD in Git status"));
+                }
                 status.head_oid = Some(oid.to_string());
             }
             continue;
@@ -747,115 +811,51 @@ fn repository_status(root: &Path) -> Result<RepositoryStatus, GitError> {
             continue;
         }
 
-        if let Some(file) = parse_changed_file(line) {
-            status.changed_files.push(file);
+        if line.starts_with("# ") {
+            continue;
         }
+        let mut file = parse_changed_file(line)
+            .ok_or_else(|| content_error("Incomplete Git status record"))?;
+        if line.starts_with("2 ") {
+            let from = records
+                .next()
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| content_error("Missing rename source in Git status"))?;
+            file.original_path = Some(from.into());
+        }
+        status.changed_files.push(file);
     }
-
+    if !saw_head {
+        return Err(content_error("Missing HEAD in Git status"));
+    }
     Ok(status)
 }
 
 fn parse_changed_file(line: &str) -> Option<ChangedFile> {
-    let record_type = line.chars().next()?;
-
-    match record_type {
-        '1' | '2' => {
-            let fields: Vec<&str> = line
-                .splitn(if record_type == '2' { 10 } else { 9 }, ' ')
-                .collect();
-            let status = fields.get(1)?;
-            let path_index = if record_type == '2' { 9 } else { 8 };
-            let path = fields.get(path_index)?.to_string();
-            let original_path = if record_type == '2' {
-                path.split('\t').nth(1).map(unquote_git_path)
-            } else {
-                None
+    let (kind, fields) = line.split_once(' ')?;
+    let (status, path) = match kind {
+        "1" | "2" | "u" => {
+            let count = match kind {
+                "1" => 8,
+                "2" => 9,
+                _ => 10,
             };
-            let path = path.split('\t').next().unwrap_or(&path);
-
-            Some(ChangedFile {
-                path: unquote_git_path(path),
-                original_path,
-                index_status: status.chars().next().unwrap_or('.').to_string(),
-                worktree_status: status.chars().nth(1).unwrap_or('.').to_string(),
-            })
-        }
-        'u' => {
-            let fields: Vec<&str> = line.splitn(11, ' ').collect();
-            let status = fields.get(1)?;
-            let path = fields.get(10)?;
-
-            Some(ChangedFile {
-                path: unquote_git_path(path),
-                original_path: None,
-                index_status: status.chars().next().unwrap_or('U').to_string(),
-                worktree_status: status.chars().nth(1).unwrap_or('U').to_string(),
-            })
-        }
-        '?' | '!' => Some(ChangedFile {
-            path: unquote_git_path(line.get(2..)?),
-            original_path: None,
-            index_status: record_type.to_string(),
-            worktree_status: record_type.to_string(),
-        }),
-        _ => None,
-    }
-}
-
-fn unquote_git_path(path: &str) -> String {
-    // Porcelain paths can legitimately begin or end with spaces.
-    let trimmed = path;
-
-    if !(trimmed.starts_with('"') && trimmed.ends_with('"')) {
-        return trimmed.to_string();
-    }
-
-    let mut decoded = Vec::new();
-    let mut chars = trimmed[1..trimmed.len() - 1].chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            let mut buffer = [0; 4];
-            decoded.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
-            continue;
-        }
-
-        let Some(next) = chars.next() else {
-            decoded.push(b'\\');
-            continue;
-        };
-
-        if ('0'..='7').contains(&next) {
-            let mut octal = String::from(next);
-
-            for _ in 0..2 {
-                if let Some(peeked) = chars.peek() {
-                    if ('0'..='7').contains(peeked) {
-                        octal.push(chars.next().unwrap());
-                    }
-                }
+            let mut fields = fields.splitn(count, ' ');
+            let status = fields.next()?;
+            if !status.is_ascii() || status.len() != 2 {
+                return None;
             }
-
-            if let Ok(byte) = u8::from_str_radix(&octal, 8) {
-                decoded.push(byte);
-            }
-            continue;
+            (status, fields.nth(count - 2)?)
         }
-
-        match next {
-            'n' => decoded.push(b'\n'),
-            't' => decoded.push(b'\t'),
-            'r' => decoded.push(b'\r'),
-            '"' => decoded.push(b'"'),
-            '\\' => decoded.push(b'\\'),
-            other => {
-                let mut buffer = [0; 4];
-                decoded.extend_from_slice(other.encode_utf8(&mut buffer).as_bytes());
-            }
-        }
-    }
-
-    String::from_utf8_lossy(&decoded).into_owned()
+        "?" => ("??", fields),
+        _ => return None,
+    };
+    (!path.is_empty()).then(|| ChangedFile {
+        path: path.into(),
+        original_path: None,
+        index_status: status[..1].into(),
+        worktree_status: status[1..].into(),
+    })
 }
 
 fn load_commits(
@@ -887,7 +887,6 @@ fn load_commits(
             "--remotes",
             "--tags",
             "--stdin",
-            "--date=unix",
             "-z",
             "--format=%H%x00%P%x00%an%x00%at%x00%s",
         ],
@@ -925,10 +924,7 @@ fn load_commits(
         .collect()
 }
 
-fn load_stashes(root: &Path, display: bool) -> Result<(Vec<StashInfo>, HashSet<String>), GitError> {
-    let root = root
-        .to_str()
-        .ok_or_else(|| content_error("Non-UTF-8 repository path"))?;
+fn load_stashes(root: &str, display: bool) -> Result<(Vec<StashInfo>, HashSet<String>), GitError> {
     let mut stashes = Vec::new();
     let mut helpers = HashSet::new();
     let records = if display {
@@ -943,11 +939,6 @@ fn load_stashes(root: &Path, display: bool) -> Result<(Vec<StashInfo>, HashSet<S
             helpers.insert(layout.baseline_oid);
         }
         stashes.push(stash);
-    }
-    // An external branch can make an older helper a later stash's real HEAD.
-    // Original history takes precedence over the helper presentation filter.
-    for stash in &stashes {
-        helpers.remove(&stash.base_hash);
     }
     Ok((stashes, helpers))
 }
@@ -970,15 +961,15 @@ pub(crate) fn parse_stash_subject(subject: &str) -> (Option<String>, String) {
 }
 
 fn load_refs(root: &Path) -> Result<Vec<CommitRef>, GitError> {
-    let output = GitCommand::run(
+    let output = GitCommand::run_strict(
         &[
             "for-each-ref",
-            "--format=%(refname)%09%(refname:short)%09%(objectname)%09%(*objectname)%09%(*objecttype)",
+            "--format=%(refname)%09%(upstream)%09%(objectname)%09%(*objectname)%09%(*objecttype)%09%(symref)",
             "refs/heads",
             "refs/remotes",
             "refs/tags",
         ],
-        Some(root),
+        root,
     )?;
 
     let mut refs = Vec::new();
@@ -1026,7 +1017,7 @@ fn load_refs(root: &Path) -> Result<Vec<CommitRef>, GitError> {
 }
 
 fn load_worktrees(root: &Path) -> Result<Vec<WorktreeInfo>, GitError> {
-    let output = GitCommand::run(&["worktree", "list", "--porcelain"], Some(root))?;
+    let output = GitCommand::run_strict(&["worktree", "list", "--porcelain", "-z"], root)?;
     Ok(parse_worktrees(&output, root))
 }
 
@@ -1034,20 +1025,16 @@ fn parse_worktrees(output: &str, current_root: &Path) -> Vec<WorktreeInfo> {
     let mut worktrees = Vec::new();
     let mut current: Option<WorktreeInfo> = None;
 
-    for line in output.lines().chain(std::iter::once("")) {
-        if line.is_empty() {
+    for line in output.split('\0').chain(std::iter::once("")) {
+        let start = line.strip_prefix("worktree ");
+        if line.is_empty() || start.is_some() {
             if let Some(worktree) = current.take() {
                 worktrees.push(worktree);
             }
-            continue;
         }
 
-        if let Some(path) = line.strip_prefix("worktree ") {
-            if let Some(worktree) = current.take() {
-                worktrees.push(worktree);
-            }
-
-            let path = path.trim().to_string();
+        if let Some(path) = start {
+            let path = path.to_string();
             current = (!path.is_empty()).then(|| WorktreeInfo {
                 current: same_path(Path::new(&path), current_root),
                 path,
@@ -1068,10 +1055,7 @@ fn parse_worktrees(output: &str, current_root: &Path) -> Vec<WorktreeInfo> {
                 worktree.head_oid = Some(head_oid.to_string());
             }
         } else if let Some(branch) = line.strip_prefix("branch ") {
-            let branch = branch
-                .trim()
-                .strip_prefix("refs/heads/")
-                .unwrap_or(branch.trim());
+            let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
             if !branch.is_empty() {
                 worktree.branch = Some(branch.to_string());
             }
@@ -1100,52 +1084,43 @@ fn same_path(left: &Path, right: &Path) -> bool {
 fn parse_commit_ref(line: &str) -> Option<CommitRef> {
     let mut parts = line.split('\t');
     let name = parts.next()?.trim();
-    let short_name = parts.next()?.trim();
+    let upstream = parts.next()?;
     let object_name = parts.next()?.trim();
     let peeled_object_name = parts.next().unwrap_or_default().trim();
+    let symref = parts.next_back().unwrap_or_default();
     let target = if peeled_object_name.is_empty() {
         object_name
     } else {
         peeled_object_name
     };
 
-    if name.is_empty() || short_name.is_empty() || target.is_empty() {
+    if target.is_empty() {
         return None;
     }
 
-    if name.ends_with("/HEAD") {
-        return None;
-    }
-
-    let ref_type = if name.starts_with("refs/heads/") {
-        CommitRefType::LocalBranch
-    } else if name.starts_with("refs/remotes/") {
-        CommitRefType::RemoteBranch
-    } else if name.starts_with("refs/tags/") {
-        CommitRefType::Tag
+    // %(refname:short) disambiguates a branch named like a tag as heads/name.
+    // Operations need the literal branch suffix, including when names collide.
+    let (ref_type, short_name) = if let Some(local) = name.strip_prefix("refs/heads/") {
+        (CommitRefType::LocalBranch, local)
+    } else if let Some(remote) = name.strip_prefix("refs/remotes/") {
+        if remote.ends_with("/HEAD") && !symref.is_empty() {
+            return None;
+        }
+        (CommitRefType::RemoteBranch, remote)
     } else {
-        return None;
+        (CommitRefType::Tag, name.strip_prefix("refs/tags/")?)
     };
-
+    if short_name.is_empty() {
+        return None;
+    }
     Some(CommitRef {
         name: name.to_string(),
         short_name: short_name.to_string(),
         target: target.to_string(),
+        upstream: (ref_type == CommitRefType::LocalBranch && !upstream.is_empty())
+            .then(|| upstream.to_owned()),
         object_id: (ref_type == CommitRefType::Tag).then(|| object_name.to_string()),
         ref_type,
-    })
-}
-
-fn parse_commit_file(line: &str) -> Option<CommitFile> {
-    let mut parts = line.split('\t');
-    let status = parts.next()?.to_string();
-    let first_path = parts.next()?;
-    let second_path = parts.next();
-
-    Some(CommitFile {
-        path: second_path.unwrap_or(first_path).to_string(),
-        original_path: second_path.map(ToString::to_string),
-        status,
     })
 }
 
@@ -1171,14 +1146,6 @@ impl FileContent {
             Self::Text(content) => content,
             _ => String::new(),
         }
-    }
-}
-
-fn content_error(message: impl ToString) -> GitError {
-    GitError {
-        message: message.to_string(),
-        stderr: String::new(),
-        status: None,
     }
 }
 
@@ -1220,18 +1187,28 @@ fn load_file_at_revision(
     revision: &str,
     file_path: &str,
 ) -> Result<FileContent, GitError> {
-    load_file_from_git_spec(root, &format!("{revision}:{file_path}"))
+    // History and comparisons must show the exact objects named by the graph.
+    load_file_from_git_spec(
+        root,
+        &format!("{revision}:{file_path}"),
+        &["--no-replace-objects"],
+    )
 }
 
 fn load_file_from_index(root: &Path, file_path: &str) -> Result<FileContent, GitError> {
-    load_file_from_git_spec(root, &format!(":{file_path}"))
+    load_file_from_git_spec(root, &format!(":{file_path}"), &[])
 }
 
-fn load_file_from_git_spec(root: &Path, spec: &str) -> Result<FileContent, GitError> {
+fn load_file_from_git_spec(
+    root: &Path,
+    spec: &str,
+    git_options: &[&str],
+) -> Result<FileContent, GitError> {
     let started = std::time::Instant::now();
     // cat-file emits raw blob bytes, without textconv or external diff helpers.
     // Stderr is not captured; failures use a path-scoped diagnostic below.
     let mut child = git_command()
+        .args(git_options)
         .args(["cat-file", "blob", spec])
         .current_dir(root)
         .stdout(Stdio::piped())
@@ -1278,7 +1255,8 @@ fn load_file_from_working_tree(root: &Path, file_path: &str) -> Result<FileConte
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use crate::git::command::{test_git_raw as run_test_git, test_repository};
+    use crate::git::graph::commit;
 
     #[test]
     fn text_contents_have_no_size_or_shape_cutoff_and_binary_reads_stop_early() {
@@ -1313,11 +1291,8 @@ mod tests {
 
     #[test]
     fn large_content_is_complete_for_worktree_index_commit_rename_and_deletion() {
-        let repository = new_test_repository();
-        let root = repository.0.as_path();
-        run_test_git(root, &["init", "-q", "-b", "main"]);
-        run_test_git(root, &["config", "user.email", "test@example.com"]);
-        run_test_git(root, &["config", "user.name", "GitGui Test"]);
+        let repository = initialized_repository();
+        let root = repository.path();
         let path = "large [file] ü.txt";
         let large = "a normal line\n".repeat(100_000);
         fs::write(root.join(path), &large).unwrap();
@@ -1361,9 +1336,13 @@ mod tests {
             original_path: Some(path.to_string()),
             status: "R100".to_string(),
         };
-        assert_complete(
-            load_commit_file_diff(root.to_str().unwrap(), &second, Some(&first), &file).unwrap(),
-        );
+        let rename =
+            load_commit_file_diff(root.to_str().unwrap(), &second, Some(&first), &file).unwrap();
+        assert!(!rename.is_binary);
+        assert_eq!(rename.original_path.as_deref(), Some(path));
+        assert_eq!(rename.original_content, large);
+        assert_eq!(rename.modified_content, large);
+        assert_eq!(rename.patch.as_deref(), Some(""));
         fs::remove_file(root.join(renamed)).unwrap();
         file.original_path = None;
         file.status = ".D".to_string();
@@ -1377,8 +1356,8 @@ mod tests {
 
     #[test]
     fn normal_and_binary_content_keep_the_existing_contract() {
-        let repository = new_test_repository();
-        let root = repository.0.as_path();
+        let repository = tempfile::tempdir().unwrap();
+        let root = repository.path();
         let file = CommitFile {
             path: "file.txt".to_string(),
             original_path: None,
@@ -1397,29 +1376,8 @@ mod tests {
         assert!(binary.modified_content.is_empty());
     }
 
-    struct TestRepository(std::path::PathBuf);
-
-    impl Drop for TestRepository {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn run_test_git(root: &Path, args: &[&str]) -> String {
-        GitCommand::run(args, Some(root)).unwrap()
-    }
-
-    fn new_test_repository() -> TestRepository {
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "gitgui-core-merge-test-{}-{suffix}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&root).unwrap();
-        TestRepository(root)
+    fn initialized_repository() -> tempfile::TempDir {
+        test_repository("GitGui Test", "test@example.com")
     }
 
     fn assert_filtered_matches_snapshot(
@@ -1432,49 +1390,15 @@ mod tests {
         let expected = reachable_commits(&snapshot.commits, targets);
         let graph = build_commit_graph(&expected, snapshot.status.head_oid.as_deref());
         let actual = load_repository_graph(root.to_str().unwrap(), targets).unwrap();
-        let info = |commits: &[CommitInfo]| {
-            commits
-                .iter()
-                .map(|item| {
-                    (
-                        item.hash.clone(),
-                        item.parents.clone(),
-                        item.author.clone(),
-                        item.timestamp,
-                        item.message.clone(),
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(info(&actual.commits), info(&expected));
-        assert_eq!(actual.graph.width, graph.width);
-        assert_eq!(actual.graph.head_lane, graph.head_lane);
-        let positions = |graph: &CommitGraph| {
-            graph
-                .commits
-                .iter()
-                .map(|item| (item.hash.clone(), item.row, item.lane))
-                .collect::<Vec<_>>()
-        };
-        let edges = |graph: &CommitGraph| {
-            graph
-                .edges
-                .iter()
-                .map(|edge| (edge.from.clone(), edge.to.clone(), edge.edge_type.clone()))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(positions(&actual.graph), positions(&graph));
-        assert_eq!(edges(&actual.graph), edges(&graph));
+        assert_eq!(actual.commits, expected);
+        assert_eq!(actual.graph, graph);
         actual
     }
 
     #[test]
     fn graph_history_uses_public_refs_and_detached_worktree_heads() {
-        let repository = new_test_repository();
-        let root = repository.0.as_path();
-        run_test_git(root, &["init", "-q", "-b", "main"]);
-        run_test_git(root, &["config", "user.email", "test@example.com"]);
-        run_test_git(root, &["config", "user.name", "GitGui Test"]);
+        let repository = initialized_repository();
+        let root = repository.path();
         run_test_git(root, &["commit", "-q", "--allow-empty", "-m", "base"]);
         let base = run_test_git(root, &["rev-parse", "HEAD"])
             .trim()
@@ -1492,9 +1416,11 @@ mod tests {
         let branch = sibling("t3 checkpoint ref=refs/t3/checkpoints/legitimate-commit");
         run_test_git(root, &["update-ref", "refs/heads/feature", &branch]);
         let remote = sibling("remote only");
+        let remote_ref = "refs/remotes/origin/feature/HEAD";
+        run_test_git(root, &["update-ref", remote_ref, &remote]);
         run_test_git(
             root,
-            &["update-ref", "refs/remotes/origin/feature", &remote],
+            &["symbolic-ref", "refs/remotes/origin/HEAD", remote_ref],
         );
         let tag = sibling("lightweight tag only");
         run_test_git(root, &["tag", "lightweight", &tag]);
@@ -1543,6 +1469,15 @@ mod tests {
         );
 
         let snapshot = load_repository(root.to_str().unwrap()).unwrap();
+        assert_eq!(
+            snapshot
+                .refs
+                .iter()
+                .filter(|reference| reference.ref_type == CommitRefType::RemoteBranch)
+                .map(|reference| (reference.short_name.as_str(), &reference.target))
+                .collect::<Vec<_>>(),
+            [("origin/feature/HEAD", &remote)]
+        );
         for name in ["refs/tags/annotated", "refs/tags/nested"] {
             assert_eq!(
                 snapshot
@@ -1593,11 +1528,8 @@ mod tests {
 
     #[test]
     fn graph_history_keeps_all_stashes_without_helper_commits() {
-        let repository = new_test_repository();
-        let root = repository.0.as_path();
-        run_test_git(root, &["init", "-q", "-b", "main"]);
-        run_test_git(root, &["config", "user.email", "test@example.com"]);
-        run_test_git(root, &["config", "user.name", "GitGui Test"]);
+        let repository = initialized_repository();
+        let root = repository.path();
         std::fs::write(root.join("file.txt"), "base\n").unwrap();
         run_test_git(root, &["add", "file.txt"]);
         run_test_git(root, &["commit", "-q", "-m", "base"]);
@@ -1631,12 +1563,25 @@ mod tests {
             .collect();
         assert_eq!(actual, expected);
         assert_eq!(snapshot.graph.commits.len(), expected.len());
+
+        // A later stash can be the only ordinary history root for a helper.
+        let adopted = snapshot.stashes[0].index_hash.as_deref().unwrap();
+        run_test_git(root, &["switch", "-q", "--detach", adopted]);
+        fs::write(root.join("file.txt"), "stash from index\n").unwrap();
+        run_test_git(root, &["stash", "push", "-q"]);
+        run_test_git(root, &["switch", "-q", "main"]);
+        let updated = load_repository(root.to_str().unwrap()).unwrap();
+        assert!(updated
+            .stashes
+            .iter()
+            .any(|stash| stash.base_hash == adopted));
+        assert!(updated.commits.iter().any(|commit| commit.hash == adopted));
     }
 
     #[test]
     fn graph_history_handles_an_unborn_repository() {
-        let repository = new_test_repository();
-        let root = repository.0.as_path();
+        let repository = tempfile::tempdir().unwrap();
+        let root = repository.path();
         run_test_git(root, &["init", "-q", "-b", "main"]);
 
         let snapshot = load_repository(root.to_str().unwrap()).unwrap();
@@ -1661,12 +1606,8 @@ mod tests {
 
     #[test]
     fn lists_merge_files_against_first_parent() {
-        let repository = new_test_repository();
-        let root = repository.0.as_path();
-
-        run_test_git(root, &["init", "-q", "-b", "main"]);
-        run_test_git(root, &["config", "user.email", "test@example.com"]);
-        run_test_git(root, &["config", "user.name", "GitGui Test"]);
+        let repository = initialized_repository();
+        let root = repository.path();
 
         std::fs::write(root.join("base.txt"), "base\n").unwrap();
         run_test_git(root, &["add", "base.txt"]);
@@ -1708,12 +1649,8 @@ mod tests {
 
     #[test]
     fn loads_staged_and_unstaged_file_sides_separately() {
-        let repository = new_test_repository();
-        let root = repository.0.as_path();
-
-        run_test_git(root, &["init", "-q", "-b", "main"]);
-        run_test_git(root, &["config", "user.email", "test@example.com"]);
-        run_test_git(root, &["config", "user.name", "GitGui Test"]);
+        let repository = initialized_repository();
+        let root = repository.path();
 
         std::fs::write(root.join("split.txt"), "base\n").unwrap();
         run_test_git(root, &["add", "split.txt"]);
@@ -1753,10 +1690,11 @@ mod tests {
 
     #[test]
     fn parses_renamed_file_with_original_path() {
-        let file = parse_changed_file(
-            "2 R. N... 100644 100644 100644 1234567 89abcde R100 src/new name.rs\tsrc/old name.rs",
+        let status = parse_status(
+            "# branch.oid (initial)\x002 R. N... 100644 100644 100644 1234567 89abcde R100 src/new name.rs\0src/old name.rs\0",
         )
         .unwrap();
+        let file = &status.changed_files[0];
 
         assert_eq!(file.path, "src/new name.rs");
         assert_eq!(file.original_path, Some("src/old name.rs".to_string()));
@@ -1778,34 +1716,38 @@ mod tests {
     }
 
     #[test]
-    fn parses_untracked_and_ignored_files() {
+    fn parses_untracked_file() {
         let untracked = parse_changed_file("? untracked file.txt").unwrap();
-        let ignored = parse_changed_file("! ignored file.log").unwrap();
 
         assert_eq!(untracked.path, "untracked file.txt");
         assert_eq!(untracked.index_status, "?");
         assert_eq!(untracked.worktree_status, "?");
-        assert_eq!(ignored.path, "ignored file.log");
-        assert_eq!(ignored.index_status, "!");
-        assert_eq!(ignored.worktree_status, "!");
     }
 
     #[test]
-    fn unquotes_git_octal_paths() {
-        let file = parse_changed_file(
-            r#"1 .M N... 100644 100644 100644 1234567 1234567 "src/quote\040and\011tab.rs""#,
-        )
+    fn status_keeps_literal_tabs_and_quotes_and_rejects_truncated_records() {
+        let path = "src/\"quoted\" and\ttab.rs";
+        let file = parse_changed_file(&format!(
+            "1 .M N... 100644 100644 100644 1234567 1234567 {path}"
+        ))
         .unwrap();
-
-        assert_eq!(file.path, "src/quote and\ttab.rs");
+        assert_eq!(file.path, path);
+        assert!(parse_status(
+            "# branch.oid (initial)\x002 R. N... 100644 100644 100644 1234567 89abcde R100 new\0"
+        )
+        .is_err());
+        assert!(parse_status("# branch.oid (initial)\x001 M. incomplete\0").is_err());
+        assert!(parse_status("").is_err());
     }
 
     #[test]
     fn parses_local_branch_ref() {
-        let parsed = parse_commit_ref("refs/heads/main\tmain\tabc123\t").unwrap();
+        let parsed =
+            parse_commit_ref("refs/heads/main\trefs/remotes/origin/main\tabc123\t").unwrap();
 
         assert_eq!(parsed.name, "refs/heads/main");
         assert_eq!(parsed.short_name, "main");
+        assert_eq!(parsed.upstream.as_deref(), Some("refs/remotes/origin/main"));
         assert_eq!(parsed.target, "abc123");
         assert_eq!(parsed.ref_type, CommitRefType::LocalBranch);
     }
@@ -1830,7 +1772,7 @@ mod tests {
     #[test]
     fn parses_worktree_porcelain_output() {
         let parsed = parse_worktrees(
-            "worktree /repo\nHEAD abc123\nbranch refs/heads/main\n\nworktree /repo-feature\nHEAD def456\ndetached\n",
+            "worktree /repo\0HEAD abc123\0branch refs/heads/main\0\0worktree /repo-\nfeature \0HEAD def456\0detached\0\0",
             Path::new("/repo"),
         );
 
@@ -1839,10 +1781,22 @@ mod tests {
         assert_eq!(parsed[0].head_oid.as_deref(), Some("abc123"));
         assert_eq!(parsed[0].branch.as_deref(), Some("main"));
         assert!(parsed[0].current);
-        assert_eq!(parsed[1].path, "/repo-feature");
+        assert_eq!(parsed[1].path, "/repo-\nfeature ");
         assert_eq!(parsed[1].head_oid.as_deref(), Some("def456"));
         assert_eq!(parsed[1].branch, None);
         assert!(!parsed[1].current);
+    }
+
+    #[test]
+    fn worktree_starts_and_end_of_input_also_flush_records() {
+        let parsed = parse_worktrees(
+            "worktree /first\0worktree /second \0HEAD abc123",
+            Path::new("/first"),
+        );
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].path, "/first");
+        assert_eq!(parsed[1].path, "/second ");
+        assert_eq!(parsed[1].head_oid.as_deref(), Some("abc123"));
     }
 
     #[test]
@@ -1856,12 +1810,12 @@ mod tests {
     }
 
     #[test]
-    fn ignores_malformed_and_remote_head_refs() {
+    fn ignores_malformed_refs_and_symbolic_remote_head() {
         assert_eq!(parse_commit_ref("refs/heads/main\tmain").is_none(), true);
-        assert_eq!(
-            parse_commit_ref("refs/remotes/origin/HEAD\torigin\tabc123\t").is_none(),
-            true
-        );
+        assert!(parse_commit_ref(
+            "refs/remotes/origin/HEAD\t\tabc123\t\t\trefs/remotes/origin/main"
+        )
+        .is_none());
         assert_eq!(
             parse_commit_ref("refs/notes/test\ttest\tabc123\t").is_none(),
             true
@@ -1893,18 +1847,15 @@ mod tests {
 
     #[test]
     fn identifies_all_internal_stash_parent_commits() {
-        let repository = new_test_repository();
-        let root = repository.0.as_path();
-        run_test_git(root, &["init", "-q", "-b", "main"]);
-        run_test_git(root, &["config", "user.email", "test@example.com"]);
-        run_test_git(root, &["config", "user.name", "GitGui Test"]);
+        let repository = initialized_repository();
+        let root = repository.path();
         fs::write(root.join("tracked.txt"), "base\n").unwrap();
         run_test_git(root, &["add", "tracked.txt"]);
         run_test_git(root, &["commit", "-qm", "base"]);
         fs::write(root.join("tracked.txt"), "saved\n").unwrap();
         fs::write(root.join("new.txt"), "untracked\n").unwrap();
         run_test_git(root, &["stash", "push", "-qu"]);
-        let (stashes, helpers) = load_stashes(root, false).unwrap();
+        let (stashes, helpers) = load_stashes(root.to_str().unwrap(), false).unwrap();
         assert_eq!(stashes.len(), 1);
         let layout =
             super::super::stash::decode_stash(root.to_str().unwrap(), &stashes[0].hash).unwrap();
@@ -1916,18 +1867,11 @@ mod tests {
 
     #[test]
     fn reachable_commits_keep_only_selected_history() {
-        let commit = |hash: &str, parents: &[&str]| CommitInfo {
-            hash: hash.to_string(),
-            parents: parents.iter().map(|parent| (*parent).to_string()).collect(),
-            author: "Test Author".to_string(),
-            timestamp: 0,
-            message: hash.to_string(),
-        };
         let commits = vec![
-            commit("feature-tip", &["feature-base"]),
-            commit("other-tip", &["root"]),
-            commit("feature-base", &["root"]),
-            commit("root", &[]),
+            commit("feature-tip", &["feature-base"], 0),
+            commit("other-tip", &["root"], 0),
+            commit("feature-base", &["root"], 0),
+            commit("root", &[], 0),
         ];
 
         let selected = reachable_commits(&commits, &["feature-tip".to_string()]);
@@ -1942,12 +1886,66 @@ mod tests {
     }
 
     #[test]
+    fn commit_views_follow_literal_history_even_with_replacement_refs() {
+        let repository = initialized_repository();
+        let root = repository.path();
+        let path = root.to_str().unwrap();
+        fs::write(root.join("tracked.txt"), "base\n").unwrap();
+        run_test_git(root, &["add", "tracked.txt"]);
+        run_test_git(root, &["commit", "-qm", "base"]);
+        fs::write(root.join("tracked.txt"), "original\n").unwrap();
+        fs::write(root.join("restored.txt"), "committed\n").unwrap();
+        run_test_git(root, &["add", "."]);
+        run_test_git(root, &["commit", "-qm", "original"]);
+        run_test_git(root, &["replace", "HEAD", "HEAD^"]);
+
+        let snapshot = load_repository(path).unwrap();
+        let commit = &snapshot.commits[0];
+        assert_eq!(commit.message, "original");
+        let files = load_commit_files_from_root(path, &commit.hash).unwrap();
+        assert_eq!(
+            files
+                .iter()
+                .map(|file| (file.path.as_str(), file.status.as_str()))
+                .collect::<Vec<_>>(),
+            [("restored.txt", "A"), ("tracked.txt", "M")]
+        );
+        let diff =
+            load_commit_file_diff(path, &commit.hash, Some(&commit.parents[0]), &files[1]).unwrap();
+        assert_eq!(diff.original_content, "base\n");
+        assert_eq!(diff.modified_content, "original\n");
+        assert!(load_commit_working_tree_files(path, &commit.hash)
+            .unwrap()
+            .is_empty());
+
+        let (staged, _) =
+            crate::git::working_tree::load_working_tree_file_view(path, None, "tracked.txt", true)
+                .unwrap();
+        assert_eq!(
+            staged.original_content,
+            run_test_git(root, &["show", "HEAD:tracked.txt"])
+        );
+        assert_eq!(staged.modified_content, "original\n");
+
+        // A path missing from the index is rechecked using a private index.
+        run_test_git(root, &["rm", "--cached", "restored.txt"]);
+        assert!(load_commit_working_tree_files(path, &commit.hash)
+            .unwrap()
+            .is_empty());
+        fs::write(root.join("restored.txt"), "changed\n").unwrap();
+        let files = load_commit_working_tree_files(path, &commit.hash).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "restored.txt");
+        assert_eq!(files[0].status, "M");
+        let diff = load_commit_working_tree_file_diff(path, &commit.hash, &files[0]).unwrap();
+        assert_eq!(diff.original_content, "committed\n");
+        assert_eq!(diff.modified_content, "changed\n");
+    }
+
+    #[test]
     fn commit_to_working_tree_comparison_includes_staged_unstaged_and_untracked_files() {
-        let repository = new_test_repository();
-        let root = repository.0.as_path();
-        run_test_git(root, &["init", "-q", "-b", "main"]);
-        run_test_git(root, &["config", "user.email", "test@example.com"]);
-        run_test_git(root, &["config", "user.name", "GitGui Test"]);
+        let repository = initialized_repository();
+        let root = repository.path();
         std::fs::write(root.join("tracked.txt"), "base\n").unwrap();
         run_test_git(root, &["add", "tracked.txt"]);
         run_test_git(root, &["commit", "-q", "-m", "base"]);
@@ -1960,14 +1958,13 @@ mod tests {
         std::fs::write(root.join("new.txt"), "untracked\n").unwrap();
 
         let files = load_commit_working_tree_files(root.to_str().unwrap(), &base).unwrap();
-        assert!(files.iter().any(|file| file.path == "tracked.txt"));
         assert!(files
             .iter()
             .any(|file| file.path == "new.txt" && file.status == "A"));
         let tracked = files
             .iter()
             .find(|file| file.path == "tracked.txt")
-            .unwrap();
+            .expect("tracked.txt should differ from the selected commit");
         let diff =
             load_commit_working_tree_file_diff(root.to_str().unwrap(), &base, tracked).unwrap();
         assert_eq!(diff.original_content, "base\n");
@@ -1975,17 +1972,15 @@ mod tests {
         let added = files.iter().find(|file| file.path == "new.txt").unwrap();
         let diff =
             load_commit_working_tree_file_diff(root.to_str().unwrap(), &base, added).unwrap();
+        assert_eq!(diff.original_path, None);
         assert_eq!(diff.original_content, "");
         assert_eq!(diff.modified_content, "untracked\n");
     }
 
     #[test]
     fn commit_to_working_tree_comparison_preserves_paths_and_checks_files_removed_from_index() {
-        let repository = new_test_repository();
-        let root = repository.0.as_path();
-        run_test_git(root, &["init", "-q", "-b", "main"]);
-        run_test_git(root, &["config", "user.email", "test@example.com"]);
-        run_test_git(root, &["config", "user.name", "GitGui Test"]);
+        let repository = initialized_repository();
+        let root = repository.path();
         run_test_git(root, &["config", "core.quotePath", "true"]);
         for path in [
             "café file.txt",
@@ -2055,11 +2050,8 @@ mod tests {
 
     #[test]
     fn commit_to_working_tree_patch_respects_git_line_ending_conversion() {
-        let repository = new_test_repository();
-        let root = repository.0.as_path();
-        run_test_git(root, &["init", "-q", "-b", "main"]);
-        run_test_git(root, &["config", "user.email", "test@example.com"]);
-        run_test_git(root, &["config", "user.name", "GitGui Test"]);
+        let repository = initialized_repository();
+        let root = repository.path();
         run_test_git(root, &["config", "core.autocrlf", "true"]);
         fs::write(
             root.join(".gitattributes"),

@@ -1,7 +1,9 @@
 //! Validated, replacement-independent stash object layouts shared by all stash operations.
+pub(crate) use super::command::error as invalid;
 use super::command::{git_command, GitCommand, GitError};
 use super::repository::StashInfo;
 use std::{
+    borrow::Borrow,
     collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
     path::Path,
@@ -11,7 +13,9 @@ use std::{
 
 pub const STASH_ENCODING_HEADER: &str = "gitgui-stash-encoding selected-unstaged-v1";
 pub const SELECTED_UNSTAGED_ENCODING: &str = "selected-unstaged-v1";
-const METADATA_LIMIT: usize = 32 * 1024 * 1024;
+pub(crate) const METADATA_LIMIT: usize = 32 * 1024 * 1024;
+pub(super) const COMMIT_LIMIT: usize = 1024 * 1024;
+pub(super) const TREE_DEPTH_LIMIT: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StashEncoding {
@@ -44,13 +48,6 @@ pub struct StashLayout {
     pub(crate) native_untracked_replacements: BTreeSet<String>,
 }
 
-pub(crate) fn invalid(message: impl Into<String>) -> GitError {
-    GitError {
-        message: message.into(),
-        stderr: String::new(),
-        status: None,
-    }
-}
 pub(crate) fn is_oid(oid: &str) -> bool {
     matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -59,6 +56,15 @@ pub(crate) fn is_oid(oid: &str) -> bool {
 // reviewed OID, and corrupt/huge metadata cannot cause unbounded allocation.
 pub(crate) fn read_git(root: &str, args: &[&str], limit: usize) -> Result<Vec<u8>, GitError> {
     read_git_input(root, args, limit, None)
+}
+
+/// Read the shared Git directory for callers that serialize stash mutations.
+pub fn read_common_directory(root: &str) -> Result<Vec<u8>, GitError> {
+    read_git(
+        root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        32 * 1024 + 1,
+    )
 }
 
 pub(crate) fn read_git_input(
@@ -113,11 +119,17 @@ pub(crate) fn read_git_input(
 }
 
 pub(crate) fn selector_number(selector: &str) -> Option<usize> {
-    selector
-        .strip_prefix("stash@{")
-        .and_then(|s| s.strip_suffix('}'))
-        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|s| s.parse::<usize>().ok().filter(|n| n.to_string() == s))
+    let digits = selector.strip_prefix("stash@{")?.strip_suffix('}')?;
+    // Git interprets reflog numbers of 100,000,000 and above as timestamps.
+    if digits.len() > 8 {
+        return None;
+    }
+    let position = digits.parse::<usize>().ok()?;
+    (position.to_string() == digits).then_some(position)
+}
+
+pub fn valid_target_syntax(selector: &str, expected_oid: &str) -> bool {
+    selector_number(selector).is_some() && is_oid(expected_oid)
 }
 
 pub fn resolve_stash(root: &str, target: &StashTarget) -> Result<StashLayout, StashError> {
@@ -125,7 +137,7 @@ pub fn resolve_stash(root: &str, target: &StashTarget) -> Result<StashLayout, St
 }
 
 pub(crate) fn resolve_stash_oid(root: &str, target: &StashTarget) -> Result<String, StashError> {
-    if selector_number(&target.selector).is_none() || !is_oid(&target.expected_oid) {
+    if !valid_target_syntax(&target.selector, &target.expected_oid) {
         return Err(invalid("Expected exact stash@{n} selector and full object ID").into());
     }
     let selector = format!("refs/{}", target.selector);
@@ -156,7 +168,7 @@ fn commit(root: &str, oid: &str) -> Result<Commit, GitError> {
     if kind != b"commit\n" {
         return Err(invalid("Expected literal commit object"));
     }
-    let raw = read_git(root, &["cat-file", "commit", oid], 1024 * 1024)?;
+    let raw = read_git(root, &["cat-file", "commit", oid], COMMIT_LIMIT)?;
     parse_commit(oid, &raw)
 }
 
@@ -169,7 +181,6 @@ pub(crate) fn parse_commit(oid: &str, raw: &[u8]) -> Result<Commit, GitError> {
     let mut parents = Vec::new();
     let mut timestamp = None;
     let mut encoding = StashEncoding::Native;
-    let mut encoding_seen = false;
     let mut previous_encoding = false;
     let mut author_seen = false;
     let mut parents_finished = false;
@@ -195,10 +206,11 @@ pub(crate) fn parse_commit(oid: &str, raw: &[u8]) -> Result<Commit, GitError> {
             if key != b"gitgui-stash-encoding" {
                 return Err(invalid("Malformed stash encoding header"));
             }
-            if encoding_seen || value != Some(SELECTED_UNSTAGED_ENCODING.as_bytes()) {
+            if encoding != StashEncoding::Native
+                || value != Some(SELECTED_UNSTAGED_ENCODING.as_bytes())
+            {
                 return Err(invalid("Unsupported or duplicate stash encoding header"));
             }
-            encoding_seen = true;
             previous_encoding = true;
             encoding = StashEncoding::SelectedUnstagedV1;
         } else if key == b"tree" || key == b"parent" {
@@ -210,9 +222,7 @@ pub(crate) fn parse_commit(oid: &str, raw: &[u8]) -> Result<Commit, GitError> {
                 if position != 0 {
                     return Err(invalid("Misordered commit tree"));
                 }
-                if tree.replace(reference.to_owned()).is_some() {
-                    return Err(invalid("Duplicate commit tree"));
-                }
+                tree = Some(reference.to_owned());
             } else {
                 if parents_finished {
                     return Err(invalid("Misordered commit parent"));
@@ -271,6 +281,48 @@ pub(crate) struct TreeEntry {
     pub oid: String,
 }
 
+impl StashLayout {
+    // Both readers also require that no saved index path overlaps the deletion.
+    pub(super) fn matches_native_replacement(
+        &self,
+        base: Option<&TreeEntry>,
+        saved: Option<&TreeEntry>,
+        untracked: &TreeEntry,
+    ) -> bool {
+        self.encoding == StashEncoding::Native
+            && base.is_some_and(|entry| entry.mode != "160000")
+            && saved == Some(untracked)
+            && untracked.mode != "160000"
+    }
+}
+
+pub(super) fn tree_record(
+    record: &[u8],
+    oid_len: usize,
+) -> Result<(&str, &str, &'static str, &str), GitError> {
+    let (metadata, path) = record.split_once_byte(b'\t');
+    let path = path
+        .and_then(|path| std::str::from_utf8(path).ok())
+        .ok_or_else(|| invalid("Non-UTF-8 saved Git path is unsupported"))?;
+    let metadata = std::str::from_utf8(metadata).map_err(|_| invalid("Invalid tree metadata"))?;
+    let mut fields = metadata.split(' ');
+    let (Some(mode), Some(kind), Some(oid), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return Err(invalid("Invalid saved tree entry"));
+    };
+    let expected = match mode {
+        "100644" | "100755" | "120000" => "blob",
+        "040000" => "tree",
+        "160000" => "commit",
+        _ => return Err(invalid("Invalid saved tree entry")),
+    };
+    if kind != expected || oid.len() != oid_len || !is_oid(oid) {
+        return Err(invalid("Invalid saved tree entry"));
+    }
+    Ok((path, mode, expected, oid))
+}
+
 // A flattened ls-tree path cannot distinguish a directory boundary from a
 // corrupt basename containing '/'. Validate the literal binary records first.
 fn validate_raw_tree(mut raw: &[u8], oid_bytes: usize) -> Result<(), GitError> {
@@ -311,8 +363,7 @@ fn validate_raw_tree(mut raw: &[u8], oid_bytes: usize) -> Result<(), GitError> {
     }
     Ok(())
 }
-// The decoder's mutable caches belong to one read/listing. Inspection can retain
-// an immutable object manifest separately, with fresh checks on subsequent reads.
+// The decoder's mutable caches belong to one read/listing.
 // Once this bounded cache fills, objects are still checked without retention.
 #[derive(Default)]
 struct Validation {
@@ -321,12 +372,10 @@ struct Validation {
     raw_trees: BTreeSet<String>,
     types: BTreeMap<String, &'static str>,
     cached_bytes: usize,
-    retention_exhausted: bool,
 }
 impl Validation {
     fn reserve(&mut self, bytes: usize) -> bool {
         if bytes > 64 * 1024 * 1024 - self.cached_bytes {
-            self.retention_exhausted = true;
             return false;
         }
         self.cached_bytes += bytes;
@@ -458,76 +507,48 @@ impl Validation {
         // -t enumerates every referenced directory, including empty ones. Its
         // paths are not evidence of basename boundaries: check actual records
         // for the root and every subtree before constructing the flattened map.
+        let records = || {
+            raw.split(|b| *b == 0)
+                .filter(|v| !v.is_empty())
+                .map(|record| tree_record(record, tree.len()))
+        };
         let mut trees = BTreeSet::from([tree.to_owned()]);
-        for record in raw.split(|b| *b == 0).filter(|v| !v.is_empty()) {
-            let (metadata, path) = record.split_once_byte(b'\t');
-            let path = path
-                .and_then(|path| std::str::from_utf8(path).ok())
-                .ok_or_else(|| invalid("Non-UTF-8 saved Git path is unsupported"))?;
+        for record in records() {
+            let (path, mode, _, oid) = record?;
             validate_saved_path(path)?;
-            if path.split('/').count() > 128 {
+            if path.split('/').count() > TREE_DEPTH_LIMIT {
                 return Err(invalid("Saved tree exceeds inspection depth limit"));
             }
-            let metadata =
-                std::str::from_utf8(metadata).map_err(|_| invalid("Invalid tree metadata"))?;
-            let fields = metadata.split(' ').collect::<Vec<_>>();
-            if fields.len() != 3 || !is_oid(fields[2]) || fields[2].len() != tree.len() {
-                return Err(invalid("Invalid saved tree entry"));
-            }
-            if fields[0] == "040000" {
-                trees.insert(fields[2].to_owned());
+            if mode == "040000" {
+                trees.insert(oid.to_owned());
             }
         }
         self.check_raw_trees(root, trees)?;
         let mut entries = BTreeMap::new();
         let mut paths = BTreeSet::new();
         let mut objects = BTreeMap::new();
-        for record in raw.split(|b| *b == 0).filter(|v| !v.is_empty()) {
-            let (metadata, path) = record.split_once_byte(b'\t');
-            let path = path
-                .and_then(|p| std::str::from_utf8(p).ok())
-                .ok_or_else(|| invalid("Non-UTF-8 saved Git path is unsupported"))?;
+        for record in records() {
+            let (path, mode, kind, oid) = record?;
             // -t retains every recursive directory record, including empty and
             // duplicate directories. Validate these before flattening leaf paths.
-            if !paths.insert(path.to_owned()) {
+            if !paths.insert(path) {
                 return Err(invalid("Duplicate saved tree entry"));
             }
-            let metadata =
-                std::str::from_utf8(metadata).map_err(|_| invalid("Invalid tree metadata"))?;
-            let fields: Vec<_> = metadata.split(' ').collect();
-            if fields.len() != 3
-                || !is_oid(fields[2])
-                || fields[2].len() != tree.len()
-                || !matches!(
-                    (fields[0], fields[1]),
-                    ("100644" | "100755" | "120000", "blob")
-                        | ("160000", "commit")
-                        | ("040000", "tree")
-                )
-            {
-                return Err(invalid("Invalid saved tree entry"));
-            }
-            if fields[0] == "040000" {
-                if objects
-                    .insert(fields[2].into(), "tree")
-                    .is_some_and(|kind| kind != "tree")
-                {
-                    return Err(invalid("Conflicting saved object types"));
-                }
-                continue;
-            }
-            if fields[0] != "160000"
+            if mode != "160000"
                 && objects
-                    .insert(fields[2].into(), "blob")
-                    .is_some_and(|kind| kind != "blob")
+                    .insert(oid.into(), kind)
+                    .is_some_and(|old| old != kind)
             {
                 return Err(invalid("Conflicting saved object types"));
+            }
+            if mode == "040000" {
+                continue;
             }
             entries.insert(
                 path.to_owned(),
                 TreeEntry {
-                    mode: fields[0].into(),
-                    oid: fields[2].into(),
+                    mode: mode.into(),
+                    oid: oid.into(),
                 },
             );
         }
@@ -550,7 +571,7 @@ impl Validation {
     }
 }
 
-pub(crate) fn validate_saved_path(path: &str) -> Result<(), GitError> {
+pub fn validate_saved_path(path: &str) -> Result<(), GitError> {
     if path.is_empty()
         || path.contains('\0')
         || path
@@ -592,11 +613,6 @@ pub(crate) struct StashObjects {
 }
 
 impl StashObjects {
-    pub fn load(root: &str, target: &StashTarget) -> Result<Self, StashError> {
-        let oid = resolve_stash_oid(root, target)?;
-        Self::load_oid(root, &oid)
-    }
-
     pub fn load_oid(root: &str, oid: &str) -> Result<Self, StashError> {
         let mut validation = Validation::default();
         let layout = decode_with_validation(root, oid, &mut validation)?;
@@ -619,6 +635,43 @@ impl StashObjects {
     }
 }
 
+pub(super) fn metadata_layout(
+    oid: &str,
+    w: &Commit,
+    parents: &[impl Borrow<Commit>],
+) -> Result<StashLayout, GitError> {
+    if !(2..=3).contains(&w.parents.len()) || parents.len() != w.parents.len() {
+        return Err(invalid("Stash must have two or three ordered parents"));
+    }
+    let (p, i) = (parents[0].borrow(), parents[1].borrow());
+    if i.parents != w.parents[..1] || i.encoding != StashEncoding::Native {
+        return Err(invalid("Invalid saved index parent"));
+    }
+    let original_head_oid = if w.encoding == StashEncoding::SelectedUnstagedV1 {
+        if p.parents.len() != 1 || p.tree != i.tree || p.encoding != StashEncoding::Native {
+            return Err(invalid("Invalid selected-unstaged baseline"));
+        }
+        p.parents[0].clone()
+    } else {
+        w.parents[0].clone()
+    };
+    if let Some(u) = parents.get(2) {
+        let u = u.borrow();
+        if !u.parents.is_empty() || u.encoding != StashEncoding::Native {
+            return Err(invalid("Invalid untracked stash parent"));
+        }
+    }
+    Ok(StashLayout {
+        stash_oid: oid.to_ascii_lowercase(),
+        original_head_oid,
+        baseline_oid: w.parents[0].clone(),
+        index_oid: w.parents[1].clone(),
+        untracked_oid: w.parents.get(2).cloned(),
+        encoding: w.encoding,
+        native_untracked_replacements: BTreeSet::new(),
+    })
+}
+
 fn decode_with_validation(
     root: &str,
     oid: &str,
@@ -628,72 +681,64 @@ fn decode_with_validation(
     if !(2..=3).contains(&w.parents.len()) {
         return Err(invalid("Stash must have two or three ordered parents").into());
     }
-    let p = validation.commit(root, &w.parents[0])?;
-    let i = validation.commit(root, &w.parents[1])?;
-    if i.parents != [w.parents[0].clone()] || i.encoding != StashEncoding::Native {
-        return Err(invalid("Invalid saved index parent").into());
-    }
-    let original = if w.encoding == StashEncoding::SelectedUnstagedV1 {
-        if p.parents.len() != 1 || p.tree != i.tree || p.encoding != StashEncoding::Native {
-            return Err(invalid("Invalid selected-unstaged baseline").into());
-        }
-        let h = validation.commit(root, &p.parents[0])?;
+    let parents = w
+        .parents
+        .iter()
+        .map(|oid| validation.commit(root, oid))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut layout = metadata_layout(oid, &w, &parents)?;
+    if layout.encoding == StashEncoding::SelectedUnstagedV1 {
+        let h = validation.commit(root, &layout.original_head_oid)?;
         validation.tree(root, &h.tree)?;
-        p.parents[0].clone()
-    } else {
-        w.parents[0].clone()
-    };
-    let tracked_p = validation.tree(root, &p.tree)?;
-    let tracked_i = validation.tree(root, &i.tree)?;
+    }
+    let tracked_p = validation.tree(root, &parents[0].tree)?;
+    #[cfg(test)]
+    if let Some(action) = tests::DURING_DECODE.get() {
+        action(root);
+    }
+    let tracked_i = validation.tree(root, &parents[1].tree)?;
     let tracked_w = validation.tree(root, &w.tree)?;
-    let mut native_untracked_replacements = BTreeSet::new();
-    if let Some(u_oid) = w.parents.get(2) {
-        let u = validation.commit(root, u_oid)?;
-        if !u.parents.is_empty() || u.encoding != StashEncoding::Native {
-            return Err(invalid("Invalid untracked stash parent").into());
-        }
+    if let Some(u) = parents.get(2) {
         for (path, entry) in validation.tree(root, &u.tree)?.iter() {
             let in_index = overlaps(&tracked_i, path);
             // Native stash can copy a staged deletion's untracked replacement
             // into both W and U. Admit only identical entries at the same
             // path, with an ordinary file or symlink deleted from the index.
-            if w.encoding == StashEncoding::Native
-                && !in_index
-                && tracked_p
-                    .get(path)
-                    .is_some_and(|base| base.mode != "160000")
-                && tracked_w.get(path) == Some(entry)
-                && entry.mode != "160000"
+            if !in_index
+                && layout.matches_native_replacement(
+                    tracked_p.get(path),
+                    tracked_w.get(path),
+                    entry,
+                )
             {
-                native_untracked_replacements.insert(path.clone());
+                layout.native_untracked_replacements.insert(path.clone());
             } else if in_index || overlaps(&tracked_p, path) || overlaps(&tracked_w, path) {
                 return Err(invalid("Saved untracked and tracked paths overlap").into());
             }
         }
     }
-    Ok(StashLayout {
-        stash_oid: oid.to_ascii_lowercase(),
-        original_head_oid: original,
-        baseline_oid: w.parents[0].clone(),
-        index_oid: w.parents[1].clone(),
-        untracked_oid: w.parents.get(2).cloned(),
-        encoding: w.encoding,
-        native_untracked_replacements,
-    })
+    Ok(layout)
 }
 
 pub fn read_stash_info(root: &str, target: &StashTarget) -> Result<StashInfo, StashError> {
-    read_stash_info_with_layout(root, target).map(|(info, _)| info)
-}
-
-fn read_stash_info_with_layout(
-    root: &str,
-    target: &StashTarget,
-) -> Result<(StashInfo, StashLayout), StashError> {
     let layout = resolve_stash(root, target)?;
     let w = commit(root, &layout.stash_oid)?;
-    let info = read_stash_metadata(root, target, &layout, w.timestamp)?;
-    Ok((info, layout))
+    read_stash_metadata(root, target, &layout, w.timestamp)
+}
+
+pub(super) fn read_stash_reflog_entry(root: &str, reference: &str) -> Result<Vec<u8>, GitError> {
+    read_git(
+        root,
+        &[
+            "reflog",
+            "show",
+            "-1",
+            "-z",
+            "--format=%H%x00%gs",
+            reference,
+        ],
+        COMMIT_LIMIT,
+    )
 }
 
 pub(crate) fn read_stash_metadata(
@@ -710,18 +755,7 @@ pub(crate) fn read_stash_metadata(
     // A reflog subject can differ from W's subject (`stash store -m`). NUL
     // separates the fixed identity field; control characters in a label remain
     // ordinary text. Recheck identity in this same reflog read.
-    let raw = read_git(
-        root,
-        &[
-            "reflog",
-            "show",
-            "-1",
-            "-z",
-            "--format=%H%x00%gs",
-            &format!("refs/{}", target.selector),
-        ],
-        1024 * 1024,
-    )?;
+    let raw = read_stash_reflog_entry(root, &format!("refs/{}", target.selector))?;
     let (oid, subject) = raw.split_once_byte(0);
     if oid != layout.stash_oid.as_bytes() {
         return Err(StashError::TargetChanged);
@@ -732,11 +766,11 @@ pub(crate) fn read_stash_metadata(
     if subject.contains(&0) {
         return Err(invalid("Invalid stash reflog subject").into());
     }
-    Ok(stash_info(target, layout, timestamp, subject))
+    Ok(stash_info(&target.selector, layout, timestamp, subject))
 }
 
 pub(crate) fn stash_info(
-    target: &StashTarget,
+    selector: &str,
     layout: &StashLayout,
     timestamp: i64,
     subject: &[u8],
@@ -745,7 +779,7 @@ pub(crate) fn stash_info(
     let (branch, message) = super::repository::parse_stash_subject(&subject);
     StashInfo {
         hash: layout.stash_oid.clone(),
-        selector: target.selector.clone(),
+        selector: selector.into(),
         base_hash: layout.original_head_oid.clone(),
         index_hash: Some(layout.index_oid.clone()),
         branch,
@@ -762,11 +796,7 @@ pub fn list_stashes(root: &str) -> Result<Vec<StashInfo>, GitError> {
         .collect())
 }
 
-// The snapshot loader consumes the layout validated for the info record, avoiding
-// a second full graph/tree scan for every stash in every repository refresh.
-pub(crate) fn list_stashes_with_layout(
-    root: &str,
-) -> Result<Vec<(StashInfo, StashLayout)>, GitError> {
+pub(super) fn read_stash_listing(root: &str) -> Result<Vec<u8>, GitError> {
     match GitCommand::run(
         &[
             "--no-replace-objects",
@@ -777,11 +807,14 @@ pub(crate) fn list_stashes_with_layout(
         ],
         Some(Path::new(root)),
     ) {
-        Ok(_) => {}
-        Err(error) if error.status == Some(1) => return Ok(Vec::new()),
-        Err(error) => return Err(error),
+        Ok(_) => read_stash_reflog(root),
+        Err(error) if error.status == Some(1) => Ok(Vec::new()),
+        Err(error) => Err(error),
     }
-    let raw = read_git(
+}
+
+pub(super) fn read_stash_reflog(root: &str) -> Result<Vec<u8>, GitError> {
+    read_git(
         root,
         &[
             "reflog",
@@ -791,40 +824,66 @@ pub(crate) fn list_stashes_with_layout(
             "refs/stash",
         ],
         METADATA_LIMIT,
-    )?;
+    )
+}
+
+pub(super) struct ReflogRecord<'a> {
+    pub selector: &'a str,
+    pub oid: &'a str,
+    pub subject: &'a [u8],
+}
+
+// Keep Git's selector even when Git or the caller omits other entries.
+pub(super) fn reflog_records<'a>(
+    mut fields: impl Iterator<Item = &'a [u8]>,
+) -> impl Iterator<Item = Result<ReflogRecord<'a>, GitError>> {
+    std::iter::from_fn(move || loop {
+        let selector = fields.next()?;
+        let Some(selector) = std::str::from_utf8(selector)
+            .ok()
+            .and_then(|s| s.strip_prefix("refs/"))
+            .filter(|s| selector_number(s).is_some())
+        else {
+            return Some(Err(invalid("Invalid stash reflog selector")));
+        };
+        let (Some(oid), Some(subject)) = (fields.next(), fields.next()) else {
+            return Some(Err(invalid("Invalid stash reflog metadata")));
+        };
+        if oid.len() + subject.len() + 2 > COMMIT_LIMIT {
+            continue;
+        }
+        let Ok(oid) = std::str::from_utf8(oid) else {
+            return Some(Err(invalid("Invalid reflog object ID")));
+        };
+        return Some(Ok(ReflogRecord {
+            selector,
+            oid,
+            subject,
+        }));
+    })
+}
+
+pub(crate) fn list_stashes_with_layout(
+    root: &str,
+) -> Result<Vec<(StashInfo, StashLayout)>, GitError> {
     // One bounded reflog snapshot supplies both identity and subject. All
     // entries share immutable-object validation for this listing only.
+    let raw = read_stash_listing(root)?;
     let mut validation = Validation::default();
     let mut infos = Vec::new();
     if raw.is_empty() {
         return Ok(infos);
     }
-    let mut fields = raw.strip_suffix(&[0]).unwrap_or(&raw).split(|b| *b == 0);
-    while let Some(selector) = fields.next() {
-        let selector = std::str::from_utf8(selector)
-            .ok()
-            .and_then(|s| s.strip_prefix("refs/"))
-            .filter(|s| selector_number(s).is_some())
-            .ok_or_else(|| invalid("Invalid stash reflog selector"))?;
-        let oid = fields
-            .next()
-            .ok_or_else(|| invalid("Invalid stash reflog metadata"))?;
-        let subject = fields
-            .next()
-            .ok_or_else(|| invalid("Invalid stash reflog metadata"))?;
-        if oid.len() + subject.len() + 2 > 1024 * 1024 {
-            continue;
-        }
-        let oid = std::str::from_utf8(oid).map_err(|_| invalid("Invalid reflog object ID"))?;
-        let target = StashTarget {
-            // Git omits non-commit reflog entries (e.g. annotated tags). Use
-            // the actual selector, never renumber the remaining records.
-            selector: selector.into(),
-            expected_oid: oid.into(),
-        };
+    let fields = raw.strip_suffix(&[0]).unwrap_or(&raw).split(|b| *b == 0);
+    for record in reflog_records(fields) {
+        let ReflogRecord {
+            selector,
+            oid,
+            subject,
+        } = record?;
         if let Ok(layout) = decode_with_validation(root, oid, &mut validation) {
             let timestamp = validation.commit(root, oid)?.timestamp;
-            infos.push((stash_info(&target, &layout, timestamp, subject), layout));
+            infos.push((stash_info(selector, &layout, timestamp, subject), layout));
         }
     }
     Ok(infos)
@@ -832,8 +891,100 @@ pub(crate) fn list_stashes_with_layout(
 
 #[cfg(test)]
 mod tests {
-    use super::super::command::test_metrics;
+    use super::super::command::{test_git, test_git_raw, test_metrics, test_repository};
     use super::*;
+    use crate::git::stash_actions::{
+        branch_from_stash, drop_stash, pop_stash, StashActionFailure, StashMutationOutcome,
+        StashRestoreOutcome, StashState,
+    };
+
+    #[test]
+    fn selectors_are_canonical_ordinals_never_reflog_dates() {
+        assert_eq!(selector_number("stash@{0}"), Some(0));
+        assert_eq!(selector_number("stash@{99999999}"), Some(99_999_999));
+        for invalid in ["", "+1", "-1", "01", "one", "100000000", "2000000000"] {
+            assert_eq!(selector_number(&format!("stash@{{{invalid}}}")), None);
+        }
+        let (dir, mut target) = reviewed_stash();
+        target.selector = "stash@{2000000000}".into();
+        assert!(matches!(
+            resolve_stash(dir.path().to_str().unwrap(), &target),
+            Err(StashError::Invalid(_))
+        ));
+    }
+
+    fn reviewed_stash() -> (tempfile::TempDir, StashTarget) {
+        let dir = test_repository("Stash fixture", "fixture@example.invalid");
+        let git = |args: &[&str]| test_git(dir.path(), args);
+        std::fs::write(dir.path().join("file"), "base\n").unwrap();
+        git(&["add", "file"]);
+        git(&["-c", "commit.gpgsign=false", "commit", "-qm", "base"]);
+        for value in ["older", "reviewed"] {
+            std::fs::write(dir.path().join("file"), value).unwrap();
+            git(&["stash", "push", "-m", value]);
+        }
+        let target = StashTarget {
+            selector: "stash@{0}".into(),
+            expected_oid: git(&["rev-parse", "refs/stash"]),
+        };
+        (dir, target)
+    }
+
+    thread_local! {
+        pub(super) static DURING_DECODE: std::cell::Cell<Option<fn(&str)>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn selector_shift_during_final_tree_walk_never_drops_the_new_occupant() {
+        fn shift(root: &str) {
+            DURING_DECODE.set(None);
+            let root = Path::new(root);
+            let older = test_git(root, &["rev-parse", "stash@{1}"]);
+            test_git(root, &["stash", "store", "-m", "external", &older]);
+        }
+        for pop in [false, true] {
+            let (dir, target) = reviewed_stash();
+            let root = dir.path().to_str().unwrap();
+            let listing = || test_git_raw(dir.path(), &["stash", "list", "--format=%H"]);
+            let before = listing();
+            let older = before.lines().nth(1).unwrap();
+            if pop {
+                // Skip preflight walks. Only move the selector once Git restored the file.
+                DURING_DECODE.set(Some(|root| {
+                    if std::fs::read(Path::new(root).join("file")).unwrap() == b"reviewed" {
+                        shift(root);
+                    }
+                }));
+                let receipt = pop_stash(root, &target).unwrap();
+                assert_eq!(receipt.outcome, StashMutationOutcome::Partial);
+                assert_eq!(receipt.restore, StashRestoreOutcome::Succeeded);
+                assert_eq!(receipt.stash_state, StashState::Retained);
+                assert_eq!(
+                    receipt.error,
+                    Some(StashActionFailure::TargetChangedBeforeRemoval)
+                );
+            } else {
+                DURING_DECODE.set(Some(shift));
+                assert!(matches!(
+                    drop_stash(root, &target),
+                    Err(StashError::TargetChanged)
+                ));
+            }
+            assert_eq!(listing(), format!("{older}\n{before}"));
+        }
+    }
+
+    #[test]
+    fn branch_preserves_nonbreaking_space_suffix() {
+        let (dir, target) = reviewed_stash();
+        let name = "saved\u{a0}";
+        let result = branch_from_stash(dir.path().to_str().unwrap(), &target, name).unwrap();
+        assert_eq!(result.outcome, StashMutationOutcome::Success);
+        let branch = result.branch.unwrap();
+        assert!(branch.switched);
+        assert_eq!(branch.name, name);
+        assert_eq!(std::fs::read(dir.path().join("file")).unwrap(), b"reviewed");
+    }
 
     #[test]
     fn object_type_batches_are_bounded_and_cached_within_one_read() {

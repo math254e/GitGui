@@ -9,6 +9,12 @@
  *   never restarts a managed relay account and never traces a relay attempt.
  * - Learned routes come from the environment descriptor the resolver already
  *   fetched, not from the session's initial server configuration.
+ * - The driver bounds setup and RPC readiness per route so desktop SSH
+ *   prompts can use their own budgets. The supervisor still owns retries.
+ * - A blocked attempt ignores foreground and network signals. Keep SSH
+ *   authentication and trust blocks across automatic retries of other routes.
+ * - Reuse the model's available state and trace each attempt and lease loss
+ *   once. Only non-interrupted failures reach failureFromExit.
  */
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -30,7 +36,9 @@ import type { ConnectionCatalogEntry, ConnectionRoute } from "./catalog.ts";
 import * as Connectivity from "./connectivity.ts";
 import * as ConnectionDriver from "./driver.ts";
 import {
+  AVAILABLE_CONNECTION_STATE,
   type ConnectionAttemptError,
+  type ConnectionBlockedError,
   type ConnectionTarget,
   ConnectionTransientError,
   type NetworkStatus,
@@ -46,15 +54,11 @@ import {
   connectionRoutes,
   entryWithRoutes,
   type ReportedEndpoint,
+  usableRoutes,
 } from "./routes.ts";
 
 const RETRY_BASE_DELAY_MS = 1_000;
 const RETRY_MAX_DELAY_MS = 300_000;
-// A cold server with a large database can take longer than 15 seconds to
-// answer, and that is not a reason to drop a working connection.
-const CONNECTION_ESTABLISHMENT_TIMEOUT = "15 seconds";
-const establishmentTimeout = Duration.fromInputUnsafe(CONNECTION_ESTABLISHMENT_TIMEOUT);
-const synchronizationTimeout = Duration.fromInputUnsafe("75 seconds");
 const CONNECTION_PROBE_TIMEOUT = "15 seconds";
 const QUICK_CONNECTION_PROBE_TIMEOUT = "3 seconds";
 const BACKOFF_RESET_AFTER_MS = 30_000;
@@ -113,8 +117,7 @@ type EstablishmentEvent =
         TracedAttemptFailure
       >;
     }
-  | { readonly _tag: "Interrupted"; readonly resetRetry: boolean }
-  | { readonly _tag: "TimedOut" };
+  | { readonly _tag: "Interrupted"; readonly resetRetry: boolean };
 
 function exitUnlessInterrupted<A, E, R>(
   effect: Effect.Effect<A, E, R>,
@@ -139,6 +142,10 @@ function retryDelayMs(failureCount: number, random: number): number {
   return Math.round(ceiling / 2 + (ceiling / 2) * random);
 }
 
+function isCredentialBlock(error: ConnectionBlockedError): boolean {
+  return error.reason === "authentication" || error.reason === "permission";
+}
+
 function annotateTarget(target: ConnectionTarget) {
   return Effect.annotateCurrentSpan({
     "environment.id": target.environmentId,
@@ -149,14 +156,9 @@ function annotateTarget(target: ConnectionTarget) {
 
 function availableState(intent: SupervisorIntent, generation: number): SupervisorConnectionState {
   return {
-    desired: false,
+    ...AVAILABLE_CONNECTION_STATE,
     network: intent.network,
-    phase: "available",
-    stage: null,
-    attempt: 0,
     generation,
-    lastFailure: null,
-    retryAt: null,
   };
 }
 
@@ -199,13 +201,10 @@ function connectingState(
 
 function failureFromExit<A>(
   target: ConnectionTarget,
-  exit: Exit.Exit<A, TracedAttemptFailure>,
+  exit: Exit.Failure<A, TracedAttemptFailure>,
   established: boolean,
   stable: boolean,
-): AttemptOutcome {
-  if (Exit.isSuccess(exit) || Cause.hasInterruptsOnly(exit.cause)) {
-    return { _tag: "Interrupted", established, stable, resetRetry: false };
-  }
+): Extract<AttemptOutcome, { _tag: "Failure" }> {
   const typedFailure = exit.cause.reasons.find(Cause.isFailReason);
   if (typedFailure) {
     return {
@@ -254,7 +253,6 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   | ConnectionWakeups.ConnectionWakeups
 > {
   const target = entry.target;
-  const setupTimeoutDetail = `${target.label} did not respond during connection setup.`;
   yield* annotateTarget(target);
 
   const connectivity = yield* Connectivity.Connectivity;
@@ -283,18 +281,31 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   const currentRoutes = Ref.get(currentEntry).pipe(Effect.map(connectionRoutes));
   const preferredRouteId = yield* Ref.make(Option.none<string>());
   const routeCooldowns = yield* Ref.make<ReadonlyMap<string, bigint>>(new Map());
+  // An alternative can fail transiently or connect successfully after the user
+  // dismissed a prompt. Neither outcome grants permission to reopen it.
+  const blockedSshRoutes = new Map<string, ConnectionBlockedError>();
+  const canTryRoute = (route: ConnectionRoute) =>
+    route.target._tag !== "SshConnectionTarget" || !blockedSshRoutes.has(route.target.connectionId);
 
   const attemptEntry = Effect.gen(function* () {
     const latest = yield* Ref.get(currentEntry);
-    const routes = connectionRoutes(latest);
     const preferred = yield* Ref.getAndSet(preferredRouteId, Option.none());
-    if (Option.isNone(preferred)) return latest;
+    if (Option.isNone(preferred) && blockedSshRoutes.size === 0) return latest;
+    // Check the credential's transport against the full catalog before filtering.
+    const routes = usableRoutes(latest).filter(canTryRoute);
+    if (routes.length === 0) {
+      const blocked = blockedSshRoutes.values().next().value;
+      if (blocked !== undefined) return yield* blocked;
+      return latest;
+    }
+    if (Option.isNone(preferred)) return entryWithRoutes(latest, routes);
     const route = routes.find(
       (candidate) => connectionRouteId(candidate.target) === preferred.value,
     );
-    return route === undefined
-      ? latest
-      : entryWithRoutes(latest, [route, ...routes.filter((candidate) => candidate !== route)]);
+    return entryWithRoutes(
+      latest,
+      route === undefined ? routes : [route, ...routes.filter((candidate) => candidate !== route)],
+    );
   });
 
   const learnRoutesFrom = Effect.fnUntraced(function* (
@@ -340,6 +351,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     const cooldowns = yield* Ref.get(routeCooldowns);
     const better = connectionRoutes(latest)
       .slice(0, current)
+      .filter(canTryRoute)
       .filter((route) => (cooldowns.get(connectionRouteId(route.target)) ?? 0n) <= now);
     const passed = yield* Effect.forEach(
       better,
@@ -376,6 +388,13 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   });
 
   const signal = Effect.fn("EnvironmentSupervisor.signal")(function* (next: SupervisorSignal) {
+    if (
+      next._tag === "RetryRequested" ||
+      next._tag === "DisconnectRequested" ||
+      (next._tag === "Wakeup" && next.reason === "credentials-changed")
+    ) {
+      blockedSshRoutes.clear();
+    }
     yield* Queue.offer(signals, next);
   });
 
@@ -397,13 +416,15 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     attempt: number,
     generation: number,
     lastFailure: ConnectionAttemptError | null,
-    synchronizedRoutes: Ref.Ref<number>,
   ) {
-    return yield* driver.connect(yield* attemptEntry, (progress) =>
-      (progress.stage === "synchronizing"
-        ? Ref.update(synchronizedRoutes, (count) => count + 1)
-        : Effect.void
-      ).pipe(Effect.andThen(reportProgress(attempt, generation, lastFailure, progress))),
+    return yield* driver.connect(
+      yield* attemptEntry,
+      (progress) => reportProgress(attempt, generation, lastFailure, progress),
+      (route, error) => {
+        if (route.target._tag === "SshConnectionTarget" && isCredentialBlock(error)) {
+          blockedSshRoutes.set(route.target.connectionId, error);
+        }
+      },
     );
   });
 
@@ -478,21 +499,6 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     );
   };
 
-  const establishTracedConnection = Effect.fnUntraced(function* (
-    attempt: number,
-    generation: number,
-    lastFailure: ConnectionAttemptError | null,
-    pendingRetry: Option.Option<PendingRetryTrace>,
-    synchronizedRoutes: Ref.Ref<number>,
-  ) {
-    return yield* traceEstablishment(
-      establishConnection(attempt, generation, lastFailure, synchronizedRoutes),
-      attempt,
-      generation,
-      pendingRetry,
-    );
-  });
-
   const waitForEstablishmentInterrupt = Effect.fnUntraced(function* () {
     for (;;) {
       const next = yield* Queue.take(signals);
@@ -517,10 +523,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     }
   });
 
-  const connectedLeaseEnd = Effect.fnUntraced(function* (
-    next: SupervisorSignal,
-    lease: ConnectionDriver.EnvironmentConnectionLease,
-  ) {
+  const connectedLeaseEnd = Effect.fnUntraced(function* (next: SupervisorSignal) {
     if (next._tag === "DisconnectRequested") {
       return "end" as const;
     }
@@ -583,7 +586,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     );
     for (;;) {
       const next = yield* takeSignal;
-      const end = yield* connectedLeaseEnd(next, lease);
+      const end = yield* connectedLeaseEnd(next);
       if (end !== undefined) {
         return end === "reset";
       }
@@ -625,7 +628,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           yield* probeEvent.exit;
           break;
         }
-        const endDuringProbe = yield* connectedLeaseEnd(probeEvent.signal, lease);
+        const endDuringProbe = yield* connectedLeaseEnd(probeEvent.signal);
         if (endDuringProbe !== undefined) {
           yield* Fiber.interrupt(probe);
           return endDuringProbe === "reset";
@@ -649,15 +652,13 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   ) {
     const switchingTo = yield* Ref.get(preferredRouteId);
     yield* SubscriptionRef.set(prepared, Option.none());
-    const synchronizedRoutes = yield* Ref.make(0);
-    const establishment = yield* Effect.raceAllFirst([
+    const establishment = yield* Effect.raceFirst(
       exitUnlessInterrupted(
-        establishTracedConnection(
+        traceEstablishment(
+          establishConnection(attempt, generation, lastFailure),
           attempt,
           generation,
-          lastFailure,
           pendingRetry,
-          synchronizedRoutes,
         ),
       ).pipe(
         Effect.map((exit): EstablishmentEvent => ({
@@ -671,25 +672,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           resetRetry,
         })),
       ),
-      // Each route may use the full setup time before the next is tried, and
-      // each route that reaches synchronizing adds its own snapshot budget, so
-      // a route that fails late does not eat the next route's time.
-      Effect.gen(function* () {
-        const routeCount = connectionRoutes(yield* Ref.get(currentEntry)).length;
-        const startedAt = yield* Clock.monotonicTimeNanos;
-        const setup = Duration.toNanosUnsafe(Duration.times(establishmentTimeout, routeCount));
-        while (true) {
-          const synchronized = BigInt(yield* Ref.get(synchronizedRoutes));
-          const deadline =
-            startedAt + setup + synchronized * Duration.toNanosUnsafe(synchronizationTimeout);
-          const remaining = deadline - (yield* Clock.monotonicTimeNanos);
-          if (remaining <= 0n) {
-            return { _tag: "TimedOut" } as const satisfies EstablishmentEvent;
-          }
-          yield* Effect.sleep(Duration.nanos(remaining));
-        }
-      }),
-    ]);
+    );
 
     if (establishment._tag === "Interrupted") {
       return {
@@ -699,24 +682,8 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         resetRetry: establishment.resetRetry,
       } satisfies AttemptOutcome;
     }
-    if (establishment._tag === "TimedOut") {
-      return {
-        _tag: "Failure",
-        established: false,
-        stable: false,
-        failure: {
-          error: new ConnectionTransientError({
-            reason: "timeout",
-            detail: setupTimeoutDetail,
-          }),
-          attemptSpan: Option.none(),
-        },
-      } satisfies AttemptOutcome;
-    }
     if (Exit.isFailure(establishment.exit)) {
-      const isUnexpectedDefect =
-        !Cause.hasInterruptsOnly(establishment.exit.cause) &&
-        !establishment.exit.cause.reasons.some(Cause.isFailReason);
+      const isUnexpectedDefect = !establishment.exit.cause.reasons.some(Cause.isFailReason);
       const outcome = failureFromExit(target, establishment.exit, false, false);
       if (isUnexpectedDefect) {
         const defect = establishment.exit.cause.reasons.find(Cause.isDieReason)?.defect;
@@ -771,19 +738,12 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     });
 
     const connectedExit = yield* Effect.raceFirst(
-      active.lease.session.closed.pipe(
-        Effect.mapError((error): TracedAttemptFailure => ({
-          error,
-          attemptSpan: active.attemptSpan,
-        })),
-      ),
-      monitorConnectedLease(active.lease).pipe(
-        Effect.mapError((error): TracedAttemptFailure => ({
-          error,
-          attemptSpan: active.attemptSpan,
-        })),
-      ),
-    ).pipe(exitUnlessInterrupted);
+      active.lease.session.closed,
+      monitorConnectedLease(active.lease),
+    ).pipe(
+      Effect.mapError((error): TracedAttemptFailure => ({ error, attemptSpan: active.attemptSpan })),
+      exitUnlessInterrupted,
+    );
     const connectedForMs = (yield* Clock.currentTimeMillis) - connectedAt;
     if (Exit.isSuccess(connectedExit)) {
       return {
@@ -799,21 +759,19 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       true,
       connectedForMs >= BACKOFF_RESET_AFTER_MS,
     );
-    if (outcome._tag === "Failure") {
-      yield* Effect.void.pipe(
-        Effect.withSpan("EnvironmentSupervisor.connectionLost", {
-          root: true,
-          attributes: {
-            "environment.id": target.environmentId,
-            "environment.label": target.label,
-            "environment.target.kind": target._tag,
-            "connection.connected_ms": connectedForMs,
-            "connection.failure.reason": outcome.failure.error.reason,
-            "connection.failure.detail": outcome.failure.error.detail,
-          },
-        }),
-      );
-    }
+    yield* Effect.void.pipe(
+      Effect.withSpan("EnvironmentSupervisor.connectionLost", {
+        root: true,
+        attributes: {
+          "environment.id": target.environmentId,
+          "environment.label": target.label,
+          "environment.target.kind": target._tag,
+          "connection.connected_ms": connectedForMs,
+          "connection.failure.reason": outcome.failure.error.reason,
+          "connection.failure.detail": outcome.failure.error.detail,
+        },
+      }),
+    );
     return outcome;
   }, Effect.ensuring(clearLease));
 
@@ -847,6 +805,21 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     ),
   );
 
+  // Focus can be restored by closing the prompt itself. A new configuration
+  // replaces this supervisor, while a changed credential can unblock auth.
+  const waitWhileBlocked = Effect.fnUntraced(function* (error: ConnectionBlockedError) {
+    const needsCredentials =
+      isCredentialBlock(error) || (error.reason === "configuration" && blockedSshRoutes.size > 0);
+    for (;;) {
+      const next = yield* Queue.take(signals);
+      if (next._tag === "RetryRequested" || next._tag === "DisconnectRequested") return;
+      if (needsCredentials && next._tag === "Wakeup" && next.reason === "credentials-changed") return;
+      if (next._tag === "NetworkChanged") {
+        yield* SubscriptionRef.update(state, (current) => ({ ...current, network: next.network }));
+      }
+    }
+  });
+
   const run = Effect.fnUntraced(function* () {
     let failureCount = 0;
     let generation = 0;
@@ -860,9 +833,8 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
 
     for (;;) {
       if (yield* Ref.getAndSet(resetRetryState, false)) {
-        failureCount = 0;
+        resetRetryLadder();
         latestFailure = null;
-        pendingRetry = Option.none();
       }
       const currentIntent = yield* Ref.get(intent);
       if (!currentIntent.desired) {
@@ -926,10 +898,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           lastFailure: error,
           retryAt: null,
         });
-        const applicationActivated = yield* waitForSignal;
-        if (applicationActivated) {
-          resetRetryLadder();
-        }
+        yield* waitWhileBlocked(error);
         continue;
       }
 

@@ -2,7 +2,8 @@
  * Adapted from T3 Code packages/client-runtime/src/connection/onboarding.ts
  * at 70cd258d8aac43ea57494527b00bf36de3efa6c0, independently of the runtime pin.
  * GitGui uses direct HTTP authentication, independent route IDs, a temporary
- * live Rust RPC preflight and disabled durable staging before host claim.
+ * live Rust RPC preflight and disabled durable staging for new environments.
+ * The registry claims a replacement before changing the existing registration.
  * The acquisition finalizer spans all these stages, including persistence.
  * Existing-directory recovery pins the expected identity before authentication.
  * Optional labels follow T3 onboarding; legacy defaults use the remote host.

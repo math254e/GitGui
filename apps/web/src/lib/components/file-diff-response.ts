@@ -1,4 +1,4 @@
-import type { CommitFileDiff, GitHunkPreview } from "@gitgui/contracts";
+import type { CommitFileDiff, GitHunkPreview, OmittedDiffContent } from "@gitgui/contracts";
 
 export function resolveFileDiffPatch(
   diff: CommitFileDiff,
@@ -16,7 +16,14 @@ export function reuseFileDiff(previous: CommitFileDiff | null, next: CommitFileD
   return previous && previous.originalPath === next.originalPath && previous.modifiedPath === next.modifiedPath &&
     previous.originalContent === next.originalContent && previous.modifiedContent === next.modifiedContent &&
     previous.isBinary === next.isBinary && previous.message === next.message && previous.patch === next.patch &&
-    previous.omittedContent === next.omittedContent ? previous : next;
+    sameOmittedContent(previous.omittedContent, next.omittedContent) ? previous : next;
+}
+
+function sameOmittedContent(previous?: OmittedDiffContent, next?: OmittedDiffContent): boolean {
+  if (!previous || !next) return previous === next;
+  return previous.reason === next.reason && previous.maxBytesPerSide === next.maxBytesPerSide &&
+    previous.maxLinesPerSide === next.maxLinesPerSide && previous.maxLineBytes === next.maxLineBytes &&
+    previous.originalPreview === next.originalPreview && previous.modifiedPreview === next.modifiedPreview;
 }
 
 export function reuseHunkPreview(previous: GitHunkPreview | null, next: GitHunkPreview): GitHunkPreview {

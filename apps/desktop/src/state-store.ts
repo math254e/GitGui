@@ -49,7 +49,7 @@ export class DesktopStateStore {
     await this.mutate((state) => {
       state.registrations = state.registrations.filter((entry) => entry.environmentId !== safeRegistration.environmentId);
       state.registrations.push(safeRegistration);
-      if (encrypted !== undefined) state.credentials[safeRegistration.environmentId] = encrypted;
+      if (encrypted !== undefined) state.credentials = { ...state.credentials, [safeRegistration.environmentId]: encrypted };
     });
   }
 
@@ -63,8 +63,9 @@ export class DesktopStateStore {
 
   async getCredential(environmentId: string): Promise<DesktopCredential | undefined> {
     const safeEnvironmentId = assertSafeString(environmentId, "environmentId");
-    const encrypted = (await this.load()).credentials[safeEnvironmentId];
-    if (!encrypted) return undefined;
+    const { credentials } = await this.load();
+    if (!Object.hasOwn(credentials, safeEnvironmentId)) return undefined;
+    const encrypted = credentials[safeEnvironmentId];
     if (!safeStorage.isEncryptionAvailable()) throw new Error("Operating-system credential encryption is unavailable");
     return parseCredential(JSON.parse(safeStorage.decryptString(Buffer.from(encrypted, "base64"))));
   }
@@ -72,7 +73,7 @@ export class DesktopStateStore {
   async setCredential(environmentId: string, credential: DesktopCredential) {
     const safeEnvironmentId = assertSafeString(environmentId, "environmentId");
     const encrypted = this.encryptCredential(credential);
-    await this.mutate((state) => { state.credentials[safeEnvironmentId] = encrypted; });
+    await this.mutate((state) => { state.credentials = { ...state.credentials, [safeEnvironmentId]: encrypted }; });
   }
 
   private encryptCredential(credential: DesktopCredential): string {

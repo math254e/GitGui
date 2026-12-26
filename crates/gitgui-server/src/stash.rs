@@ -5,7 +5,9 @@
 use super::*;
 use gitgui_core::git::{
     command::{git_command, GitCommand},
-    stash::{StashError, StashTarget},
+    stash::{
+        read_common_directory, valid_target_syntax, validate_saved_path, StashError, StashTarget,
+    },
     stash_actions as actions, stash_selected as selected,
 };
 use gitgui_protocol::{
@@ -15,7 +17,7 @@ use gitgui_protocol::{
     GitStashRestoreOutcome, GitStashSelectionSource, GitStashState, GitStashTarget,
     GitStashTargetParams, RepositoryChangeKind, RepositoryChanged, EVENT_REPOSITORY_CHANGED,
 };
-use std::{collections::HashSet, io::Read, process::Stdio};
+use std::{collections::HashSet, process::Stdio};
 
 const MAX_PATHS: usize = 4096;
 const MAX_PATH_BYTES: usize = 32_768;
@@ -28,46 +30,13 @@ fn invalid(message: &str) -> ProtocolError {
 /// Saved object paths never touch the live filesystem. In particular tabs,
 /// newlines, colons and backslashes are literal UTF-8 names on capable hosts.
 fn validate_path(path: &str, live: bool) -> Result<(), ProtocolError> {
-    if path.is_empty()
-        || path.len() > MAX_PATH_BYTES
-        || path.contains('\0')
-        || path.split('/').count() > 128
-        || path
-            .split('/')
-            .any(|part| part.is_empty() || matches!(part, "." | ".."))
-    {
+    let validate = if live {
+        selected::validate_live_path
+    } else {
+        validate_saved_path
+    };
+    if path.len() > MAX_PATH_BYTES || path.split('/').count() > 128 || validate(path).is_err() {
         return Err(invalid("Expected a literal repository-relative file path"));
-    }
-    if live
-        && path
-            .split('/')
-            .any(|part| part.eq_ignore_ascii_case(".git"))
-    {
-        return Err(invalid("Git metadata cannot be selected"));
-    }
-    #[cfg(windows)]
-    if live
-        && (path.contains('\\')
-            || path
-                .chars()
-                .any(|c| c < ' ' || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
-            || path.split('/').any(|part| {
-                let stem = part
-                    .split('.')
-                    .next()
-                    .unwrap_or_default()
-                    .to_ascii_uppercase();
-                part.ends_with(['.', ' '])
-                    || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-                    || stem
-                        .strip_prefix("COM")
-                        .or_else(|| stem.strip_prefix("LPT"))
-                        .is_some_and(|n| {
-                            matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
-                        })
-            }))
-    {
-        return Err(invalid("Selected path is unsafe on this platform"));
     }
     Ok(())
 }
@@ -96,18 +65,7 @@ fn validate_selection(params: &GitStashPushSelectedParams) -> Result<(), Protoco
 }
 
 fn validate_target(target: &GitStashTarget) -> Result<(), ProtocolError> {
-    let number = target
-        .selector
-        .strip_prefix("stash@{")
-        .and_then(|s| s.strip_suffix('}'));
-    if !number.is_some_and(|s| {
-        !s.is_empty()
-            && s.len() <= 20
-            && s.bytes().all(|b| b.is_ascii_digit())
-            && s.parse::<usize>().is_ok_and(|n| n.to_string() == s)
-    }) || !matches!(target.expected_oid.len(), 40 | 64)
-        || !target.expected_oid.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    if !valid_target_syntax(&target.selector, &target.expected_oid) {
         return Err(invalid(
             "Expected exact stash@{n} selector and full object ID",
         ));
@@ -151,15 +109,18 @@ fn domain_error(error: StashError) -> ProtocolError {
     }
 }
 
+fn check_checkout(root: &str) -> Result<(), ProtocolError> {
+    ensure_checkout_root(root)
+        .map_err(|_| git_failure_error("The configured checkout is no longer available"))
+}
+
 fn validate_branch(root: &str, name: &str) -> Result<(), ProtocolError> {
-    validate_branch_argument(name, "name")?;
     if matches!(name, "@" | "HEAD") {
         return Err(invalid("name must be a literal new branch name"));
     }
     let status = git_command()
         .args(["check-ref-format", &format!("refs/heads/{name}")])
         .current_dir(root)
-        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -174,34 +135,18 @@ fn validate_branch(root: &str, name: &str) -> Result<(), ProtocolError> {
 /// lies outside a linked worktree, so containment beneath that worktree would
 /// be incorrect. Canonicalize the actual directory, not a renderer-supplied path.
 fn common_directory(root: &str) -> Result<String, ProtocolError> {
-    let mut child = git_command()
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
+    let bytes = read_common_directory(root)
         .map_err(|_| git_failure_error("Repository metadata could not be located"))?;
-    let mut bytes = Vec::new();
-    let read = child
-        .stdout
-        .take()
-        .expect("piped stdout")
-        .take(MAX_PATH_BYTES as u64 + 1)
-        .read_to_end(&mut bytes);
-    let status = child
-        .wait()
-        .map_err(|_| git_failure_error("Repository metadata could not be located"))?;
-    if read.is_err() || !status.success() || bytes.len() > MAX_PATH_BYTES {
-        return Err(git_failure_error(
-            "Repository metadata could not be located",
-        ));
-    }
     let output = std::str::from_utf8(&bytes)
         .map_err(|_| git_failure_error("Repository metadata path is not UTF-8"))?;
     let output = output.strip_suffix('\n').unwrap_or(output);
     #[cfg(windows)]
     let output = output.strip_suffix('\r').unwrap_or(output);
+    if output.len() > MAX_PATH_BYTES {
+        return Err(git_failure_error(
+            "Repository metadata could not be located",
+        ));
+    }
     if !Path::new(output).is_absolute() {
         return Err(git_failure_error(
             "Repository metadata path is not absolute",
@@ -219,10 +164,12 @@ fn common_directory(root: &str) -> Result<String, ProtocolError> {
 }
 
 impl ServerState {
-    async fn stash_mutation_lock(&self, common: &str) -> Arc<Mutex<()>> {
-        self.stash_mutation_locks
-            .lock()
-            .await
+    async fn common_mutation_lock(&self, common: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.common_mutation_locks.lock().await;
+        // Acquisitions, waiters and owned guards each keep a strong reference.
+        // Only the map can hand out a new reference to an idle lock.
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        locks
             .entry(common.to_owned())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
@@ -247,14 +194,18 @@ impl ServerState {
         }
     }
 
+    pub(super) fn evict_worktree_caches(&self, root: &str) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.evict_repo(root);
+        }
+        if let Ok(mut cache) = self.hunk_cache.lock() {
+            cache.evict_repo(root);
+        }
+    }
+
     fn invalidate_stash_repositories(&self, repositories: &[ConfiguredRepository]) {
         for repository in repositories {
-            if let Ok(mut cache) = self.cache.lock() {
-                cache.evict_repo(&repository.operation_path);
-            }
-            if let Ok(mut cache) = self.hunk_cache.lock() {
-                cache.evict_repo(&repository.operation_path);
-            }
+            self.evict_worktree_caches(&repository.operation_path);
             // Reflog positions changed, but immutable saved snapshots did not.
             self.stash_preparation.forget(&repository.operation_path);
             // Snapshot invalidation includes stash catalog, history/branches,
@@ -268,18 +219,51 @@ impl ServerState {
     }
 }
 
-/// The queue retains started dispatches on disconnect/cancel. Moving owned
-/// guards into the blocking worker additionally prevents a dropped await from
-/// releasing serialization while Git still runs.
-async fn mutate<T, F>(
+/// Shared by every Git writer. Acquire only after all registration guards,
+/// then move into the blocking job so cancellation cannot unlock a live worker.
+pub(super) struct CommonGuard {
+    key: String,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl CommonGuard {
+    pub(super) fn check(self, root: &str) -> Result<Self, ProtocolError> {
+        if common_directory(root)? != self.key {
+            return Err(git_failure_error("Repository changed while waiting for Git"));
+        }
+        Ok(self)
+    }
+}
+
+pub(super) async fn lock_common(
+    state: &ServerState,
+    root: &str,
+) -> Result<CommonGuard, ProtocolError> {
+    let root = root.to_owned();
+    let common = spawn_blocking(move || common_directory(&root))
+        .await
+        .map_err(|_| git_failure_error("Repository metadata worker failed"))??;
+    let guard = state.common_mutation_lock(&common).await.lock_owned();
+    #[cfg(test)]
+    let guard = tests::observe_common_lock(guard);
+    let guard = guard.await;
+    #[cfg(test)]
+    let worker_progress = tests::mutation_progress();
+    #[cfg(test)]
+    tests::report_progress(
+        &worker_progress,
+        tests::MutationProgress::CommonLockAcquired,
+    );
+    Ok(CommonGuard {
+        key: common,
+        _guard: guard,
+    })
+}
+
+async fn lock_worktree(
     state: &ServerState,
     repository_id: &str,
-    operation: F,
-) -> Result<T, ProtocolError>
-where
-    T: Send + 'static,
-    F: FnOnce(&str) -> Result<T, ProtocolError> + Send + 'static,
-{
+) -> Result<(ConfiguredRepository, tokio::sync::OwnedMutexGuard<()>), ProtocolError> {
     validate_repository_id(repository_id)?;
     let repository = state
         .repository(repository_id)
@@ -290,21 +274,44 @@ where
         .await
         .lock_owned()
         .await;
-    let root = repository.operation_path.clone();
-    let common = spawn_blocking(move || common_directory(&root))
-        .await
-        .map_err(|_| git_failure_error("Repository metadata worker failed"))??;
-    let stash = state.stash_mutation_lock(&common).await.lock_owned();
-    #[cfg(test)]
-    let stash = tests::observe_common_lock(stash);
-    let stash = stash.await;
+    Ok((repository, worktree))
+}
+
+/// The queue retains started dispatches on disconnect/cancel. Moving owned
+/// guards into the blocking worker additionally prevents a dropped await from
+/// releasing serialization while Git still runs.
+pub(super) async fn mutate<T, F>(
+    state: &ServerState,
+    repository_id: &str,
+    operation: F,
+) -> Result<T, ProtocolError>
+where
+    T: Send + 'static,
+    F: FnOnce(&str) -> Result<T, ProtocolError> + Send + 'static,
+{
+    let (repository, worktree) = lock_worktree(state, repository_id).await?;
+    mutate_locked(state, repository, move |root| {
+        let _worktree = worktree;
+        operation(root)
+    })
+    .await
+}
+
+/// Callers must acquire all worktree locks before this common-directory lock
+/// and move their guards into the operation for the lifetime of the Git worker.
+pub(super) async fn mutate_locked<T, F>(
+    state: &ServerState,
+    repository: ConfiguredRepository,
+    operation: F,
+) -> Result<T, ProtocolError>
+where
+    T: Send + 'static,
+    F: FnOnce(&str) -> Result<T, ProtocolError> + Send + 'static,
+{
+    let shared = lock_common(state, &repository.operation_path).await?;
+    let common = shared.key.clone();
     #[cfg(test)]
     let worker_progress = tests::mutation_progress();
-    #[cfg(test)]
-    tests::report_progress(
-        &worker_progress,
-        tests::MutationProgress::CommonLockAcquired,
-    );
     let known = state.repositories.read().await.clone();
     let original = repository.clone();
     let affected = spawn_blocking(move || {
@@ -321,9 +328,12 @@ where
     .await
     .unwrap_or_else(|_| vec![repository.clone()]);
     let result = spawn_blocking(move || {
-        let _guards = (worktree, stash);
+        let _shared = shared.check(&repository.operation_path)?;
         #[cfg(test)]
         tests::report_progress(&worker_progress, tests::MutationProgress::WorkerEntered);
+        // Check after both locks. A nested checkout can lose its .git entry
+        // while queued, in which case Git would operate on the parent.
+        check_checkout(&repository.operation_path)?;
         operation(&repository.operation_path)
     })
     .await;
@@ -343,23 +353,31 @@ where
     T: Send + 'static,
     F: FnOnce(&str) -> Result<T, GitError> + Send + 'static,
 {
-    validate_repository_id(repository_id)?;
-    let repository = state
-        .repository(repository_id)
-        .await
-        .ok_or_else(|| repository_not_configured_error(repository_id))?;
+    let cache_generation = state.stash_cache.generation();
+    let (repository, worktree) = lock_worktree(state, repository_id).await?;
     // Preserve legacy snapshot results and their existing serialization through
     // refresh. Only the new methods promise a refresh-independent receipt.
-    mutate(state, repository_id, move |root| {
-        let value = operation(root).map_err(|_| git_failure_error("Git stash operation failed"))?;
+    let (repository, mut snapshot, value) = mutate_locked(state, repository.clone(), move |root| {
+        let _worktree = worktree;
+        let value = operation(root).map_err(|error| {
+            if error.status.is_none() && error.stderr.is_empty() {
+                git_failure_error(&error.message)
+            } else {
+                git_failure_error("Git stash operation failed")
+            }
+        })?;
         let snapshot = load_snapshot(&repository).map_err(|_| {
             applied_refresh_error(git_failure_error(
                 "Repository snapshot could not be refreshed",
             ))
         })?;
-        Ok((repository.summary, snapshot, value))
+        Ok((repository, snapshot, value))
     })
-    .await
+    .await?;
+    state
+        .prepare_stashes(&repository, &mut snapshot, cache_generation)
+        .await;
+    Ok((repository.summary, snapshot, value))
 }
 
 fn receipt(
@@ -479,6 +497,7 @@ pub(super) async fn dispatch(
                     // including when a read RPC is cancelled or disconnected.
                     let foreground = foreground;
                     let root = &repository.operation_path;
+                    check_checkout(root)?;
                     let target = domain_target(root, &target)?;
                     let after = file_path.as_deref();
                     let result = if let Some(ref path) = file_path {
@@ -491,7 +510,7 @@ pub(super) async fn dispatch(
                         })
                     }.map_err(|_| ProtocolError::new(error_codes::INTERNAL, "Stash response could not be encoded"))?;
                     let paths = cache.prefetch_paths(root, &target.expected_oid, after);
-                    preparation.after_read(&repository, target, &paths, foreground.epoch, cache_generation, foreground.selection);
+                    preparation.after_read(&repository, target, paths, foreground.epoch, cache_generation, foreground.selection);
                     Ok(result)
                 }).await.map_err(|_| git_failure_error("Stash inspection worker failed"))?;
             }

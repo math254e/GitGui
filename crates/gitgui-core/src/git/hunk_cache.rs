@@ -27,8 +27,12 @@ struct Entry {
 
 impl HunkReviewCache {
     pub fn evict_repo(&mut self, root: &str) {
+        self.remove_where(|entry| entry.root == root);
+    }
+
+    fn remove_where(&mut self, matches: impl Fn(&Entry) -> bool) {
         self.entries.retain(|entry| {
-            if entry.root == root {
+            if matches(entry) {
                 self.bytes -= entry.bytes;
                 false
             } else {
@@ -77,13 +81,7 @@ impl HunkReviewCache {
         if bytes > MAX_BYTES {
             return;
         }
-        self.entries.retain(|entry| {
-            let keep = !(entry.root == root && entry.id == id);
-            if !keep {
-                self.bytes -= entry.bytes;
-            }
-            keep
-        });
+        self.remove_where(|entry| entry.root == root && entry.id == id);
         while self.entries.len() >= MAX_ENTRIES || self.bytes + bytes > MAX_BYTES {
             if let Some(entry) = self.entries.pop_front() {
                 self.bytes -= entry.bytes;
@@ -116,7 +114,11 @@ mod tests {
         let id = context.id();
         let review = context.complete().unwrap();
         let mut cache = HunkReviewCache::default();
+        cache.insert(root, context.clone(), None);
+        let context_bytes = cache.bytes;
         cache.insert(root, context.clone(), Some(review.preview.revision.clone()));
+        assert_eq!(cache.bytes, context_bytes);
+        assert_eq!(cache.entries.len(), 1);
         assert!(cache.get_context(root, "file.txt", false, &id).is_some());
         assert!(cache.get_context("other", "file.txt", false, &id).is_none());
         assert!(cache.get_context(root, "other.txt", false, &id).is_none());

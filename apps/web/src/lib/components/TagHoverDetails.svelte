@@ -1,7 +1,6 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import type { GitTagDetails } from "@gitgui/contracts";
-  import type { CommitInfo, CommitRef } from "$lib/types/repository";
+  import type { CommitInfo, CommitRef, GitTagDetails } from "@gitgui/contracts";
   import { tagName } from "$lib/types/tags";
   let { tag, commit, loadDetails }: { tag: CommitRef; commit?: CommitInfo; loadDetails?: (tag: CommitRef) => Promise<GitTagDetails> } = $props();
   let details = $state<GitTagDetails | null>(null);

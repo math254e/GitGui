@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { DesktopBridge, DesktopConnectionRegistration, DesktopCredential } from "@gitgui/contracts/desktop";
+import { MemoryStorage, desktopCatalog, json, sshDesktop, testDescriptor } from "./connection.test-support";
+import type { DesktopBridge } from "@gitgui/contracts/desktop";
 import { createCatalogBackend, type WebConnectionOptions } from "./platform";
 import { WebApplicationRuntime } from "./runtime";
 
@@ -18,55 +19,64 @@ vi.mock("@gitgui/client-runtime/rpc/session", async (original) => {
   }) };
 });
 
-const descriptor = {
-  schemaVersion: 1, environmentId: "remote", label: "Remote", serverVersion: "0.1.0", protocolVersion: 2,
-  platform: "linux", architecture: "x64", capabilities: [],
-  auth: { bootstrapMethods: ["pairing"], sessionMethods: ["bearer"], required: true }, endpoints: [],
-};
-function memoryStorage(): Storage {
-  const map = new Map<string, string>();
-  return { get length() { return map.size; }, clear: () => map.clear(), key: (index) => [...map.keys()][index] ?? null,
-    getItem: (key) => map.get(key) ?? null, setItem: (key, value) => { map.set(key, value); }, removeItem: (key) => { map.delete(key); } };
-}
+const descriptor = testDescriptor("remote", "Remote");
+const primary = testDescriptor("client", "Primary");
 let runtime: WebApplicationRuntime;
 let options: WebConnectionOptions;
 beforeEach(() => {
-  vi.stubGlobal("window", { location: new URL("https://client.test") });
-  options = { desktop: null, storage: memoryStorage(), fetchFn: async (input) => {
-    const path = new URL(input instanceof Request ? input.url : input.toString()).pathname;
-    return Response.json(path === "/api/auth/websocket-ticket" ? { ticket: "fixture-ticket", expiresIn: 300 } : path === "/api/auth/session"
-      ? { environmentId: "remote", sessionId: "session", scopes: ["repository:read"], expiresAtUnixMs: Date.now() + 3600_000 }
-      : descriptor);
+  vi.stubGlobal("window", Object.assign(new EventTarget(), { location: new URL("https://client.test") }));
+  vi.stubGlobal("document", Object.assign(new EventTarget(), { visibilityState: "visible" }));
+  vi.stubGlobal("navigator", { onLine: true });
+  options = { desktop: null, storage: new MemoryStorage(), fetchFn: async (input) => {
+    const url = new URL(input instanceof Request ? input.url : input.toString());
+    if (url.pathname === "/.well-known/gitgui/environment") return json(url.origin === window.location.origin ? primary : descriptor);
+    if (url.pathname === "/api/auth/websocket-ticket") return json({ ticket: "fixture-ticket", expiresIn: 300 });
+    if (url.pathname === "/api/auth/session") return json({ environmentId: "remote", sessionId: "session", scopes: ["repository:read"], expiresAtUnixMs: Date.now() + 3600_000 });
+    throw new Error(`Unexpected request path: ${url.pathname}`);
   } };
 });
 afterEach(async () => { await runtime?.stop(); vi.unstubAllGlobals(); });
 
 describe("adding saved routes through the application adapter", () => {
+  it("rejects a path prefix before contacting an origin that might answer for another server", async () => {
+    const fetchFn = vi.fn(options.fetchFn);
+    runtime = new WebApplicationRuntime({ ...options, fetchFn });
+    await expect(runtime.addDirect("https://remote.test/team", { kind: "pairing", token: "grant" })).rejects.toThrow("path prefix");
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it("rejects incompatible direct servers before spending the grant or saving a route", async () => {
+    const paths: string[] = [];
+    runtime = new WebApplicationRuntime({ ...options, fetchFn: async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      if (url.hostname !== "remote.test") return options.fetchFn(input, init);
+      paths.push(url.pathname);
+      return json({ ...descriptor, protocolVersion: descriptor.protocolVersion + 1 });
+    } });
+    await expect(runtime.addDirect("https://remote.test", { kind: "pairing", token: "grant" })).rejects.toMatchObject({ reason: "unsupported" });
+    expect(paths).toEqual(["/.well-known/gitgui/environment"]);
+    expect((await createCatalogBackend(options).read()).environments).toEqual([]);
+  });
+
   it("requires a saved identity before acquiring an explicit existing state directory", async () => {
     const ensure = vi.fn();
-    options = { ...options, desktop: { ensureSshConnection: ensure } as unknown as DesktopBridge };
+    options = { ...options, desktop: sshDesktop(descriptor, { ensureSshConnection: ensure }) };
     runtime = new WebApplicationRuntime(options);
     await expect(runtime.addSsh({ kind: "ssh", host: "host", remoteDataDirectory: "/existing/catalog" })).rejects.toMatchObject({ reason: "configuration" });
     expect(ensure).not.toHaveBeenCalled();
   });
 
   it("recovers an existing directory using its saved opaque environment ID", async () => {
-    let records: DesktopConnectionRegistration[] = [];
+    const catalog = desktopCatalog();
     const ensure = vi.fn<DesktopBridge["ensureSshConnection"]>(async (_target, request) => ({ httpUrl: "http://127.0.0.1:3774", descriptor,
       ssh: { operationId: request!.operationId, remoteDataDirectory: "/isolated/remote" } }));
-    options = { ...options, desktop: {
-      listConnectionRegistrations: async () => records,
-      saveConnectionRegistration: async record => { records = [record]; },
-      getCredential: async () => undefined,
-      ensureSshConnection: ensure,
-      claimSshConnection: async () => {}, cancelSshConnection: async () => "released",
-    } as Partial<DesktopBridge> as DesktopBridge };
+    options = { ...options, desktop: sshDesktop(descriptor, { ...catalog.bridge, ensureSshConnection: ensure }) };
     runtime = new WebApplicationRuntime(options);
     expect(await runtime.addSsh({ kind: "ssh", host: "host", remoteDataDirectory: "/isolated/remote", expectedEnvironmentId: "remote" },
       { kind: "bearer", token: "test-session" })).toBe("remote");
     expect(ensure).toHaveBeenCalledWith(expect.objectContaining({ remoteDataDirectory: "/isolated/remote" }),
       expect.objectContaining({ expectedEnvironmentId: "remote" }));
-    expect(records[0].environmentId).toBe("remote");
+    expect(catalog.record?.environmentId).toBe("remote");
   });
 
   it("retains distinct direct addresses across registration, reload and another add", async () => {
@@ -88,22 +98,13 @@ describe("adding saved routes through the application adapter", () => {
   });
 
   it.each([
-    { field: "identity file", first: { host: "host", user: "alice", port: 22, identityFile: "/keys/key-a" }, second: { host: "host", user: "alice", port: 22, identityFile: "/keys/key-b" }, expected: ["/keys/key-a", "/keys/key-b"] },
-    { field: "user/port", first: { host: "host", user: "alice", port: 2222 }, second: { host: "host", user: "bob", port: 22, identityFile: "/keys/test-key" }, expected: ["alice", "bob"] },
-  ])("retains SSH routes differing by $field, across reload and re-adding the same route", async ({ field, first, second, expected }) => {
-    let records: DesktopConnectionRegistration[] = [];
-    const credentials = new Map<string, DesktopCredential>();
-    const desktop: Partial<DesktopBridge> = {
-      listConnectionRegistrations: async () => records,
-      saveConnectionRegistration: async (record, credential) => { records = [record]; if (credential) credentials.set(record.environmentId, credential); },
-      getCredential: async (id) => credentials.get(id),
-      setCredential: async (id, credential) => { credentials.set(id, credential); },
-      ensureSshConnection: async (_target, request) => ({ httpUrl: "http://127.0.0.1:3774", descriptor,
-        ssh: { operationId: request!.operationId, remoteDataDirectory: "/isolated/remote" } }),
-      claimSshConnection: async () => undefined,
-      cancelSshConnection: async () => "released",
-    };
-    options = { ...options, desktop: desktop as DesktopBridge };
+    { field: "identityFile", change: { identityFile: "/keys/key-b" }, expected: ["/keys/key-a", "/keys/key-b"] },
+    { field: "username", change: { user: "bob" }, expected: ["alice", "bob"] },
+    { field: "port", change: { port: 2222 }, expected: [22, 2222] },
+  ] as const)("retains SSH routes differing by $field, across reload and re-adding the same route", async ({ field, change, expected }) => {
+    const first = { host: "host", user: "alice", port: 22, identityFile: "/keys/key-a" };
+    const second = { ...first, ...change };
+    options = { ...options, desktop: sshDesktop(descriptor) };
     runtime = new WebApplicationRuntime(options);
     await runtime.addSsh({ kind: "ssh", ...first }, { kind: "bearer", token: "test-session" });
     await runtime.addSsh({ kind: "ssh", ...second }, { kind: "bearer", token: "test-session" });
@@ -113,7 +114,7 @@ describe("adding saved routes through the application adapter", () => {
     const record = (await createCatalogBackend(options).read()).environments[0];
     expect(record.routes).toHaveLength(2);
     expect(new Set(record.routes.map((route) => route.connectionId)).size).toBe(2);
-    expect(record.profiles?.filter((profile) => profile._tag === "SshConnectionProfile").map((profile) => field === "identity file" ? profile.target.identityFile : profile.target.username).sort())
+    expect(record.profiles?.filter((profile) => profile._tag === "SshConnectionProfile").map((profile) => profile.target[field]).sort())
       .toEqual(expected);
   });
 });

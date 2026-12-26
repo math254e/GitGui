@@ -2,6 +2,7 @@
   import type { Snippet } from "svelte";
   import { isContextMenuOpen } from "$lib/contextMenu";
   import DetailsHoverCard from "./DetailsHoverCard.svelte";
+  import { isDecorationEvent, treeFileRow } from "./sidebar-tree";
 
   let { host, contextKey, getItem, children, excludeDecoration = false }: {
     host: HTMLElement | null;
@@ -25,8 +26,11 @@
     function enter(event: Event) {
       if (isContextMenuOpen()) return;
       const route = event.composedPath();
-      if (excludeDecoration && route.some((node) => node instanceof Element && node.getAttribute("data-item-section") === "decoration")) return;
-      const row = route.find((node): node is HTMLElement => node instanceof HTMLElement && node.dataset.type === "item" && node.dataset.itemType === "file");
+      if (excludeDecoration && isDecorationEvent(route)) {
+        dismiss();
+        return;
+      }
+      const row = treeFileRow(route);
       if (!row) { active = false; return; }
       path = row.dataset.itemPath ?? "";
       anchor = row;

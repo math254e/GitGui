@@ -53,10 +53,6 @@ describe.skipIf(!live)("live connection runtime", () => {
       );
 
       const program = Effect.gen(function* () {
-        const networkStatus = yield* SubscriptionRef.make<"online" | "offline">("online");
-        const wakeups = yield* SubscriptionRef.make<ConnectionWakeups.ConnectionWakeup>(
-          "application-active",
-        );
         const layer = connectionLayer.pipe(
           Layer.provide(
             Layer.mergeAll(
@@ -69,19 +65,11 @@ describe.skipIf(!live)("live connection runtime", () => {
                 removeCredential: () => Promise.resolve(),
               }),
               Socket.layerWebSocketConstructorGlobal,
-              Layer.succeed(
-                Connectivity.Connectivity,
-                Connectivity.Connectivity.of({
-                  status: SubscriptionRef.get(networkStatus),
-                  changes: SubscriptionRef.changes(networkStatus),
-                }),
-              ),
-              Layer.succeed(
-                ConnectionWakeups.ConnectionWakeups,
-                ConnectionWakeups.ConnectionWakeups.of({
-                  changes: SubscriptionRef.changes(wakeups).pipe(Stream.drop(1)),
-                }),
-              ),
+              Layer.succeed(Connectivity.Connectivity, {
+                status: Effect.succeed("online" as const),
+                changes: Stream.never,
+              }),
+              Layer.succeed(ConnectionWakeups.ConnectionWakeups, { changes: Stream.never }),
               Layer.succeed(
                 ClientCapabilities.ClientPresentation,
                 ClientCapabilities.ClientPresentation.of({
@@ -122,7 +110,6 @@ describe.skipIf(!live)("live connection runtime", () => {
 
         return yield* Effect.gen(function* () {
           const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
-          yield* registry.start;
           const environmentId = EnvironmentId.make(descriptor.environmentId);
           // The platform source registers the primary environment
           // asynchronously.

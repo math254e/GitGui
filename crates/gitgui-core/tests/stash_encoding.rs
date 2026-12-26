@@ -1,25 +1,27 @@
 //! Executable format proof, not selected-push/action implementations. All Git
 //! mutations below run inside fresh temporary repositories. Keep this fixture
 //! independent of protocol types and the future three stash operation modules.
-use std::{
-    fs,
-    io::Write,
-    process::{Command, Output, Stdio},
-};
-use tempfile::TempDir;
+use std::fs;
+
+#[path = "support/stash_git.rs"]
+mod stash_git;
+use stash_git::Repo;
 
 const ENCODING: &str = "gitgui-stash-encoding selected-unstaged-v1";
 
-struct Repo(TempDir);
-
 impl Repo {
-    fn new() -> Self {
+    fn empty() -> Self {
         let repo = Self(tempfile::tempdir().unwrap());
         repo.git(&["init", "-q"]);
         repo.git(&["config", "user.name", "Stash fixture"]);
         repo.git(&["config", "user.email", "stash@example.invalid"]);
         repo.git(&["config", "core.autocrlf", "false"]);
         repo.git(&["config", "commit.gpgsign", "false"]);
+        repo
+    }
+
+    fn new() -> Self {
+        let repo = Self::empty();
         repo.write("selected.txt", "A\n");
         repo.write("unrelated.txt", "original\n");
         repo.git(&["add", "--", "selected.txt", "unrelated.txt"]);
@@ -27,107 +29,16 @@ impl Repo {
         repo
     }
 
-    fn output(&self, args: &[&str], input: Option<&str>) -> Output {
-        let mut command = Command::new("git");
-        command
-            .current_dir(self.0.path())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", self.0.path().join("absent-config"))
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn().unwrap();
-        if let Some(input) = input {
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(input.as_bytes())
-                .unwrap();
-        }
-        // Close stdin before waiting, including commands with no input.
-        drop(child.stdin.take());
-        child.wait_with_output().unwrap()
-    }
-
-    fn git_input(&self, args: &[&str], input: Option<&str>) -> String {
-        let output = self.output(args, input);
-        assert!(
-            output.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout)
-            .unwrap()
-            .trim_end()
-            .to_string()
-    }
-
-    fn git(&self, args: &[&str]) -> String {
-        self.git_input(args, None)
-    }
-
-    fn write(&self, path: &str, content: &str) {
-        fs::write(self.0.path().join(path), content).unwrap();
-    }
-
-    fn commit(&self, tree: &str, parents: &[&str], header: Option<&str>, message: &str) -> String {
-        let mut raw = format!("tree {tree}\n");
-        for parent in parents {
-            raw.push_str(&format!("parent {parent}\n"));
-        }
-        raw.push_str("author Stash fixture <stash@example.invalid> 1700000000 +0000\n");
-        raw.push_str("committer Stash fixture <stash@example.invalid> 1700000000 +0000\n");
-        if let Some(header) = header {
-            raw.push_str(header);
-            raw.push('\n');
-        }
-        raw.push_str(&format!("\n{message}\n"));
-        self.git_input(
-            &["hash-object", "-w", "-t", "commit", "--stdin"],
-            Some(&raw),
-        )
-    }
-
-    // Construct trees with an isolated index: the repository's real index,
-    // including unrelated staged content, is never used as a snapshot tree.
-    fn tree_with(&self, base: &str, changes: &[(&str, Option<&str>)]) -> String {
-        let index = self.0.path().join(".git").join("fixture-index");
-        let run = |args: &[&str]| {
-            let output = Command::new("git")
-                .current_dir(self.0.path())
-                .env("GIT_INDEX_FILE", &index)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            String::from_utf8(output.stdout)
-                .unwrap()
-                .trim_end()
-                .to_string()
-        };
-        run(&["read-tree", base]);
-        for (path, contents) in changes {
-            if let Some(contents) = contents {
-                let blob = self.git_input(&["hash-object", "-w", "--stdin"], Some(contents));
-                run(&[
-                    "update-index",
-                    "--add",
-                    "--cacheinfo",
-                    "100644",
-                    &blob,
-                    path,
-                ]);
-            } else {
-                run(&["update-index", "--force-remove", "--", path]);
-            }
-        }
-        run(&["write-tree"])
+    fn restore_tracked_paths(&self) {
+        self.git(&[
+            "restore",
+            "--source=HEAD",
+            "--staged",
+            "--worktree",
+            "--",
+            "selected.txt",
+            "unrelated.txt",
+        ]);
     }
 
     fn assert_inverse(&self) {
@@ -162,14 +73,14 @@ fn save_inverse(repo: &Repo, untracked: bool) -> Saved {
     repo.write("selected.txt", "A\n");
     repo.write("unrelated.txt", "other worktree\n");
     let before_index = repo.git(&["write-tree"]);
-    let tree = repo.tree_with(&original, &[("selected.txt", Some("B\n"))]);
+    let tree = repo.tree(&original, &[("selected.txt", Some(("100644", "B\n")))]);
     let baseline = repo.commit(&tree, &[&original], None, "selected index baseline");
     let index = repo.commit(&tree, &[&baseline], None, "selected index");
-    let worktree = repo.tree_with(&baseline, &[("selected.txt", Some("A\n"))]);
+    let worktree = repo.tree(&baseline, &[("selected.txt", Some(("100644", "A\n")))]);
     let untracked_commit = if untracked {
         repo.write("new file.txt", "untracked\n");
-        let empty = repo.git_input(&["mktree"], Some(""));
-        let tree = repo.tree_with(&empty, &[("new file.txt", Some("untracked\n"))]);
+        let empty = repo.git_input(&["mktree"], Some(b""), None);
+        let tree = repo.tree(&empty, &[("new file.txt", Some(("100644", "untracked\n")))]);
         Some(repo.commit(&tree, &[], None, "selected untracked"))
     } else {
         None
@@ -282,15 +193,7 @@ fn original_head_branch_seeds_only_selected_baseline_then_restores_inverse() {
 fn native_branch_uses_synthetic_baseline_a_documented_divergence() {
     let repo = Repo::new();
     let saved = save_inverse(&repo, false);
-    repo.git(&[
-        "restore",
-        "--source=HEAD",
-        "--staged",
-        "--worktree",
-        "--",
-        "selected.txt",
-        "unrelated.txt",
-    ]);
+    repo.restore_tracked_paths();
     repo.git(&["stash", "branch", "native-base", "stash@{0}"]);
     assert_eq!(repo.git(&["rev-parse", "HEAD"]), saved.baseline);
     assert_ne!(saved.baseline, saved.original);
@@ -303,15 +206,7 @@ fn native_branch_uses_synthetic_baseline_a_documented_divergence() {
 fn native_apply_at_original_head_cannot_reconstruct_inverse_without_context() {
     let repo = Repo::new();
     let saved = save_inverse(&repo, false);
-    repo.git(&[
-        "restore",
-        "--source=HEAD",
-        "--staged",
-        "--worktree",
-        "--",
-        "selected.txt",
-        "unrelated.txt",
-    ]);
+    repo.restore_tracked_paths();
     repo.git(&["stash", "apply", "--index", &saved.stash]);
     // A->A is already applied according to Git; only branch baseline seeding
     // can restore index B/worktree A at original HEAD A.
@@ -328,7 +223,7 @@ fn staged_only_uses_ordinary_head_baseline_and_excludes_unrelated_index() {
     repo.write("unrelated.txt", "other staged\n");
     repo.git(&["add", "--", "selected.txt", "unrelated.txt"]);
     repo.write("selected.txt", "unstaged\n");
-    let selected = repo.tree_with(&original, &[("selected.txt", Some("B\n"))]);
+    let selected = repo.tree(&original, &[("selected.txt", Some(("100644", "B\n")))]);
     let index = repo.commit(&selected, &[&original], None, "selected staged index");
     let stash = repo.commit(
         &selected,
@@ -341,15 +236,7 @@ fn staged_only_uses_ordinary_head_baseline_and_excludes_unrelated_index() {
     assert!(!patch.contains("unstaged"));
     assert!(!patch.contains("unrelated.txt"));
     // No production staged cleanup is implemented by this format proof.
-    repo.git(&[
-        "restore",
-        "--source=HEAD",
-        "--staged",
-        "--worktree",
-        "--",
-        "selected.txt",
-        "unrelated.txt",
-    ]);
+    repo.restore_tracked_paths();
     repo.git(&["stash", "apply", "--index", &stash]);
     assert_eq!(repo.git(&["show", ":selected.txt"]), "B");
     assert!(repo.git(&["diff", "--name-only"]).is_empty());
@@ -387,7 +274,15 @@ fn external_stash_message_marker_does_not_change_native_parent_meaning() {
 fn fetching_only_stash_ref_preserves_baseline_and_original_head_without_sidecars() {
     let source = Repo::new();
     let saved = save_inverse(&source, true);
-    let destination = Repo::new();
+    let destination = Repo::empty();
+    assert_eq!(
+        destination.git_input(
+            &["cat-file", "--batch-check"],
+            Some(format!("{}\n", saved.original).as_bytes()),
+            None,
+        ),
+        format!("{} missing", saved.original)
+    );
     destination.git(&[
         "fetch",
         "--no-tags",
@@ -431,12 +326,14 @@ fn selected_untracked_after_staged_deletion_is_only_in_untracked_tree() {
     let original = repo.git(&["rev-parse", "HEAD"]);
     repo.git(&["update-index", "--force-remove", "--", "selected.txt"]);
     repo.write("selected.txt", "untracked replacement\n");
-    let tree = repo.tree_with(&original, &[("selected.txt", None)]);
+    let tree = repo.tree(&original, &[("selected.txt", None)]);
     let baseline = repo.commit(&tree, &[&original], None, "selected index baseline");
     let index = repo.commit(&tree, &[&baseline], None, "selected index");
-    let empty = repo.git_input(&["mktree"], Some(""));
-    let untracked_tree =
-        repo.tree_with(&empty, &[("selected.txt", Some("untracked replacement\n"))]);
+    let empty = repo.git_input(&["mktree"], Some(b""), None);
+    let untracked_tree = repo.tree(
+        &empty,
+        &[("selected.txt", Some(("100644", "untracked replacement\n")))],
+    );
     let untracked = repo.commit(&untracked_tree, &[], None, "selected untracked");
     let stash = repo.commit(
         &tree,

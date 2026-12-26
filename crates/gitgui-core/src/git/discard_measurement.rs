@@ -1,7 +1,7 @@
 //! Local measurement, using temporary repositories only. Counters cover
 //! application-launched Git processes and explicit fingerprint reads, not Git's IO.
 use super::{
-    command::{test_metrics, GitCommand},
+    command::{test_git_raw as git, test_metrics, test_repository},
     repository, working_tree,
 };
 use std::{fs, time::Instant};
@@ -10,20 +10,15 @@ use std::{fs, time::Instant};
 #[ignore = "local discard process/read and latency measurement"]
 fn measure_discard_pipeline() {
     for count in [1, 20] {
-        let repo = tempfile::tempdir().unwrap();
+        let repo = test_repository("Measurement", "measurement@example.com");
         let root = repo.path();
         let r = root.to_str().unwrap();
-        let git = |args: &[&str]| GitCommand::run(args, Some(root)).unwrap();
-        git(&["init", "-q", "-b", "main"]);
-        git(&["config", "user.name", "Measurement"]);
-        git(&["config", "user.email", "measurement@example.com"]);
-        git(&["config", "core.autocrlf", "false"]);
         let paths: Vec<String> = (0..count).map(|i| format!("file-{i}.txt")).collect();
         for path in &paths {
             fs::write(root.join(path), "base\n").unwrap();
         }
-        git(&["add", "."]);
-        git(&["commit", "-qm", "base"]);
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
         for sample in 0..3 {
             for path in &paths {
                 fs::write(root.join(path), "x".repeat(4096)).unwrap();

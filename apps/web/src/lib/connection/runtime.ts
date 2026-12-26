@@ -1,10 +1,13 @@
-import { isValidEnvironmentId } from "@gitgui/contracts/environment";
+import { EnvironmentId, isValidEnvironmentId } from "@gitgui/contracts/environment";
+import type { DesktopSshTarget } from "@gitgui/contracts/desktop";
 import { getContext, setContext } from "svelte";
 import {
   BearerConnectionProfile,
   BearerConnectionRegistration,
   BearerConnectionTarget,
   GitGuiClient,
+  AVAILABLE_CONNECTION_STATE,
+  protocolCompatibilityError,
   type ConnectionCatalogEntry,
   type ConnectionRegistration,
   type SupervisorConnectionState,
@@ -14,16 +17,13 @@ import { ConnectionCredentialStore } from "@gitgui/client-runtime/connection/cre
 import * as EnvironmentSupervisor from "@gitgui/client-runtime/connection/supervisor";
 import { ConnectionWakeups, shouldResubscribeAfterWakeup } from "@gitgui/client-runtime/connection/wakeups";
 import { ConnectionOnboarding } from "@gitgui/client-runtime/connection/onboarding";
-import { fetchRemoteEnvironmentDescriptor } from "@gitgui/client-runtime/environment/descriptor";
 import { defaultEnvironmentName, environmentName } from "@gitgui/client-runtime/environment/names";
-import { mapRemoteEnvironmentError } from "@gitgui/client-runtime/connection/errors";
 import type { RpcSession } from "@gitgui/client-runtime/rpc/session";
 import { request as environmentRequest } from "@gitgui/client-runtime/rpc";
 import type { GitGuiRpcMethod, GitGuiRpcMethods } from "@gitgui/client-runtime/rpc";
 import { groupRepositoryCatalogs, type RepositoryGroup, type ScopedRepositorySummary } from "@gitgui/client-runtime/workspace";
 import type { RepositorySummary } from "@gitgui/contracts";
 import { ConnectionBlockedError } from "@gitgui/client-runtime/connection/model";
-import { EnvironmentId, type EnvironmentDescriptor } from "@gitgui/contracts/environment";
 import { ClientWorkspace, LocalStorageWorkspaceMetadataAdapter, type ClientWorkspaceState } from "../client-runtime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -38,12 +38,13 @@ import { EnvironmentWorkspaceRemovalJournal } from "../client-runtime/applicatio
 import {
   BrowserPrimaryHintOwner,
   authorizeConnectionCredential,
-  discoverSshHosts,
+  fetchDescriptor,
   readDesktopBridge,
   readEnvironmentNames,
   writeEnvironmentName,
   primaryConnectionRegistration,
   readSelectedEnvironmentId,
+  toWebSocketBaseUrl,
   validateDirectEndpoint,
   webConnectionLayer,
   writeSelectedEnvironmentId,
@@ -110,22 +111,10 @@ export interface WebApplicationRuntimeState {
   sshCleanupNotice?: string;
 }
 
-const emptyConnection: SupervisorConnectionState = {
-  desired: false,
-  network: "unknown",
-  phase: "available",
-  stage: null,
-  attempt: 0,
-  generation: 0,
-  lastFailure: null,
-  retryAt: null,
-};
-
 /**
  * The Svelte adapter over the Effect connection runtime.
  *
- * The runtime owns the sockets, the retries, and the environment registry. This
- * class only projects that state into the shape the Svelte components read.
+ * The shared runtime owns the sockets, retries, and environment registry.
  */
 export class WebApplicationRuntime {
   readonly isDesktop: boolean;
@@ -135,11 +124,9 @@ export class WebApplicationRuntime {
     Layer.Success<WebConnectionLayer>,
     Layer.Error<WebConnectionLayer>
   >;
-  private stateValue: WebApplicationRuntimeState = {
+  private stateValue: Omit<WebApplicationRuntimeState, "environmentWorkspaces" | "repositoryGroups"> = {
     registry: { entries: [] },
     catalogs: {},
-    environmentWorkspaces: {},
-    repositoryGroups: [],
     connection: null,
     client: null,
     workspace: null,
@@ -156,11 +143,11 @@ export class WebApplicationRuntime {
   private readonly catalogSessions = new Map<string, RpcSession>();
   private readonly catalogRequests = new Map<string, AbortController>();
   private readonly catalogRefreshes = new Map<string, { session: RpcSession; promise: Promise<void> }>();
-  private catalogWakeupWatcher?: Fiber.Fiber<void, unknown>;
-  private selectedEnvironmentId: string | null = null;
   private started = false;
   private startupError = "";
-  private readonly workspaceSummaryVersions = new Map<string, Map<string, string>>();
+  private selectionError = "";
+  private summaryRevision = 0;
+  private readonly workspaceSummaryVersions = new Map<string, Map<string, { content: string; revision: number }>>();
   private environmentNames: Readonly<Record<string, string>> = {};
 
   constructor(options?: WebConnectionOptions, private readonly workspaceOptions: WebWorkspaceOptions = {}) {
@@ -185,6 +172,10 @@ export class WebApplicationRuntime {
     return this.snapshot();
   }
 
+  private get selectedEnvironmentId(): string | null {
+    return this.stateValue.registry.selectedEnvironmentId ?? null;
+  }
+
   get tabOwnership(): "legacy" | "external" {
     return this.workspaceOptions.tabOwnership ?? "legacy";
   }
@@ -203,19 +194,13 @@ export class WebApplicationRuntime {
     if (this.started) return;
     this.started = true;
     this.startupError = "";
-    const selected = await readSelectedEnvironmentId(this.options);
-    if (selected !== undefined) {
-      this.selectedEnvironmentId = selected;
-      this.stateValue.registry = { ...this.stateValue.registry, selectedEnvironmentId: selected };
-    }
     try {
+      const selected = readSelectedEnvironmentId(this.options);
+      if (selected !== undefined) {
+        this.stateValue.registry = { ...this.stateValue.registry, selectedEnvironmentId: selected };
+      }
       this.environmentNames = await readEnvironmentNames(this.options);
-      await this.runtime.runPromise(
-        Effect.gen(function* () {
-          const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
-          yield* registry.start;
-        }),
-      );
+      await this.runtime.context();
       const journal = new EnvironmentWorkspaceRemovalJournal(this.options.storage);
       // Hydrated memory is not a commit record. Recovery resolves each intent
       // against durable targets under the same lease as registration and removal.
@@ -227,7 +212,7 @@ export class WebApplicationRuntime {
       return;
     }
     const runtime = this;
-    this.catalogWakeupWatcher = this.runtime.runFork(Effect.gen(function* () {
+    this.runtime.runFork(Effect.gen(function* () {
       const wakeups = yield* ConnectionWakeups;
       yield* wakeups.changes.pipe(
         Stream.filter(shouldResubscribeAfterWakeup),
@@ -251,16 +236,11 @@ export class WebApplicationRuntime {
         );
       }),
     );
-    this.applySelection();
   }
 
   async stop(): Promise<void> {
     this.started = false;
-    if (this.catalogWakeupWatcher) await Effect.runPromise(Fiber.interrupt(this.catalogWakeupWatcher));
-    this.catalogWakeupWatcher = undefined;
-    for (const watcher of this.environmentWatchers.values()) Effect.runFork(Fiber.interrupt(watcher));
     this.environmentWatchers.clear();
-    for (const watcher of this.catalogWatchers.values()) Effect.runFork(Fiber.interrupt(watcher));
     this.catalogWatchers.clear();
     this.catalogSessions.clear();
     for (const request of this.catalogRequests.values()) request.abort();
@@ -275,23 +255,14 @@ export class WebApplicationRuntime {
     this.notify();
   }
 
-  /** The registry the settings view uses to retry one environment. */
-  readonly registry = {
-    retry: (environmentId: string): Promise<void> => this.retry(environmentId),
-  };
-
   async retry(environmentId: string): Promise<void> {
-    await this.runtime
-      .runPromise(
-        Effect.gen(function* () {
-          const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
-          const id = EnvironmentId.make(environmentId);
-          const entry = (yield* SubscriptionRef.get(registry.entries)).get(id);
-          if (entry?.enabled === false) yield* registry.setEnabled(id, true);
-          else yield* registry.retryNow(id);
-        }),
-      )
-      .catch(() => undefined);
+    await this.runtime.runPromise(Effect.gen(function* () {
+      const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+      const id = EnvironmentId.make(environmentId);
+      const entry = (yield* SubscriptionRef.get(registry.entries)).get(id);
+      if (entry?.enabled === false) yield* registry.setEnabled(id, true);
+      else yield* registry.retryNow(id);
+    }));
   }
 
   /** Capture the environment and payload at invocation; resolve its current session once.
@@ -328,14 +299,17 @@ export class WebApplicationRuntime {
   }
 
   selectEnvironment(environmentId: string): void {
-    this.selectedEnvironmentId = environmentId;
     this.stateValue.registry = {
       ...this.stateValue.registry,
       selectedEnvironmentId: environmentId,
     };
+    try {
+      writeSelectedEnvironmentId(this.options, environmentId);
+      this.selectionError = "";
+    } catch {
+      this.selectionError = "The selected environment could not be saved. Reopening GitGui may restore the previous selection.";
+    }
     this.notify();
-    void writeSelectedEnvironmentId(this.options, environmentId);
-    this.applySelection();
   }
 
   async removeEnvironment(environmentId: string): Promise<void> {
@@ -352,12 +326,10 @@ export class WebApplicationRuntime {
         yield* registry.remove(EnvironmentId.make(environmentId));
       }));
       this.forgetEnvironmentName(environmentId);
-      this.recordWorkspaceRemoval(environmentId);
-    } catch (error) {
+    } finally {
       // Persistence can reject after deleting the catalog record. Preserve the
       // intent even if the registry still has its old in-memory entry.
       this.recordWorkspaceRemoval(environmentId);
-      throw error;
     }
   }
 
@@ -398,14 +370,16 @@ export class WebApplicationRuntime {
   }
 
   async discoverSshHosts() {
-    return await discoverSshHosts(this.options.desktop);
+    return (await this.options.desktop?.discoverSshHosts()) ?? [];
   }
 
   /** Adds a saved environment that speaks the GitGui protocol over HTTP. */
   async addDirect(httpUrl: string, credential?: { readonly kind: string; readonly token: string }, name?: string): Promise<string> {
     const chosenName = name?.trim() ? environmentName(name) : undefined;
     validateDirectEndpoint(httpUrl, this.isDesktop);
-    const descriptor = await this.fetchDescriptor(httpUrl);
+    const descriptor = await this.runtime.runPromise(fetchDescriptor(httpUrl));
+    const incompatible = protocolCompatibilityError(descriptor);
+    if (incompatible) throw incompatible;
     const environmentId = descriptor.environmentId;
     const primary = await this.runtime.runPromise(Effect.gen(function* () {
       const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
@@ -413,11 +387,7 @@ export class WebApplicationRuntime {
       const target = entries.get(environmentId)?.target;
       return target?._tag === "PrimaryConnectionTarget" ? target : undefined;
     }));
-    const normalizedEndpoint = (value: string) => {
-      const url = new URL(value);
-      return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
-    };
-    if (primary && (this.isDesktop || normalizedEndpoint(httpUrl) !== normalizedEndpoint(primary.httpBaseUrl))) {
+    if (primary && (this.isDesktop || new URL(httpUrl).origin !== new URL(primary.httpBaseUrl).origin)) {
       throw new Error("Use the primary environment's configured address to authenticate.");
     }
     const label = chosenName ?? defaultEnvironmentName(descriptor.label, new URL(httpUrl).hostname);
@@ -439,8 +409,7 @@ export class WebApplicationRuntime {
           yield* supervisor.connect;
         }));
       }));
-      if (chosenName !== undefined) await this.saveConfiguredName(environmentId, chosenName);
-      return environmentId;
+      return this.saveConfiguredName(environmentId, chosenName);
     }
     const connectionId = `bearer:${crypto.randomUUID()}`;
     const registration = new BearerConnectionRegistration({
@@ -459,21 +428,12 @@ export class WebApplicationRuntime {
       credential: bearerCredential,
     });
     await this.register(registration);
-    if (chosenName !== undefined) await this.saveConfiguredName(descriptor.environmentId, chosenName);
-    return descriptor.environmentId;
+    return this.saveConfiguredName(environmentId, chosenName);
   }
 
   /** Adds a saved environment that the desktop shell reaches over SSH. */
   async addSsh(
-    target: {
-      readonly kind: "ssh";
-      readonly host: string;
-      readonly user?: string;
-      readonly port?: number;
-      readonly identityFile?: string;
-      readonly remoteDataDirectory?: string;
-      readonly expectedEnvironmentId?: string;
-    },
+    target: Readonly<DesktopSshTarget> & { readonly expectedEnvironmentId?: string },
     credential?: { readonly kind: string; readonly token: string },
     signal?: AbortSignal,
     name?: string,
@@ -500,8 +460,7 @@ export class WebApplicationRuntime {
       }, ...(chosenName === undefined ? {} : { label: chosenName }), ...(credential === undefined ? {} : { credential }),
       ...(target.expectedEnvironmentId === undefined ? {} : { expectedEnvironmentId: EnvironmentId.make(target.expectedEnvironmentId) }) }),
     ), signal === undefined ? undefined : { signal });
-    if (chosenName !== undefined) await this.saveConfiguredName(id, chosenName);
-    return id;
+    return this.saveConfiguredName(id, chosenName);
   }
 
   /** Naming changes presentation only, including while offline or blocked. */
@@ -520,9 +479,12 @@ export class WebApplicationRuntime {
     this.environmentNames = Object.fromEntries(Object.entries(this.environmentNames).filter(([id]) => id !== environmentId));
   }
 
-  private async saveConfiguredName(environmentId: string, name: string): Promise<void> {
-    try { await this.renameEnvironment(environmentId, name); }
-    catch { throw new Error("The environment connected, but its name could not be saved. Edit its name in Environments to try again."); }
+  private async saveConfiguredName(environmentId: string, name?: string): Promise<string> {
+    if (name !== undefined) {
+      try { await this.renameEnvironment(environmentId, name); }
+      catch { throw new Error("The environment connected, but its name could not be saved. Edit its name in Environments to try again."); }
+    }
+    return environmentId;
   }
 
   private async register(registration: ConnectionRegistration): Promise<void> {
@@ -535,11 +497,6 @@ export class WebApplicationRuntime {
     );
   }
 
-  private async fetchDescriptor(httpUrl: string): Promise<EnvironmentDescriptor> {
-    return await this.runtime.runPromise(fetchRemoteEnvironmentDescriptor({ httpBaseUrl: httpUrl })
-      .pipe(Effect.mapError(mapRemoteEnvironmentError)));
-  }
-
   private applyEntries(entries: ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>): void {
     if (!this.started) return;
     const views: EnvironmentEntryView[] = [...entries.values()].map((entry) => ({
@@ -549,20 +506,18 @@ export class WebApplicationRuntime {
           ? this.environmentNames[entry.target.environmentId]! : connectionDisplayName(entry),
         target: { kind: entry.target._tag === "PrimaryConnectionTarget" ? "primary" : entry.target._tag === "BearerConnectionTarget" ? "bearer" : "ssh" },
       },
-      connection: this.connectionStates.get(entry.target.environmentId) ?? emptyConnection,
+      connection: this.connectionStates.get(entry.target.environmentId) ?? AVAILABLE_CONNECTION_STATE,
     }));
-    this.stateValue.registry = {
-      ...this.stateValue.registry,
-      entries: views,
-    };
-    if (this.selectedEnvironmentId !== null && this.workspaces.has(this.selectedEnvironmentId) &&
-        !views.some((entry) => entry.registration.environmentId === this.selectedEnvironmentId)) {
-      this.selectedEnvironmentId = null;
-      this.stateValue.registry = { entries: views };
+    // A saved primary can arrive late. Only discard a selection we saw disappear.
+    let selected = this.selectedEnvironmentId;
+    if (selected !== null && this.workspaces.has(selected) && !entries.has(EnvironmentId.make(selected))) {
+      selected = null;
+      this.selectionError = "";
     }
+    const selectedEnvironmentId = selected ?? views[0]?.registration.environmentId;
+    this.stateValue.registry = { entries: views, ...(selectedEnvironmentId === undefined ? {} : { selectedEnvironmentId }) };
     this.watchEnvironments(views);
     this.notify();
-    this.applySelection();
   }
 
   /**
@@ -613,10 +568,7 @@ export class WebApplicationRuntime {
         this.runtime.runFork(
           Effect.gen(function* () {
             const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
-            yield* registry.followStream(id, Stream.unwrap(Effect.map(
-              EnvironmentSupervisor.EnvironmentSupervisor,
-              (supervisor) => SubscriptionRef.changes(supervisor.state),
-            ))).pipe(Stream.runForEach((state) =>
+            yield* registry.stateChanges(id).pipe(Stream.runForEach((state) =>
               Effect.sync(() => runtime.onEnvironmentState(environmentId, state)),
             ));
           }).pipe(Effect.catch(() => Effect.void)),
@@ -644,7 +596,7 @@ export class WebApplicationRuntime {
       this.catalogRequests.get(environmentId)?.abort();
       this.catalogRequests.delete(environmentId);
       this.catalogRefreshes.delete(environmentId);
-      const previous = this.stateValue.catalogs[environmentId];
+      const previous = this.catalogFor(environmentId);
       if (previous) this.setCatalog(environmentId, {
         ...previous, status: previous.hasSnapshot ? "stale" : "empty",
       });
@@ -670,47 +622,52 @@ export class WebApplicationRuntime {
 
   /** Reads one catalog through that environment's current supervisor session. */
   private async readEnvironmentCatalog(environmentId: string): Promise<void> {
-    if (!this.started || !this.catalogSessions.has(environmentId)) return;
     this.catalogRequests.get(environmentId)?.abort();
     const requestToken = new AbortController();
     this.catalogRequests.set(environmentId, requestToken);
-    const previous = this.stateValue.catalogs[environmentId];
-    const summaryVersions = new Map(this.workspaceSummaryVersions.get(environmentId));
+    const previous = this.catalogFor(environmentId);
+    const revision = this.summaryRevision;
     this.setCatalog(environmentId, {
       repositories: previous?.repositories ?? [], status: "syncing", hasSnapshot: previous?.hasSnapshot ?? false, error: null,
     });
     try {
-      const result = await this.runtime.runPromise(Effect.gen(function* () {
-        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
-        return yield* registry.run(EnvironmentId.make(environmentId), environmentRequest("repositories.list", {}));
-      }), { signal: requestToken.signal });
+      const result = await this.requestEnvironment(environmentId, "repositories.list", {}, requestToken.signal);
       if (this.catalogRequests.get(environmentId) !== requestToken) return;
       // A watcher refresh may finish while this catalog request is in flight.
-      // Preserve only those newer live summaries, not an arbitrary old snapshot.
+      // The summary may even have changed back to its original content.
       const changed = new Map<string, RepositorySummary>();
       const currentVersions = this.workspaceSummaryVersions.get(environmentId);
       const repositoriesState = this.workspaces.get(environmentId)?.state.workspaceState.repositories ?? {};
       for (const { repository, snapshot } of Object.values(repositoriesState)) {
-        if (snapshot && currentVersions?.get(repository.id) !== summaryVersions.get(repository.id)) changed.set(repository.id, repository);
+        if (snapshot && (currentVersions?.get(repository.id)?.revision ?? 0) > revision) changed.set(repository.id, repository);
       }
-      const repositories = result.repositories.map((repository) => {
-        const newer = changed.get(repository.id);
-        changed.delete(repository.id);
-        return newer ?? repository;
-      });
-      repositories.push(...changed.values());
-      new RepositoryCatalogCache(this.options.storage).save(environmentId, repositories);
+      const repositories = this.mergeSummaries(environmentId, result.repositories, changed);
       this.setCatalog(environmentId, { repositories, status: "live", hasSnapshot: true, error: null });
     } catch (error) {
       if (this.catalogRequests.get(environmentId) !== requestToken) return;
-      const latest = this.stateValue.catalogs[environmentId] ?? previous;
+      const latest = this.stateValue.catalogs[environmentId]!;
       this.setCatalog(environmentId, {
-        repositories: latest?.repositories ?? [], status: latest?.hasSnapshot ? "stale" : "empty",
-        hasSnapshot: latest?.hasSnapshot ?? false, error: formatError(error),
+        ...latest, status: latest.hasSnapshot ? "stale" : "empty", error: formatError(error),
       });
     } finally {
       if (this.catalogRequests.get(environmentId) === requestToken) this.catalogRequests.delete(environmentId);
     }
+  }
+
+  private catalogFor(environmentId: string): EnvironmentRepositoryCatalogView | undefined {
+    const catalogs = this.stateValue.catalogs;
+    return Object.hasOwn(catalogs, environmentId) ? catalogs[environmentId] : undefined;
+  }
+
+  private mergeSummaries(environmentId: string, base: readonly RepositorySummary[], changed: Map<string, RepositorySummary>) {
+    const repositories = base.map((repository) => {
+      const updated = changed.get(repository.id);
+      changed.delete(repository.id);
+      return updated ?? repository;
+    });
+    repositories.push(...changed.values());
+    new RepositoryCatalogCache(this.options.storage).save(environmentId, repositories);
+    return repositories;
   }
 
   private setCatalog(environmentId: string, catalog: EnvironmentRepositoryCatalogView): void {
@@ -721,26 +678,23 @@ export class WebApplicationRuntime {
   /** Live repository refreshes own identity changes; grouping must not wait for reconnect. */
   private onWorkspaceChange(environmentId: string): void {
     const workspace = this.workspaces.get(environmentId);
-    const catalog = this.stateValue.catalogs[environmentId];
+    const catalog = this.catalogFor(environmentId);
     if (workspace && catalog) {
-      const versions = this.workspaceSummaryVersions.get(environmentId) ?? new Map<string, string>();
-      this.workspaceSummaryVersions.set(environmentId, versions);
+      let versions = this.workspaceSummaryVersions.get(environmentId);
+      if (!versions) {
+        versions = new Map();
+        this.workspaceSummaryVersions.set(environmentId, versions);
+      }
       const changed = new Map<string, RepositorySummary>();
       for (const { repository, snapshot } of Object.values(workspace.state.workspaceState.repositories)) {
         if (!snapshot) continue;
-        const version = JSON.stringify(repository);
-        if (versions.get(repository.id) === version) continue;
-        versions.set(repository.id, version);
+        const content = JSON.stringify(repository);
+        if (versions.get(repository.id)?.content === content) continue;
+        versions.set(repository.id, { content, revision: ++this.summaryRevision });
         changed.set(repository.id, repository);
       }
       if (changed.size) {
-        const repositories = catalog.repositories.map((repository) => {
-          const updated = changed.get(repository.id);
-          changed.delete(repository.id);
-          return updated ?? repository;
-        });
-        repositories.push(...changed.values());
-        new RepositoryCatalogCache(this.options.storage).save(environmentId, repositories);
+        const repositories = this.mergeSummaries(environmentId, catalog.repositories, changed);
         this.stateValue.catalogs = { ...this.stateValue.catalogs, [environmentId]: { ...catalog, repositories } };
       }
     }
@@ -759,33 +713,16 @@ export class WebApplicationRuntime {
     this.notify();
   }
 
-  private applySelection(): void {
-    const entries = this.stateValue.registry.entries;
-    if (this.selectedEnvironmentId === null) {
-      const first = entries[0];
-      if (first === undefined) return;
-      this.selectedEnvironmentId = first.registration.environmentId;
-      this.stateValue.registry = {
-        ...this.stateValue.registry,
-        selectedEnvironmentId: first.registration.environmentId,
-      };
-      this.notify();
-    }
-    if (this.selectedEnvironmentId === null ||
-        !entries.some((entry) => entry.registration.environmentId === this.selectedEnvironmentId)) return;
-    this.notify();
-  }
-
   /** Legacy selected fields are projections of the stable environment services. */
   private projectSelection(): void {
     const id = this.selectedEnvironmentId;
     const view = id === null ? undefined : this.workspaces.get(id)?.state;
-    this.stateValue.connection = !this.started || id === null ? null : this.connectionStates.get(id) ?? emptyConnection;
+    this.stateValue.connection = !this.started || id === null ? null : this.connectionStates.get(id) ?? AVAILABLE_CONNECTION_STATE;
     this.stateValue.client = view?.ready ? view.client : null;
     this.stateValue.workspace = view?.ready ? view.workspace : null;
     this.stateValue.workspaceState = view?.ready ? view.workspaceState : null;
     this.stateValue.loading = this.started && !this.startupError && (!view || view.loading || this.stateValue.connection?.phase !== "connected");
-    this.stateValue.error = this.startupError || view?.error || this.stateValue.connection?.lastFailure?.detail || "";
+    this.stateValue.error = this.startupError || this.selectionError || view?.error || this.stateValue.connection?.lastFailure?.detail || "";
   }
 
   private snapshot(): WebApplicationRuntimeState {
@@ -807,15 +744,6 @@ export class WebApplicationRuntime {
     for (const listener of this.listeners) listener(state);
   }
 }
-
-const toWebSocketBaseUrl = (httpUrl: string): string => {
-  const url = new URL(httpUrl);
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  url.pathname = "/";
-  url.search = "";
-  url.hash = "";
-  return url.toString();
-};
 
 export function provideWebApplicationRuntime(options?: WebConnectionOptions, workspaceOptions?: WebWorkspaceOptions): WebApplicationRuntime {
   const runtime = new WebApplicationRuntime(options, workspaceOptions);

@@ -9,7 +9,7 @@
         {
           "target": "packages/ssh/src/config.ts",
           "mode": "adapted",
-          "sha256": "0aec404d0dce5b662b45c33b707f9321d1b33eed798e7b12e139de3fb7838cb5",
+          "sha256": "41a60d31fd870cb9b50504bb9f8c8c5f5d15f79f53e8789af46119a94615216e",
           "tests": [
             "packages/ssh/src/primitives.test.ts"
           ]
@@ -27,7 +27,7 @@
         {
           "target": "packages/ssh/src/command.ts",
           "mode": "adapted",
-          "sha256": "6d46f6aacb4ade19e2263aed4a58abea98ef42aeb2c71dd363c280473eb276f3",
+          "sha256": "2c68276f179d07a17e3985c9f7fd94bcb59b2794cd534163f07245fb0f1ebaba",
           "tests": [
             "packages/ssh/src/primitives.test.ts",
             "packages/ssh/src/index.test.ts"
@@ -46,7 +46,7 @@
         {
           "target": "packages/ssh/src/auth.ts",
           "mode": "adapted",
-          "sha256": "0c938027c0e4b4d03f2f3bb705cc71f174779a5502702c3e5a0853b9008b07ab",
+          "sha256": "23a12785c8506fb77440d5db03c33d6f9e03227648850d869b1922d3576b01fc",
           "tests": [
             "packages/ssh/src/primitives.test.ts"
           ]
@@ -78,7 +78,7 @@
         {
           "target": "packages/ssh/src/tunnel.ts",
           "mode": "adapted",
-          "sha256": "2013e22f2d871aa560ee762670e46e48a0229f786f9f116bfb5bca21d54034ac",
+          "sha256": "2a338c52c1715054b2fdff52ff645fc42998604238b7c4c26e2899b259f38748",
           "tests": [
             "packages/ssh/src/manager-lifecycle.test.ts"
           ]
@@ -131,7 +131,7 @@
         {
           "target": "apps/desktop/src/ssh/DesktopSshPasswordPrompts.ts",
           "mode": "adapted",
-          "sha256": "f6aaba91a10a78f8486a1d15f30cd1cffc7185a25f1873b050643e90ca8320f7",
+          "sha256": "9de8004bfad959812872c33a6bf0fe418d1e941b8a48257915affa48c32d7fb1",
           "tests": [
             "apps/desktop/src/ssh/DesktopSshPasswordPrompts.test.ts"
           ]
@@ -163,7 +163,7 @@
         {
           "target": "packages/client-runtime/src/connection/onboarding.ts",
           "mode": "adapted",
-          "sha256": "bf6f5a091ad01a5accedb15bfedb1cfd1cf200472ea57c2cdd19f8d7ca0be3e0",
+          "sha256": "26e50df593e82073a2158dd57f1f456e4b7422807f826c43d257a7b0544937b8",
           "tests": [
             "packages/client-runtime/src/connection/onboarding.test.ts"
           ]

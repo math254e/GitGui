@@ -10,8 +10,6 @@
   }
 
   * {
-    @apply box-border;
-
     /* Keep native overflow surfaces aligned with T3's themed scroll areas. */
     scrollbar-color: var(--app-scrollbar-thumb, var(--app-theme-terminal-scrollbar))
       transparent;
@@ -95,8 +93,6 @@
     flex-shrink: 0;
     align-items: center;
     gap: 4px;
-    margin-bottom: 0;
-    margin-inline: 0;
     padding: 8px 6px;
     border-radius: 0;
     color: var(--app-theme-sidebar-muted-foreground);

@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
-  import { GitBranch, Info } from "@lucide/svelte";
+  import { onMount } from "svelte";
+  import { Info } from "@lucide/svelte";
   import {
     useWebApplicationRuntime,
     type WebApplicationRuntimeState,
@@ -12,7 +12,8 @@
 
   let runtimeState = $state<WebApplicationRuntimeState>(applicationRuntime.state);
   let connectionNotice = $state("");
-  let connectionBusy = $state(false);
+  let pendingAction = $state<"retry" | "direct" | "ssh" | "remove" | "rename" | null>(null);
+  const connectionBusy = $derived(pendingAction !== null);
   let directUrl = $state("");
   let directName = $state("");
   let directToken = $state("");
@@ -28,10 +29,8 @@
   let sshExpectedEnvironmentId = $state("");
   let sshToken = $state("");
   let discoveredSshHosts = $state<DesktopSshHost[]>([]);
-  let gitExecutable = $state("git");
-  let autoFetch = $state(true);
-  let unsubscribeRuntime: (() => void) | undefined;
-  let sshAcquisition = $state<AbortController | null>(null);
+  // Teardown must see a controller created in the same tick, before Svelte flushes.
+  let sshAcquisition: AbortController | null = null;
 
   function connectionTypeLabel(kind: string) {
     if (kind === "primary") return applicationRuntime.isDesktop ? "This computer" : "Connected server";
@@ -39,14 +38,25 @@
   }
 
   onMount(() => {
-    unsubscribeRuntime = applicationRuntime.subscribe((state) => (runtimeState = state));
+    const unsubscribe = applicationRuntime.subscribe((state) => (runtimeState = state));
     if (applicationRuntime.isDesktop) void loadSshHosts();
+    return () => {
+      sshAcquisition?.abort();
+      unsubscribe();
+    };
   });
 
-  onDestroy(() => {
-    sshAcquisition?.abort();
-    unsubscribeRuntime?.();
-  });
+  async function retryEnvironment(environmentId: string) {
+    pendingAction = "retry";
+    connectionNotice = "";
+    try {
+      await applicationRuntime.retry(environmentId);
+    } catch (error) {
+      connectionNotice = error instanceof Error ? error.message : "The connection could not be retried.";
+    } finally {
+      pendingAction = null;
+    }
+  }
 
   async function addDirectEnvironment() {
     const endpoint = directUrl.trim();
@@ -54,7 +64,7 @@
       connectionNotice = "Enter the server's HTTP or HTTPS address.";
       return;
     }
-    connectionBusy = true;
+    pendingAction = "direct";
     connectionNotice = "Connecting and verifying the environment…";
     try {
       await applicationRuntime.addDirect(
@@ -71,7 +81,7 @@
     } catch (error) {
       connectionNotice = error instanceof Error ? error.message : "The environment could not be connected.";
     } finally {
-      connectionBusy = false;
+      pendingAction = null;
     }
   }
 
@@ -81,7 +91,7 @@
       return;
     }
     const parsedPort = sshPort.trim() ? Number(sshPort) : undefined;
-    connectionBusy = true;
+    pendingAction = "ssh";
     connectionNotice = "Preparing the SSH environment…";
     const acquisition = new AbortController();
     sshAcquisition = acquisition;
@@ -105,7 +115,7 @@
     } catch (error) {
       connectionNotice = acquisition.signal.aborted ? "SSH connection cancelled." : error instanceof Error ? error.message : "The SSH environment could not be connected.";
     } finally {
-      connectionBusy = false;
+      pendingAction = null;
       if (sshAcquisition === acquisition) sshAcquisition = null;
     }
   }
@@ -129,19 +139,19 @@
 
   async function removeEnvironment(environmentId: string, displayName: string) {
     if (!window.confirm(`Remove ${displayName} and its saved credentials from this client?`)) return;
-    connectionBusy = true;
+    pendingAction = "remove";
     try {
       await applicationRuntime.removeEnvironment(environmentId);
       connectionNotice = `${displayName} removed.`;
     } catch (error) {
       connectionNotice = error instanceof Error ? error.message : "The environment could not be removed.";
     } finally {
-      connectionBusy = false;
+      pendingAction = null;
     }
   }
 
   async function saveEnvironmentName(environmentId: string) {
-    connectionBusy = true;
+    pendingAction = "rename";
     try {
       await applicationRuntime.renameEnvironment(environmentId, editedName);
       editingEnvironmentId = null;
@@ -149,24 +159,17 @@
     } catch (error) {
       connectionNotice = error instanceof Error ? error.message : "The name could not be saved.";
     } finally {
-      connectionBusy = false;
+      pendingAction = null;
     }
   }
 </script>
 
             <div class="divide-y divide-[var(--app-theme-border-subtle)]">
               <section class="py-7" aria-labelledby="connections-git">
-                <div class="mb-5">
-                  <h3 id="connections-git" class="text-base font-semibold text-[var(--app-theme-text)]">Git installation</h3>
-                  <p class="mt-1 text-sm text-[var(--app-theme-text-subtle)]">GitGui uses the system Git executable for repository operations.</p>
-                </div>
-                <label class="block max-w-[560px]" for="git-executable">
-                  <span class="mb-2 block text-xs font-medium text-[var(--app-theme-text-subtle)]">Executable path</span>
-                  <div class="flex gap-2">
-                    <input id="git-executable" bind:value={gitExecutable} class="h-9 min-w-0 flex-1 rounded-md border border-[var(--app-theme-border)] bg-[var(--app-theme-surface)] px-3 text-sm text-[var(--app-theme-text-secondary)] outline-none transition focus:border-[var(--app-theme-focus)] focus:ring-2 focus:ring-[var(--app-theme-focus-ring)]" />
-                    <button type="button" class="inline-flex h-9 items-center gap-2 rounded-sm border border-[var(--app-theme-border)] bg-[var(--app-theme-surface-raised)] px-3 text-sm font-semibold text-[var(--app-theme-text-muted)] transition hover:bg-[var(--app-theme-control-hover)]">Detect</button>
-                  </div>
-                </label>
+                <h3 id="connections-git" class="text-base font-semibold text-[var(--app-theme-text)]">Git installation</h3>
+                <p class="mt-1 text-sm text-[var(--app-theme-text-subtle)]">
+                  Each GitGui server runs <code>git</code> from its own <code>PATH</code>. For remote repositories, install Git on the remote host.
+                </p>
               </section>
 
               <section class="py-7" aria-labelledby="connections-environments">
@@ -215,13 +218,8 @@
                       </div>
                       <div class="flex flex-wrap items-center gap-2">
                         <button type="button" disabled={connectionBusy} onclick={() => { editingEnvironmentId = entry.registration.environmentId; editedName = entry.registration.displayName; }} aria-label={`Rename ${entry.registration.displayName}`} class="inline-flex h-8 items-center rounded-md border border-[var(--app-theme-border)] px-3 text-xs font-semibold text-[var(--app-theme-text-muted)] disabled:opacity-50">Rename</button>
-                        {#if applicationRuntime.tabOwnership !== "external" && runtimeState.registry.selectedEnvironmentId !== entry.registration.environmentId}
-                          <button type="button" disabled={connectionBusy} onclick={() => applicationRuntime.selectEnvironment(entry.registration.environmentId)} class="inline-flex h-8 items-center rounded-md border border-[var(--app-theme-border)] bg-[var(--app-theme-surface-raised)] px-3 text-xs font-semibold text-[var(--app-theme-text-muted)] disabled:opacity-50">Use</button>
-                        {:else if applicationRuntime.tabOwnership !== "external"}
-                          <span class="px-2 text-xs font-semibold text-[var(--app-theme-accent)]">Active</span>
-                        {/if}
                         {#if entry.connection.phase === "blocked" || entry.connection.phase === "offline" || entry.connection.phase === "available"}
-                          <button type="button" disabled={connectionBusy} onclick={() => applicationRuntime.registry.retry(entry.registration.environmentId)} class="inline-flex h-8 items-center rounded-md border border-[var(--app-theme-border)] bg-[var(--app-theme-surface-raised)] px-3 text-xs font-semibold text-[var(--app-theme-text-muted)] disabled:opacity-50">Retry</button>
+                          <button type="button" disabled={connectionBusy} onclick={() => retryEnvironment(entry.registration.environmentId)} aria-label={`Retry connection to ${entry.registration.displayName}`} class="inline-flex h-8 items-center rounded-md border border-[var(--app-theme-border)] bg-[var(--app-theme-surface-raised)] px-3 text-xs font-semibold text-[var(--app-theme-text-muted)] disabled:opacity-50">Retry</button>
                         {/if}
                         {#if entry.registration.target.kind !== "primary"}
                           <button type="button" disabled={connectionBusy} onclick={() => removeEnvironment(entry.registration.environmentId, entry.registration.displayName)} class="inline-flex h-8 items-center rounded-md border border-[var(--app-theme-border)] px-3 text-xs font-semibold text-[var(--app-theme-error-foreground)] disabled:opacity-50">Remove</button>
@@ -255,7 +253,11 @@
                   </label>
                   <label class="block">
                     <span class="mb-1 block text-xs font-semibold text-[var(--app-theme-text-subtle)]">Credential type</span>
-                    <select bind:value={directCredentialKind} class="h-9 w-full rounded-md border border-[var(--app-theme-border)] bg-[var(--app-theme-surface)] px-3 text-sm outline-none">
+                    <select
+                      value={directCredentialKind}
+                      onchange={(event) => directCredentialKind = event.currentTarget.value === "bearer" ? "bearer" : "pairing"}
+                      class="h-9 w-full rounded-md border border-[var(--app-theme-border)] bg-[var(--app-theme-surface)] px-3 text-sm outline-none"
+                    >
                       <option value="pairing">Pairing token</option>
                       <option value="bearer">Bearer token</option>
                     </select>
@@ -295,7 +297,7 @@
                       </div>
                     </details>
                     <button type="button" disabled={connectionBusy} onclick={addSshEnvironment} class="h-9 w-fit rounded-sm bg-[var(--app-theme-accent)] px-4 text-sm font-semibold text-[var(--app-theme-accent-foreground)] disabled:opacity-50">Connect over SSH</button>
-                    {#if sshAcquisition}
+                    {#if pendingAction === "ssh"}
                       <button type="button" onclick={() => sshAcquisition?.abort()} class="h-9 w-fit rounded-md border border-[var(--app-theme-border)] px-4 text-sm">Cancel SSH connection</button>
                     {/if}
                   </div>
@@ -303,18 +305,11 @@
               {/if}
 
               <section class="py-7" aria-labelledby="connections-refresh">
-                <div class="flex flex-wrap items-center justify-between gap-4">
-                  <div class="flex items-start gap-3">
-                    <GitBranch aria-hidden="true" class="mt-0.5 text-[var(--app-theme-text-muted)]" size={17} />
-                    <div>
-                      <h3 id="connections-refresh" class="text-base font-semibold text-[var(--app-theme-text)]">Refresh repositories automatically</h3>
-                      <p class="mt-1 text-xs text-[var(--app-theme-text-subtle)]">Check open repositories for new commits every 30 seconds.</p>
-                    </div>
-                  </div>
-                  <button type="button" class={`relative h-6 w-11 shrink-0 rounded-full transition-colors ${autoFetch ? "bg-[var(--app-theme-accent)]" : "bg-[var(--app-theme-muted)]"}`} role="switch" aria-checked={autoFetch} aria-label="Refresh repositories automatically" onclick={() => (autoFetch = !autoFetch)}>
-                    <span class={`absolute top-1 left-0 h-4 w-4 rounded-full shadow-sm transition-transform ${autoFetch ? "translate-x-6 bg-[var(--app-theme-accent-foreground)]" : "translate-x-1 bg-[var(--app-theme-icon-muted)]"}`}></span>
-                  </button>
-                </div>
+                <h3 id="connections-refresh" class="text-base font-semibold text-[var(--app-theme-text)]">Repository refresh</h3>
+                <p class="mt-1 text-sm text-[var(--app-theme-text-subtle)]">
+                  GitGui refreshes open repositories when the server reports changes. It also checks for missed changes every 2 minutes,
+                  or every 30 seconds on servers without repository watching. These checks do not fetch from remotes.
+                </p>
               </section>
 
               <p role="status" aria-live="polite" class={`flex items-start gap-2 text-xs leading-5 text-[var(--app-theme-text-subtle)] ${connectionNotice ? "py-6" : ""}`}>

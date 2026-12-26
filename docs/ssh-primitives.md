@@ -7,8 +7,16 @@ shell-launch fallback have been replaced. See [ssh-manager.md](ssh-manager.md)
 for the API, lifecycle tests, budgets and source mapping.
 
 `config.ts` retains Include/glob discovery, cycle prevention, multiple aliases
-and known-host parsing, translating results to GitGui desktop types. This is a
-discovery parser; system OpenSSH evaluates effective config. `platform.ts`
+and known-host parsing. The directive tokenizer handles quoted paths, escaped
+spaces, literal `#` and `=` in paths, comments at token boundaries and one
+optional equals sign after the keyword. Discovery ignores malformed quoting
+and empty paths or aliases. Relative user Includes resolve under `~/.ssh`,
+including inside nested files. System OpenSSH evaluates the effective config.
+The runner validates the destination before starting the process, including
+for `ssh -G`. The askpass descriptor provides Windows paths and a POSIX mode of
+0700.
+
+`platform.ts`
 retains the defaulted platform reference instead of the entire shared T3 host
 process module. Effect remains 4.0.5 with `Config.String` and stable
 `effect/process` APIs instead of upstream beta imports.

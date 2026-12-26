@@ -60,9 +60,11 @@ describe("worker diff parsing", () => {
 
   it("supports additions, deletions, renamed paths, and older servers without patches", () => {
     const added = parseFileDiff(request({ originalPath: null, originalContent: "" }));
+    expect(added.isPartial).toBe(false);
     expect(added.type).toBe("new");
     expect(added.additionLines.join("")).toBe("new\n");
     const deleted = parseFileDiff(request({ modifiedContent: "" }));
+    expect(deleted.isPartial).toBe(false);
     expect(deleted.deletionLines.join("")).toBe("old\n");
     expect(deleted.additionLines).toHaveLength(0);
     const renamed = parseFileDiff(request({ modifiedPath: "renamed ü [1].ts" }));

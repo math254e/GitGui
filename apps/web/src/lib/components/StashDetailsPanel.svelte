@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { onDestroy } from "svelte";
   import type { GitGuiClient } from "@gitgui/client-runtime";
   import type { StashInfo, CommitFile } from "@gitgui/contracts";
   import CommitFilesTree from "./CommitFilesTree.svelte";
@@ -53,7 +52,6 @@
       .finally(() => { if (request.current()) loading = false; });
     return () => read.cancel();
   });
-  onDestroy(() => read.cancel());
 </script>
 
 <aside class="flex h-full min-h-0 flex-col overflow-hidden border-l border-[var(--app-theme-sidebar-border-subtle)] bg-[var(--app-theme-sidebar)]">

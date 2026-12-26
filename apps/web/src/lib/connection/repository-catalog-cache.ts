@@ -1,4 +1,5 @@
 import type { RepositorySummary } from "@gitgui/contracts";
+import { isRecord } from "../client-runtime/metadata";
 
 const PREFIX = "gitgui.repositoryCatalog.v1.";
 const MAX_CACHE_LENGTH = 8 * 1024 * 1024;
@@ -40,10 +41,6 @@ export class RepositoryCatalogCache {
   private key(environmentId: string): string {
     return PREFIX + encodeURIComponent(environmentId);
   }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function readSummary(value: unknown): RepositorySummary | null {

@@ -19,8 +19,12 @@ This follows the inspected SourceGit and Git Extensions implementation patterns:
 - [Git Cola stash preview](https://github.com/git-cola/git-cola/blob/265e3fad4bf2a5fb1a0192fac5082997cadbfa68/cola/models/stash.py)
   delegates summary/patch generation directly to Git. No external code was copied.
 
-Cold native file-list cache reads require five Git invocations (selector, two
+Ordinary cold native file-list reads require five Git invocations (selector, two
 commit batches, tracked comparison, reflog label); saved untracked files add one.
+If a changed tracked path also occurs in the untracked tree, the foreground
+reader checks the necessary index-tree paths and ancestors in bounded literal
+batches. This can add commands. Background verification and mutations still
+validate the full object layout.
 Warm lists require two, and warm diffs one. The server's object-format check adds
 one invocation to each RPC; these core counts are not whole-RPC counts. A missing
 unchanged blob and 1,000 unchanged files do not increase foreground command count.

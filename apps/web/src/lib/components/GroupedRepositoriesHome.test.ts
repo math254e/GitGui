@@ -63,17 +63,42 @@ describe("grouped repositories home", () => {
   it("displays and searches a readable Windows path without changing the scoped target", () => {
     const open = vi.fn();
     const target = { environmentId: "local", repositoryId: "repo" };
-    const container = render({ onOpenLocation: open, repositories: [{ groupId: "repo", title: "Repo", locations: [
-      { target, local: true, environmentLabel: "Desktop", path: "\\\\?\\D:\\ProgrammingProjects\\GitGui" },
-    ] }] });
-    expect(container.textContent).toContain("D:\\ProgrammingProjects\\GitGui");
+    const shared = { environmentId: "remote", repositoryId: "shared" };
+    const container = render({ onOpenLocation: open, repositories: [
+      { groupId: "repo", title: "Repo", locations: [
+        { target, local: true, environmentLabel: "Desktop", path: String.raw`\\?\D:\ProgrammingProjects\GitGui` },
+      ] },
+      { groupId: "shared", title: "Shared", locations: [
+        { target: shared, environmentLabel: "Host", path: String.raw`\\?\UNC\Server\Share\Project` },
+      ] },
+    ] });
+    expect(container.textContent).toContain(String.raw`D:\ProgrammingProjects\GitGui`);
+    expect(container.textContent).toContain(String.raw`\\Server\Share\Project`);
     expect(container.textContent).not.toContain("\\\\?\\");
-    const search = container.querySelector<HTMLInputElement>("#grouped-repository-search")!;
-    search.value = "d:\\programmingprojects";
-    search.dispatchEvent(new Event("input", { bubbles: true })); flushSync();
-    [...container.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.getAttribute("aria-label") === "Repo, Local, D:\\ProgrammingProjects\\GitGui")!.click();
+    const location = (label: string) => [...container.querySelectorAll("button")].find((button) => button.getAttribute("aria-label") === label)!;
+    location(String.raw`Repo, Local, D:\ProgrammingProjects\GitGui`).click();
     expect(open).toHaveBeenCalledWith(target);
+    const search = container.querySelector<HTMLInputElement>("#grouped-repository-search")!;
+    search.value = String.raw`\\server\share`;
+    search.dispatchEvent(new Event("input", { bubbles: true })); flushSync();
+    expect(container.querySelectorAll("h3")).toHaveLength(1);
+    expect(container.textContent).not.toContain("ProgrammingProjects");
+    location(String.raw`Shared, Host, \\Server\Share\Project`).click();
+    expect(open).toHaveBeenLastCalledWith(shared);
   });
+
+  it("announces both the missing checkout and offline host on a single location", () => {
+    const container = render({ repositories: [{
+      groupId: "missing", title: "Project", locations: [{
+        target: { environmentId: "remote", repositoryId: "missing" },
+        environmentLabel: "Host", path: "/repo", missing: true, environmentStatus: "offline",
+      }],
+    }] });
+    const button = container.querySelector('button[aria-label="Project, Host, /repo, Missing, Offline"]')!;
+    expect(button.textContent).toContain("Missing");
+    expect(button.textContent).toContain("Offline");
+  });
+
   it("shows one logical repository row and every scoped location with environment and path labels", () => {
     const container = render();
     expect(container.querySelectorAll("h3")).toHaveLength(2);
@@ -149,7 +174,6 @@ describe("grouped repositories home", () => {
     const details = container.querySelector("details")!;
     const summary = details.querySelector("summary")!;
     expect(details.open).toBe(false);
-    expect(summary.tagName).toBe("SUMMARY");
     summary.click();
     flushSync();
     expect(details.open).toBe(true);

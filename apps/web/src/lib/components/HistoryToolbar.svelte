@@ -13,7 +13,6 @@
     canPop?: boolean;
     pending?: boolean;
     pendingKind?: string | null;
-    disabled?: boolean;
   };
 </script>
 
@@ -43,12 +42,10 @@
     canPop = false,
     pending = false,
     pendingKind = null,
-    disabled = false,
     canOpenRepositoryLocally = false,
     repositoryKey = "",
   }: HistoryToolbarProps = $props();
 
-  const actionsDisabled = $derived(disabled || pending);
   let openError = $state("");
   let lastUsedTarget = $state<"vscode" | "explorer">("vscode");
   const menuOwner = {};
@@ -116,6 +113,33 @@
   }
 </script>
 
+{#snippet gitAction(
+  kind: "fetch" | "pull" | "push" | "stash" | "stashPop",
+  Icon: typeof Download,
+  label: string,
+  name: string,
+  title: string,
+  action: () => void,
+  available = true,
+)}
+  <button
+    aria-label={name}
+    aria-busy={pendingKind === kind}
+    class="group inline-flex h-8 min-w-0 shrink-0 flex-row-reverse items-center justify-center gap-1.5 rounded-sm px-2.5 py-1 text-xs font-medium leading-4 text-[var(--app-theme-sidebar-foreground)] transition-colors hover:bg-[var(--app-theme-sidebar-row-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-theme-focus)] disabled:cursor-not-allowed disabled:opacity-45"
+    disabled={pending || !available}
+    {title}
+    type="button"
+    onclick={action}
+  >
+    <span>{label}</span>
+    {#if pendingKind === kind}
+      <LoaderCircle aria-hidden="true" class="animate-spin" size={16} strokeWidth={1.75} />
+    {:else}
+      <Icon aria-hidden="true" size={16} strokeWidth={1.75} />
+    {/if}
+  </button>
+{/snippet}
+
 <div
   aria-busy={pending}
   aria-label="Git actions"
@@ -124,113 +148,33 @@
 >
   <div class="h-full min-w-0 flex-1 overflow-x-auto">
     <div class="flex h-full w-max min-w-full items-center justify-center gap-1 px-2">
-    <button
-      aria-label="Fetch from remote"
-      aria-busy={pendingKind === "fetch"}
-      class="group inline-flex h-8 min-w-0 shrink-0 flex-row-reverse items-center justify-center gap-1.5 rounded-sm px-2.5 py-1 text-xs font-medium leading-4 text-[var(--app-theme-sidebar-foreground)] transition-colors hover:bg-[var(--app-theme-sidebar-row-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-theme-focus)] disabled:cursor-not-allowed disabled:opacity-45"
-      disabled={actionsDisabled}
-      title="Fetch branches and tags from remote"
-      type="button"
-      onclick={onFetch}
-    >
-      <span>Fetch</span>
-      {#if pendingKind === "fetch"}
-        <LoaderCircle aria-hidden="true" class="animate-spin" size={16} strokeWidth={1.75} />
-      {:else}
-        <Download aria-hidden="true" size={16} strokeWidth={1.75} />
-      {/if}
-    </button>
-
-    <button
-      aria-label="Pull from remote"
-      aria-busy={pendingKind === "pull"}
-      class="group inline-flex h-8 min-w-0 shrink-0 flex-row-reverse items-center justify-center gap-1.5 rounded-sm px-2.5 py-1 text-xs font-medium leading-4 text-[var(--app-theme-sidebar-foreground)] transition-colors hover:bg-[var(--app-theme-sidebar-row-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-theme-focus)] disabled:cursor-not-allowed disabled:opacity-45"
-      disabled={actionsDisabled}
-      title="Pull from remote"
-      type="button"
-      onclick={onPull}
-    >
-      <span>Pull</span>
-      {#if pendingKind === "pull"}
-        <LoaderCircle aria-hidden="true" class="animate-spin" size={16} strokeWidth={1.75} />
-      {:else}
-        <ArrowDownToLine aria-hidden="true" size={16} strokeWidth={1.75} />
-      {/if}
-    </button>
-
-    <button
-      aria-label="Push to remote"
-      aria-busy={pendingKind === "push"}
-      class="group inline-flex h-8 min-w-0 shrink-0 flex-row-reverse items-center justify-center gap-1.5 rounded-sm px-2.5 py-1 text-xs font-medium leading-4 text-[var(--app-theme-sidebar-foreground)] transition-colors hover:bg-[var(--app-theme-sidebar-row-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-theme-focus)] disabled:cursor-not-allowed disabled:opacity-45"
-      disabled={actionsDisabled}
-      title="Push branch updates and tags to remote"
-      type="button"
-      onclick={onPush}
-    >
-      <span>Push</span>
-      {#if pendingKind === "push"}
-        <LoaderCircle aria-hidden="true" class="animate-spin" size={16} strokeWidth={1.75} />
-      {:else}
-        <Upload aria-hidden="true" size={16} strokeWidth={1.75} />
-      {/if}
-    </button>
-
-    <button
-      aria-label="Manage branches"
-      aria-busy={pendingKind === "switchBranch" || pendingKind === "createBranch"}
-      class="group inline-flex h-8 min-w-0 shrink-0 flex-row-reverse items-center justify-center gap-1.5 rounded-sm px-2.5 py-1 text-xs font-medium leading-4 text-[var(--app-theme-sidebar-foreground)] transition-colors hover:bg-[var(--app-theme-sidebar-row-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-theme-focus)] disabled:cursor-not-allowed disabled:opacity-45"
-      disabled={actionsDisabled}
-      title="Manage branches"
-      type="button"
-      onclick={onBranch}
-    >
-      <span>Branch</span>
-      {#if pendingKind === "switchBranch" || pendingKind === "createBranch"}
-        <LoaderCircle aria-hidden="true" class="animate-spin" size={16} strokeWidth={1.75} />
-      {:else}
-        <svg aria-hidden="true" height="16" viewBox="0 0 16 16" width="16">
-          <path d={BRANCH_ICON_PATH} fill="currentColor" fill-rule="evenodd" />
-        </svg>
-      {/if}
-    </button>
-
-    <button
-      aria-label="Stash changes"
-      aria-busy={pendingKind === "stash"}
-      class="group inline-flex h-8 min-w-0 shrink-0 flex-row-reverse items-center justify-center gap-1.5 rounded-sm px-2.5 py-1 text-xs font-medium leading-4 text-[var(--app-theme-sidebar-foreground)] transition-colors hover:bg-[var(--app-theme-sidebar-row-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-theme-focus)] disabled:cursor-not-allowed disabled:opacity-45"
-      disabled={actionsDisabled}
-      title="Stash changes"
-      type="button"
-      onclick={onStash}
-    >
-      <span>Stash</span>
-      {#if pendingKind === "stash"}
-        <LoaderCircle aria-hidden="true" class="animate-spin" size={16} strokeWidth={1.75} />
-      {:else}
-        <Archive aria-hidden="true" size={16} strokeWidth={1.75} />
-      {/if}
-    </button>
-
-    <button
-      aria-label="Pop latest stash"
-      aria-busy={pendingKind === "stashPop"}
-      class="group inline-flex h-8 min-w-0 shrink-0 flex-row-reverse items-center justify-center gap-1.5 rounded-sm px-2.5 py-1 text-xs font-medium leading-4 text-[var(--app-theme-sidebar-foreground)] transition-colors hover:bg-[var(--app-theme-sidebar-row-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-theme-focus)] disabled:cursor-not-allowed disabled:opacity-45"
-      disabled={actionsDisabled || !canPop}
-      title="Pop latest stash"
-      type="button"
-      onclick={onPop}
-    >
-      <span>Pop</span>
-      {#if pendingKind === "stashPop"}
-        <LoaderCircle aria-hidden="true" class="animate-spin" size={16} strokeWidth={1.75} />
-      {:else}
-        <ArchiveRestore aria-hidden="true" size={16} strokeWidth={1.75} />
-      {/if}
-    </button>
+      {@render gitAction("fetch", Download, "Fetch", "Fetch from remote", "Fetch branches and tags from remote", onFetch)}
+      {@render gitAction("pull", ArrowDownToLine, "Pull", "Pull from remote", "Pull from remote", onPull)}
+      {@render gitAction("push", Upload, "Push", "Push to remote", "Push branch updates and tags to remote", onPush)}
+      <button
+        aria-label="Manage branches"
+        aria-busy={pendingKind === "switchBranch" || pendingKind === "createBranch"}
+        class="group inline-flex h-8 min-w-0 shrink-0 flex-row-reverse items-center justify-center gap-1.5 rounded-sm px-2.5 py-1 text-xs font-medium leading-4 text-[var(--app-theme-sidebar-foreground)] transition-colors hover:bg-[var(--app-theme-sidebar-row-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-theme-focus)] disabled:cursor-not-allowed disabled:opacity-45"
+        disabled={pending}
+        title="Manage branches"
+        type="button"
+        onclick={onBranch}
+      >
+        <span>Branch</span>
+        {#if pendingKind === "switchBranch" || pendingKind === "createBranch"}
+          <LoaderCircle aria-hidden="true" class="animate-spin" size={16} strokeWidth={1.75} />
+        {:else}
+          <svg aria-hidden="true" height="16" viewBox="0 0 16 16" width="16">
+            <path d={BRANCH_ICON_PATH} fill="currentColor" fill-rule="evenodd" />
+          </svg>
+        {/if}
+      </button>
+      {@render gitAction("stash", Archive, "Stash", "Stash changes", "Stash changes", onStash)}
+      {@render gitAction("stashPop", ArchiveRestore, "Pop", "Pop latest stash", "Pop latest stash", onPop, canPop)}
     </div>
   </div>
   {#if canOpenRepositoryLocally}
-    <div class="absolute right-2 top-1/2 z-30 -translate-y-1/2">
+    <div class="relative z-30 mr-2 flex shrink-0 self-center">
       <div class="open-in-control inline-flex h-8 items-stretch overflow-hidden rounded-sm text-[var(--app-theme-sidebar-foreground)] transition-colors">
         <button
           aria-label={lastUsedTarget === "vscode" ? "Open in Visual Studio Code" : "Open in Explorer"}

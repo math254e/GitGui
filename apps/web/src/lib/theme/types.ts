@@ -21,73 +21,7 @@ export type GraphThemeColorRole = (typeof GRAPH_THEME_COLOR_ROLES)[number];
 export const GIT_THEME_COLOR_ROLES = ["diffAddition", "diffDeletion", "statusModified", "statusRenamed"] as const;
 export type GitThemeColorRole = (typeof GIT_THEME_COLOR_ROLES)[number];
 
-export const THEME_COLOR_ROLES = [
-  "canvas",
-  "chrome",
-  "toolbar",
-  "toolbarForeground",
-  "toolbarBorder",
-  "toolbarControl",
-  "toolbarControlForeground",
-  "toolbarControlHover",
-  "surface",
-  "surfaceRaised",
-  "surfaceOverlay",
-  "text",
-  "textMuted",
-  "border",
-  "input",
-  "focus",
-  "accent",
-  "accentForeground",
-  "secondary",
-  "secondaryForeground",
-  "muted",
-  "mutedForeground",
-  "placeholder",
-  "secondaryLabel",
-  "iconMuted",
-  "error",
-  "errorForeground",
-  "errorSurface",
-  "warning",
-  "warningForeground",
-  "warningSurface",
-  "update",
-  "updateForeground",
-  "updateSurface",
-  "accentSurface",
-  "accentSurfaceForeground",
-  "messageSurface",
-  "messageForeground",
-  "messageAction",
-  "messageActionForeground",
-  "messageActionHover",
-  "codeBackground",
-  "codeForeground",
-  "searchMatchBackground",
-  "searchMatchForeground",
-  "searchMatchActiveBackground",
-  "searchMatchActiveForeground",
-  "sidebar",
-  "sidebarForeground",
-  "sidebarMutedForeground",
-  "sidebarControlSurface",
-  "sidebarRowHover",
-  "sidebarRowActive",
-  "sidebarRowSelected",
-  "sidebarBorder",
-  "terminalBackground",
-  "terminalForeground",
-  "terminalCursor",
-  "terminalSelection",
-  "terminalScrollbar",
-  "terminalScrollbarHover",
-  ...GRAPH_THEME_COLOR_ROLES,
-  ...GIT_THEME_COLOR_ROLES,
-] as const;
-
-export type ThemeColorRole = (typeof THEME_COLOR_ROLES)[number];
+export type ThemeColorRole = keyof typeof APP_THEME_VARIABLES;
 export type ThemeAppearance = "light" | "dark";
 export type ThemePreferenceMode = ThemeAppearance | "system";
 export type ThemeColors = Readonly<Record<ThemeColorRole, string>>;
@@ -134,11 +68,9 @@ export type ThemeSnapshot = Readonly<{
   /** The operating-system preference, when available. */
   systemDark: boolean;
   appearanceMode: ThemePreferenceMode;
-  followSystem: boolean;
-  /** The appearance currently painted onto the document. */
+  /** The selected half and its available appearance, after fallback. */
+  resolvedThemeId: string;
   resolvedAppearance: ThemeAppearance;
-  /** Alias matching the T3 hook's consumer-facing terminology. */
-  resolvedTheme: ThemeAppearance;
   themeHalves: ThemeHalves | null;
 }>;
 
@@ -147,11 +79,9 @@ export type ThemeListener = (snapshot: ThemeSnapshot) => void;
 export type ThemeStore = Readonly<{
   subscribe: (listener: ThemeListener) => () => void;
   getSnapshot: () => ThemeSnapshot;
-  setTheme: (themeId: string) => boolean;
+  setTheme: (themeId: string, options?: { preserveHalves?: boolean }) => boolean;
   setAppearanceMode: (mode: ThemePreferenceMode) => boolean;
-  setFollowSystem: (followSystem: boolean) => boolean;
   setThemeHalf: (appearance: ThemeAppearance, themeId: string | null) => boolean;
-  clearThemeHalves: () => boolean;
   refreshTheme: () => void;
 }>;
 
@@ -165,7 +95,7 @@ export const CUSTOM_THEMES_STORAGE_KEY = "gitgui:themes:v1";
 
 export const THEME_PREVIEW_ID = "__preview" as const;
 
-export const APP_THEME_VARIABLES: Readonly<Record<ThemeColorRole, string>> = {
+export const APP_THEME_VARIABLES = {
   canvas: "--app-theme-canvas",
   chrome: "--app-theme-chrome",
   toolbar: "--app-theme-toolbar",
@@ -240,4 +170,6 @@ export const APP_THEME_VARIABLES: Readonly<Record<ThemeColorRole, string>> = {
   graphLane7: "--app-theme-graph-lane-7",
   graphLane8: "--app-theme-graph-lane-8",
   graphLane9: "--app-theme-graph-lane-9",
-};
+} as const;
+
+export const THEME_COLOR_ROLES = Object.keys(APP_THEME_VARIABLES) as readonly ThemeColorRole[];

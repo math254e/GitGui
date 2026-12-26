@@ -1,7 +1,7 @@
 //! Reviewed working-tree mutations. Git owns patch generation and application;
 //! clients send hunk indices and fingerprints, never executable patches.
 use super::{
-    command::{GitCommand, GitError},
+    command::{error, GitCommand, GitError},
     repository::{
         load_repository_status, load_working_tree_file_diff_with_content, ChangedFile, CommitFile,
         CommitFileDiff,
@@ -60,14 +60,6 @@ pub struct AmendInfo {
     pub blocked_reason: Option<String>,
 }
 
-fn error(message: impl Into<String>) -> GitError {
-    GitError {
-        message: message.into(),
-        stderr: String::new(),
-        status: None,
-    }
-}
-
 // Parent symlinks must never turn a repository-relative request into filesystem
 // access outside the repository. A final symlink may be restored/deleted itself.
 pub(crate) fn safe_path(root: &Path, path: &str) -> Result<(), GitError> {
@@ -101,7 +93,7 @@ pub(crate) fn safe_path(root: &Path, path: &str) -> Result<(), GitError> {
 }
 
 fn index_entry(root: &Path, path: &str) -> Result<String, GitError> {
-    GitCommand::run(
+    GitCommand::run_strict(
         &[
             "--literal-pathspecs",
             "ls-files",
@@ -110,8 +102,28 @@ fn index_entry(root: &Path, path: &str) -> Result<String, GitError> {
             "--",
             path,
         ],
-        Some(root),
+        root,
     )
+}
+
+fn index_record(record: &str) -> Option<(&str, &str)> {
+    let (fields, path) = record.strip_suffix('\0')?.split_once('\t')?;
+    let (mode, tail) = fields.split_once(' ')?;
+    let (oid, stage) = tail.split_once(' ')?;
+    (mode.len() == 6
+        && mode.bytes().all(|b| matches!(b, b'0'..=b'7'))
+        && super::stash::is_oid(oid)
+        && matches!(stage, "0" | "1" | "2" | "3")
+        && !path.is_empty())
+    .then_some((stage, path))
+}
+
+// Status and the index are separate reads. Only complete stage-zero records
+// are safe for partial or discard actions.
+fn has_unmerged_entries(entry: &str) -> bool {
+    entry
+        .split_inclusive('\0')
+        .any(|record| !matches!(index_record(record), Some(("0", _))))
 }
 
 fn revision(root: &Path, path: &str) -> Result<String, GitError> {
@@ -142,25 +154,19 @@ fn revision_with_inputs(
         }
         Ok(meta) if meta.file_type().is_symlink() => {
             hash.update(b"symlink");
-            hash.update(
-                fs::read_link(root.join(path))
-                    .map_err(|e| error(e.to_string()))?
-                    .to_string_lossy()
-                    .as_bytes(),
-            );
+            let target = fs::read_link(root.join(path)).map_err(error)?;
+            hash.update(target.as_os_str().as_encoded_bytes());
         }
         Ok(meta) if meta.is_file() => {
             hash.update(b"file");
             hash.update(format!("{:?}", meta.permissions()));
-            let mut file = fs::File::open(root.join(path)).map_err(|e| error(e.to_string()))?;
+            let mut file = fs::File::open(root.join(path)).map_err(error)?;
             let mut buffer = [0; 65536];
             let mut binary_content = false;
             #[cfg(test)]
             let mut read_bytes = 0;
             loop {
-                let count = file
-                    .read(&mut buffer)
-                    .map_err(|e| error(e.to_string()))?;
+                let count = file.read(&mut buffer).map_err(error)?;
                 if count == 0 {
                     break;
                 }
@@ -251,13 +257,122 @@ impl HunkContext {
     }
 
     pub fn complete(&self) -> Result<ReviewedHunks, GitError> {
-        build_hunk_review(self)
+        let root_path = Path::new(&self.root);
+        let file = &self.file;
+        let path = file.path.as_str();
+        safe_path(root_path, path)?;
+        let staged = self.staged;
+        let entry = &self.entry;
+        let side = file.changed_side(staged);
+        let mut unavailable = None;
+        if side.is_none() {
+            unavailable = Some("No changes on this side of the diff.".to_string());
+        } else if file.is_unmerged() || has_unmerged_entries(entry) {
+            unavailable =
+                Some("Resolve conflicts in your editor, then stage the whole file.".to_string());
+        } else if file.original_path.is_some() || matches!(side, Some("R" | "C" | "T")) {
+            unavailable = Some("Renames and type changes use whole-file actions.".to_string());
+        } else if entry.starts_with("120000 ")
+            || entry.starts_with("160000 ")
+            || fs::symlink_metadata(root_path.join(path)).is_ok_and(|m| !m.is_file())
+        {
+            unavailable = Some("Symlinks and submodules use whole-file actions.".to_string());
+        }
+        let mut patch = String::new();
+        if unavailable.is_none() {
+            let mut args = vec![
+                "--literal-pathspecs",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--no-renames",
+                "--unified=3",
+                "--inter-hunk-context=0",
+                "--diff-algorithm=myers",
+                "--no-indent-heuristic",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+            ];
+            if staged {
+                args.push("--cached");
+            }
+            if file.index_status == "?" {
+                args.extend(["--no-index", "--", "/dev/null", path]);
+            } else {
+                args.extend(["--", path]);
+            }
+            patch = GitCommand::run_diff(&args, root_path)?;
+            if patch
+                .lines()
+                .any(|line| line == "GIT binary patch" || line.starts_with("Binary files "))
+            {
+                unavailable = Some("Binary files use whole-file actions.".to_string());
+            } else if patch
+                .lines()
+                .any(|l| l.starts_with("old mode ") || l.starts_with("new mode "))
+            {
+                unavailable = Some("File mode changes use whole-file actions.".to_string());
+            }
+        }
+        let mut hunks: Vec<Hunk> = Vec::new();
+        if unavailable.is_none() {
+            for line in patch.split_inclusive('\n') {
+                if line.starts_with("@@ ") {
+                    hunks.push(Hunk {
+                        id: hunks.len() as u32,
+                        header: line.trim_end().to_string(),
+                        patch: String::new(),
+                    });
+                }
+                if let Some(hunk) = hunks.last_mut() {
+                    hunk.patch.push_str(line);
+                }
+            }
+            if hunks.is_empty() {
+                unavailable = Some("No selectable text hunks; use whole-file actions.".to_string());
+            }
+        }
+        if self.revision_before != revision(root_path, path)? {
+            return Err(error(
+                "File changed while loading its diff; refresh and review again",
+            ));
+        }
+        let mut hash = Sha256::new();
+        hash.update(&self.revision_before);
+        hash.update(patch.as_bytes());
+        let preview = HunkPreview {
+            file_path: path.to_string(),
+            staged,
+            revision: format!("{:x}", hash.finalize()),
+            patch,
+            hunks,
+            unavailable_reason: unavailable,
+        };
+        Ok(ReviewedHunks {
+            preview,
+            context: self.clone(),
+        })
     }
 }
 
 pub fn prepare_hunks(root: &str, path: &str, staged: bool) -> Result<ReviewedHunks, GitError> {
     let (_, context) = load_working_tree_file_view(root, None, path, staged)?;
     context?.complete()
+}
+
+pub fn describe_change(changed: Option<&ChangedFile>, path: &str) -> CommitFile {
+    changed
+        .map(|f| CommitFile {
+            path: f.path.clone(),
+            original_path: f.original_path.clone(),
+            status: format!("{}{}", f.index_status, f.worktree_status),
+        })
+        .unwrap_or_else(|| CommitFile {
+            path: path.into(),
+            original_path: None,
+            status: "MM".into(),
+        })
 }
 
 /// Prepares one file selection's status/index/content preconditions. Preview
@@ -271,22 +386,8 @@ pub fn load_working_tree_file_view(
     safe_path(Path::new(root), path)?;
     let snapshot = load_repository_status(root)?;
     let root_path = Path::new(&snapshot.info.root);
-    let changed = snapshot
-        .status
-        .changed_files
-        .iter()
-        .find(|file| file.path == path || file.original_path.as_deref() == Some(path));
-    let file = changed
-        .map(|f| CommitFile {
-            path: f.path.clone(),
-            original_path: f.original_path.clone(),
-            status: format!("{}{}", f.index_status, f.worktree_status),
-        })
-        .unwrap_or_else(|| CommitFile {
-            path: path.into(),
-            original_path: None,
-            status: "MM".into(),
-        });
+    let changed = snapshot.status.file_for_diff(path, staged);
+    let file = describe_change(changed, path);
     let path = file.path.as_str();
     let mut contents = Vec::new();
     let entry = index_entry(root_path, path)?;
@@ -344,114 +445,6 @@ pub fn load_working_tree_file_view(
     Ok((diff, context))
 }
 
-fn build_hunk_review(context: &HunkContext) -> Result<ReviewedHunks, GitError> {
-    let root_path = Path::new(&context.root);
-    let file = &context.file;
-    let path = file.path.as_str();
-    safe_path(root_path, path)?;
-    let staged = context.staged;
-    let entry = &context.entry;
-    let side = if staged {
-        &file.index_status
-    } else {
-        &file.worktree_status
-    };
-    let mut unavailable = None;
-    if side == "." || side == " " || (staged && side == "?") {
-        unavailable = Some("No changes on this side of the diff.".to_string());
-    } else if file.index_status == "U"
-        || file.worktree_status == "U"
-        || entry.split('\0').filter(|l| !l.is_empty()).any(|l| {
-            l.split_once('\t')
-                .is_some_and(|(fields, _)| !fields.ends_with(" 0"))
-        })
-    {
-        unavailable = Some("Resolve conflicts before selecting hunks.".to_string());
-    } else if file.original_path.is_some() || matches!(side.as_str(), "R" | "C" | "T") {
-        unavailable = Some("Renames and type changes use whole-file actions.".to_string());
-    } else if entry.starts_with("120000 ")
-        || entry.starts_with("160000 ")
-        || fs::symlink_metadata(root_path.join(path)).is_ok_and(|m| !m.is_file())
-    {
-        unavailable = Some("Symlinks and submodules use whole-file actions.".to_string());
-    }
-    let mut patch = String::new();
-    if unavailable.is_none() {
-        let mut args = vec![
-            "--literal-pathspecs",
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--no-renames",
-            "--unified=3",
-            "--inter-hunk-context=0",
-            "--diff-algorithm=myers",
-            "--no-indent-heuristic",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-        ];
-        if staged {
-            args.push("--cached");
-        }
-        if file.index_status == "?" {
-            args.extend(["--no-index", "--", "/dev/null", path]);
-            patch = GitCommand::run_diff(&args, root_path)?;
-        } else {
-            args.extend(["--", path]);
-            patch = GitCommand::run_diff(&args, root_path)?;
-        }
-        if patch.contains("GIT binary patch")
-            || patch.lines().any(|l| l.starts_with("Binary files "))
-        {
-            unavailable = Some("Binary files use whole-file actions.".to_string());
-        } else if patch
-            .lines()
-            .any(|l| l.starts_with("old mode ") || l.starts_with("new mode "))
-        {
-            unavailable = Some("File mode changes use whole-file actions.".to_string());
-        }
-    }
-    let mut hunks: Vec<Hunk> = Vec::new();
-    if unavailable.is_none() {
-        for line in patch.split_inclusive('\n') {
-            if line.starts_with("@@ ") {
-                hunks.push(Hunk {
-                    id: hunks.len() as u32,
-                    header: line.trim_end().to_string(),
-                    patch: String::new(),
-                });
-            }
-            if let Some(hunk) = hunks.last_mut() {
-                hunk.patch.push_str(line);
-            }
-        }
-        if hunks.is_empty() {
-            unavailable = Some("No selectable text hunks; use whole-file actions.".to_string());
-        }
-    }
-    if context.revision_before != revision(root_path, path)? {
-        return Err(error(
-            "File changed while loading its diff; refresh and review again",
-        ));
-    }
-    let mut hash = Sha256::new();
-    hash.update(&context.revision_before);
-    hash.update(patch.as_bytes());
-    let preview = HunkPreview {
-        file_path: path.to_string(),
-        staged,
-        revision: format!("{:x}", hash.finalize()),
-        patch,
-        hunks,
-        unavailable_reason: unavailable,
-    };
-    Ok(ReviewedHunks {
-        preview,
-        context: context.clone(),
-    })
-}
-
 pub fn apply_hunks(
     root: &str,
     path: &str,
@@ -502,7 +495,7 @@ fn apply_reviewed_hunks(
         return Err(error("Selected hunks changed; refresh and review again"));
     }
     if let Some(reason) = &preview.unavailable_reason {
-        return Err(error(reason.clone()));
+        return Err(error(reason));
     }
     let selected: HashSet<u32> = ids.iter().copied().collect();
     if selected.is_empty()
@@ -532,30 +525,23 @@ fn apply_reviewed_hunks(
     }
     let mut check = args.clone();
     check.push("--check");
-    let root = review.context.root.as_str();
+    let root = Path::new(&review.context.root);
     let patch_bytes = patch.len().min(u32::MAX as usize);
-    let check_started = std::time::Instant::now();
-    let check_result = GitCommand::run_with_stdin(&check, Some(Path::new(root)), patch.as_bytes());
-    tracing::info!(
-        target: "gitgui::hunk_stage",
-        phase = "patch_check",
-        elapsed_ms = check_started.elapsed().as_secs_f64() * 1000.0,
-        patch_bytes,
-        succeeded = check_result.is_ok(),
-        "Hunk stage phase completed"
-    );
-    check_result?;
-    let apply_started = std::time::Instant::now();
-    let apply_result = GitCommand::run_with_stdin(&args, Some(Path::new(root)), patch.as_bytes());
-    tracing::info!(
-        target: "gitgui::hunk_stage",
-        phase = "patch_apply",
-        elapsed_ms = apply_started.elapsed().as_secs_f64() * 1000.0,
-        patch_bytes,
-        succeeded = apply_result.is_ok(),
-        "Hunk stage phase completed"
-    );
-    apply_result.map(|_| ())
+    let run_patch = |args: &[&str], phase: &str| {
+        let started = std::time::Instant::now();
+        let result = GitCommand::run_with_stdin(args, Some(root), patch.as_bytes());
+        tracing::info!(
+            target: "gitgui::hunk_stage",
+            phase,
+            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+            patch_bytes,
+            succeeded = result.is_ok(),
+            "Hunk stage phase completed"
+        );
+        result.map(|_| ())
+    };
+    run_patch(&check, "patch_check")?;
+    run_patch(&args, "patch_apply")
 }
 
 pub fn preview_discard(root: &str, paths: &[String]) -> Result<Vec<DiscardFile>, GitError> {
@@ -597,17 +583,27 @@ fn discard_index_entries(
     for batch in discard_path_batches(paths) {
         let mut args = vec!["--literal-pathspecs", "ls-files", "--stage", "-z", "--"];
         args.extend(batch.iter().map(String::as_str));
-        let output = GitCommand::run(&args, Some(root))?;
-        for record in output.split_terminator('\0') {
-            let (_, path) = record
-                .split_once('\t')
-                .ok_or_else(|| error("Malformed index entry"))?;
-            let entry = entries.entry(path.to_string()).or_default();
-            entry.push_str(record);
-            entry.push('\0');
+        let output = GitCommand::run_strict(&args, root)?;
+        for record in output.split_inclusive('\0') {
+            let (_, path) = index_record(record).ok_or_else(|| error("Malformed index entry"))?;
+            entries
+                .entry(path.to_string())
+                .or_default()
+                .push_str(record);
         }
     }
     Ok(entries)
+}
+
+// A batch is safe only when Git positively reports every requested filter.
+fn filters_inactive(attributes: &str, paths: &[String]) -> bool {
+    let mut fields = attributes.split('\0');
+    paths.iter().all(|path| {
+        fields.next() == Some(path.as_str())
+            && fields.next() == Some("filter")
+            && matches!(fields.next(), Some("unspecified" | "unset"))
+    }) && fields.next() == Some("")
+        && fields.next().is_none()
 }
 
 fn prepare_discard(
@@ -638,46 +634,35 @@ fn prepare_discard(
         // worktree, so either source must conservatively disable batching.
         for batch in discard_path_batches(paths) {
             for cached in [false, true] {
-                // check-attr streams output; use bounded argv rather than
-                // filling stdin before the synchronous runner drains stdout.
                 let mut args = vec!["--literal-pathspecs", "check-attr", "-z", "filter", "--"];
                 if cached {
                     args.insert(2, "--cached");
                 }
                 args.extend(batch.iter().map(String::as_str));
                 let attributes = GitCommand::run(&args, Some(Path::new(&root)))?;
-                filtered |= attributes
-                    .split_terminator('\0')
-                    .collect::<Vec<_>>()
-                    .chunks(3)
-                    .any(|record| {
-                        record.len() != 3 || !matches!(record[2], "unspecified" | "unset")
-                    });
+                filtered |= !filters_inactive(&attributes, batch);
             }
         }
         filtered
     } else {
         false
     };
+    let unstaged = status
+        .changed_files
+        .iter()
+        .filter(|file| file.changed_side(false).is_some())
+        .map(|file| (&file.path, file))
+        .collect::<HashMap<_, _>>();
     let mut files = Vec::new();
     for path in paths {
-        let file = status
-            .changed_files
-            .iter()
-            .find(|f| &f.path == path)
+        let file = unstaged
+            .get(path)
             .ok_or_else(|| error(format!("{path}: no unstaged changes; refresh")))?;
         let entry = entries.get(path).map(String::as_str).unwrap_or("");
-        if file.worktree_status == "." || file.worktree_status == " " {
-            return Err(error(format!("{path}: no unstaged changes")));
-        }
         if matches!(file.worktree_status.as_str(), "R" | "C")
             || entry.starts_with("160000 ")
-            || file.index_status == "U"
-            || file.worktree_status == "U"
-            || entry
-                .split('\0')
-                .filter(|l| !l.is_empty())
-                .any(|l| l.split_once('\t').is_some_and(|(f, _)| !f.ends_with(" 0")))
+            || file.is_unmerged()
+            || has_unmerged_entries(entry)
         {
             return Err(error(format!(
                 "{path}: discard requires a resolved ordinary file; use its dedicated workflow"
@@ -705,6 +690,28 @@ fn prepare_discard(
         head: status.head_oid,
         filtered,
     })
+}
+
+// Restoring .gitignore or running a checkout filter can change exclusions
+// without changing the deletion target, its index entry, or HEAD.
+fn confirm_untracked(root: &Path, path: &str) -> Result<(), GitError> {
+    safe_path(root, path)?;
+    let listing = GitCommand::run_strict(
+        &[
+            "--literal-pathspecs",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            path,
+        ],
+        root,
+    )?;
+    if listing.strip_suffix('\0') != Some(path) {
+        return Err(error("File changed during discard or is now ignored"));
+    }
+    Ok(())
 }
 
 pub fn discard(
@@ -751,6 +758,9 @@ pub fn discard(
                 let head = GitCommand::run(&["rev-parse", "--verify", "HEAD"], Some(root))
                     .unwrap_or_default();
                 let entries = discard_index_entries(root, &paths[i..end])?;
+                if file.untracked {
+                    confirm_untracked(root, &file.path)?;
+                }
                 for target in &current[i..end] {
                     let entry = entries.get(&target.path).map(String::as_str).unwrap_or("");
                     if revision_with_inputs(root, &target.path, head.trim(), entry, None)?
@@ -761,7 +771,7 @@ pub fn discard(
                 }
             }
             if file.untracked {
-                fs::remove_file(root.join(&file.path)).map_err(|e| error(e.to_string()))
+                fs::remove_file(root.join(&file.path)).map_err(error)
             } else {
                 let input = paths[i..end]
                     .iter()
@@ -792,10 +802,11 @@ pub fn discard(
                     discard_index_entries(root, &paths[i..end]),
                 ) {
                     for target in &current[i..end] {
-                        let dirty = snapshot.status.changed_files.iter().any(|f| {
-                            f.path == target.path
-                                && !matches!(f.worktree_status.as_str(), "." | " ")
-                        });
+                        let dirty = snapshot
+                            .status
+                            .changed_files
+                            .iter()
+                            .any(|f| f.path == target.path && f.changed_side(false).is_some());
                         if !dirty
                             && snapshot.status.head_oid == review.head
                             && entries.get(&target.path) == review.entries.get(&target.path)
@@ -828,28 +839,15 @@ pub fn discard(
 pub fn amend_info(root: &str) -> Result<AmendInfo, GitError> {
     let path = Path::new(root);
     let head = load_repository_status(root)?.status.head_oid;
-    let mut blocked = if head.is_none() {
+    let blocked = if super::integration::has_operation_marker(path, false)? {
+        Some(
+            "Finish the current merge, rebase, cherry-pick, or revert before amending.".to_string(),
+        )
+    } else if head.is_none() {
         Some("There is no commit to amend.".to_string())
     } else {
         None
     };
-    for state in [
-        "MERGE_HEAD",
-        "rebase-merge",
-        "rebase-apply",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-        "sequencer",
-    ] {
-        let state_path = GitCommand::run(&["rev-parse", "--git-path", state], Some(path))?;
-        if path.join(state_path.trim()).exists() {
-            blocked = Some(
-                "Finish the current merge, rebase, cherry-pick, or revert before amending."
-                    .to_string(),
-            );
-            break;
-        }
-    }
     let message = if let Some(oid) = &head {
         GitCommand::run(&["show", "-s", "--format=%B", oid], Some(path))?
     } else {
@@ -888,19 +886,15 @@ pub fn amend(root: &str, expected_head: &str, message: &str) -> Result<(), GitEr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::operations;
+    use crate::git::{
+        command::{test_git_raw as git, test_repository},
+        operations,
+    };
 
     fn repository() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
-        git(dir.path(), &["init", "-q", "-b", "main"]);
-        git(dir.path(), &["config", "user.name", "GitGui Test"]);
-        git(dir.path(), &["config", "user.email", "test@example.com"]);
-        git(dir.path(), &["config", "core.autocrlf", "false"]);
-        dir
+        test_repository("GitGui Test", "test@example.com")
     }
-    fn git(root: &Path, args: &[&str]) -> String {
-        GitCommand::run(args, Some(root)).unwrap()
-    }
+
     fn base_file(root: &Path, name: &str) {
         fs::write(
             root.join(name),
@@ -909,6 +903,45 @@ mod tests {
         .unwrap();
         git(root, &["--literal-pathspecs", "add", "--", name]);
         git(root, &["commit", "-q", "-m", "base"]);
+    }
+
+    #[test]
+    fn index_checks_reject_nonzero_stages_and_malformed_records() {
+        assert!(!has_unmerged_entries(""));
+        for width in [40, 64] {
+            let header = format!("100644 {}", "a".repeat(width));
+            let clean = format!("{header} 0\tfile\tname\0");
+            assert!(!has_unmerged_entries(&clean));
+            for record in [
+                format!("{header} 1\tfile\0"),
+                format!("{header} 2\tfile\0"),
+                format!("{header} 3\tfile\0"),
+                format!("{header} 0\tfile"),
+                format!("{header} 0\0"),
+                format!("{header} 0\t\0"),
+                "100644 invalid 0\tfile\0".into(),
+            ] {
+                assert!(has_unmerged_entries(&format!("{clean}{record}")));
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_or_mismatched_filter_output_disables_batch_restore() {
+        let paths = ["first".into(), "next".into()];
+        let first = "first\0filter\0unspecified\0";
+        assert!(filters_inactive(
+            &format!("{first}next\0filter\0unset\0"),
+            &paths
+        ));
+        for suffix in [
+            "",
+            "next\0filter\0unset",
+            "other\0filter\0unset\0",
+            "next\0filter\0set\0",
+        ] {
+            assert!(!filters_inactive(&format!("{first}{suffix}"), &paths));
+        }
     }
 
     #[test]
@@ -942,6 +975,27 @@ mod tests {
         assert!(indexed.contains("first\n"));
         assert!(!indexed.contains("last\n"));
         assert_eq!(fs::read_to_string(root.join(name)).unwrap(), content);
+    }
+
+    #[test]
+    fn binary_marker_text_in_a_path_or_hunk_does_not_disable_staging() {
+        let repo = repository();
+        let root = repo.path();
+        let r = root.to_str().unwrap();
+        let name = "GIT binary patch.txt";
+        fs::write(
+            root.join(name),
+            "old GIT binary patch\nGIT binary patch\nbefore\n",
+        )
+        .unwrap();
+        git(root, &["add", "--", name]);
+        let edited = "after\nGIT binary patch\nnew GIT binary patch\n";
+        fs::write(root.join(name), edited).unwrap();
+        let preview = preview_hunks(r, name, false).unwrap();
+        assert_eq!(preview.unavailable_reason, None);
+        assert_eq!(preview.hunks.len(), 1);
+        apply_hunks(r, name, false, &preview.revision, &[0]).unwrap();
+        assert_eq!(git(root, &["show", &format!(":{name}")]), edited);
     }
 
     #[test]
@@ -1113,7 +1167,7 @@ mod tests {
         let oid = git(root, &["rev-parse", "HEAD:file.txt"]);
         let conflict = format!(
             "0 {}\trenamed.txt\n100644 {} 2\trenamed.txt\n100644 {} 3\trenamed.txt\n",
-            "0".repeat(40),
+            "0".repeat(oid.trim().len()),
             oid.trim(),
             oid.trim()
         );
@@ -1123,7 +1177,19 @@ mod tests {
             conflict.as_bytes(),
         )
         .unwrap();
-        let (_, context) = load_working_tree_file_view(r, None, "renamed.txt", false).unwrap();
+        fs::write(
+            root.join("renamed.txt"),
+            "<<<<<<< ours\nlocal\n=======\nother\n>>>>>>> theirs\n",
+        )
+        .unwrap();
+        let (diff, context) = load_working_tree_file_view(r, None, "renamed.txt", false).unwrap();
+        assert_eq!(diff.message, None);
+        assert!(diff.original_content.starts_with("line 1\n"));
+        assert!(diff.modified_content.contains("<<<<<<< ours"));
+        assert!(operations::stage(r, &[]).is_err());
+        assert!(operations::unstage(r, &["renamed.txt".into()]).is_err());
+        // The unmerged index alone is not an operation marker for amend.
+        assert!(amend_info(r).unwrap().blocked_reason.is_none());
         assert!(context
             .unwrap()
             .complete()
@@ -1143,6 +1209,9 @@ mod tests {
             assert!(load_working_tree_file_view(r, None, path, false).is_err());
         }
         base_file(root, "file.txt");
+        let (diff, context) = load_working_tree_file_view(r, None, "file.txt", false).unwrap();
+        assert_eq!(diff.original_content, diff.modified_content);
+        assert!(context.unwrap_err().message.contains("no changes"));
         let old_head = git(root, &["rev-parse", "HEAD"]);
         fs::write(root.join("file.txt"), "staged\n").unwrap();
         git(root, &["add", "file.txt"]);
@@ -1171,8 +1240,6 @@ mod tests {
             fs::read_to_string(root.join("new file.txt")).unwrap(),
             "new\n"
         );
-        operations::stage(root_str, &["new file.txt".into()]).unwrap();
-        operations::unstage(root_str, &["new file.txt".into()]).unwrap();
         operations::stage(root_str, &["new file.txt".into()]).unwrap();
         git(root, &["commit", "-q", "-m", "base"]);
         fs::remove_file(root.join("new file.txt")).unwrap();
@@ -1235,14 +1302,93 @@ mod tests {
             .starts_with("line 1\n"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn discard_rejects_changed_non_utf8_symlink_targets() {
+        use std::{
+            ffi::OsStr,
+            os::unix::{ffi::OsStrExt, fs::symlink},
+        };
+        for tracked in [false, true] {
+            let repo = repository();
+            let root = repo.path();
+            let r = root.to_str().unwrap();
+            let link = root.join("link");
+            if tracked {
+                symlink("base", &link).unwrap();
+                git(root, &["add", "link"]);
+                fs::remove_file(&link).unwrap();
+            }
+            symlink(OsStr::from_bytes(b"target\xfe"), &link).unwrap();
+            let review = preview_discard(r, &["link".into()]).unwrap();
+            assert_eq!(review[0].untracked, !tracked);
+            fs::remove_file(&link).unwrap();
+            let replacement = OsStr::from_bytes(b"target\xff");
+            symlink(replacement, &link).unwrap();
+            assert!(discard(r, &review, true)
+                .unwrap_err()
+                .message
+                .contains("changed"));
+            assert_eq!(fs::read_link(&link).unwrap(), Path::new(replacement));
+        }
+    }
+
+    #[test]
+    fn discard_stops_before_deleting_a_file_ignored_by_an_earlier_restore() {
+        let repo = repository();
+        let root = repo.path();
+        let r = root.to_str().unwrap();
+        fs::write(root.join(".gitignore"), "private.txt\n").unwrap();
+        git(root, &["add", ".gitignore"]);
+        fs::write(root.join(".gitignore"), "").unwrap();
+        fs::write(root.join("private.txt"), "keep\n").unwrap();
+        fs::write(root.join("later.txt"), "later\n").unwrap();
+        let paths = [
+            ".gitignore".into(),
+            "private.txt".into(),
+            "later.txt".into(),
+        ];
+        let review = preview_discard(r, &paths).unwrap();
+        assert!(review[1].untracked);
+        let result = discard(r, &review, true).unwrap();
+        assert_eq!(result.completed_paths, [".gitignore"]);
+        assert_eq!(result.remaining_paths, ["private.txt", "later.txt"]);
+        assert!(result.error.unwrap().contains("ignored"));
+        assert_eq!(
+            fs::read_to_string(root.join(".gitignore")).unwrap(),
+            "private.txt\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("private.txt")).unwrap(),
+            "keep\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("later.txt")).unwrap(),
+            "later\n"
+        );
+    }
+
     #[test]
     fn amend_preserves_unstaged_contents_and_blocks_stale_head_and_repository_states() {
         let repo = repository();
         let root = repo.path();
         let r = root.to_str().unwrap();
-        assert!(amend_info(r).unwrap().blocked_reason.is_some());
+        assert_eq!(
+            amend_info(r).unwrap().blocked_reason.as_deref(),
+            Some("There is no commit to amend.")
+        );
+        fs::create_dir(root.join(".git/sequencer")).unwrap();
+        assert!(amend_info(r)
+            .unwrap()
+            .blocked_reason
+            .unwrap()
+            .contains("Finish"));
+        fs::remove_dir(root.join(".git/sequencer")).unwrap();
         base_file(root, "file.txt");
+        fs::write(root.join(".git/BISECT_START"), "main\n").unwrap();
         let info = amend_info(r).unwrap();
+        assert!(info.blocked_reason.is_none());
+        fs::remove_file(root.join(".git/BISECT_START")).unwrap();
         let head = info.head_oid.unwrap();
         fs::write(root.join("file.txt"), "unstaged\n").unwrap();
         amend(r, &head, "reworded\n\nbody").unwrap();
@@ -1280,6 +1426,33 @@ mod tests {
         git(root, &["add", "file.txt"]);
         amend(r, &head, "detached").unwrap();
         assert_eq!(git(root, &["show", "HEAD:file.txt"]), "unstaged\n");
+    }
+
+    #[test]
+    fn amend_checks_the_selected_worktrees_own_operation_markers() {
+        let repo = repository();
+        let root = repo.path();
+        base_file(root, "file.txt");
+        let linked = tempfile::tempdir().unwrap();
+        let path = linked.path().to_str().unwrap();
+        git(root, &["worktree", "add", "-q", "--detach", path]);
+        let marker = git(linked.path(), &["rev-parse", "--git-path", "sequencer"]);
+        let marker = linked.path().join(marker.trim_end());
+        fs::create_dir(&marker).unwrap();
+        assert!(amend_info(path).unwrap().blocked_reason.is_some());
+        assert!(amend_info(root.to_str().unwrap())
+            .unwrap()
+            .blocked_reason
+            .is_none());
+        #[cfg(unix)]
+        {
+            fs::remove_dir(&marker).unwrap();
+            std::os::unix::fs::symlink("missing", &marker).unwrap();
+            assert!(amend_info(path)
+                .unwrap_err()
+                .message
+                .contains("symbolic link"));
+        }
     }
 
     #[cfg(unix)]
@@ -1342,6 +1515,128 @@ mod tests {
     }
 
     #[test]
+    fn recreated_staged_deletion_has_independent_diffs_and_explicit_deletion() {
+        let repo = repository();
+        let root = repo.path();
+        let r = root.to_str().unwrap();
+        base_file(root, "gone.txt");
+        git(root, &["rm", "--cached", "gone.txt"]);
+        fs::write(root.join("gone.txt"), "replacement\n").unwrap();
+        let (staged, _) = load_working_tree_file_view(r, None, "gone.txt", true).unwrap();
+        assert!(staged.original_content.starts_with("line 1\n"));
+        assert!(staged.modified_content.is_empty());
+        let (unstaged, _) = load_working_tree_file_view(r, None, "gone.txt", false).unwrap();
+        assert!(unstaged.original_content.is_empty());
+        assert_eq!(unstaged.modified_content, "replacement\n");
+        let preview = preview_discard(r, &["gone.txt".into()]).unwrap();
+        assert!(preview[0].untracked);
+        assert!(discard(r, &preview, false).is_err());
+        assert!(root.join("gone.txt").exists());
+        discard(r, &preview, true).unwrap();
+        assert!(!root.join("gone.txt").exists());
+        assert_eq!(
+            git(root, &["diff", "--cached", "--name-status"]),
+            "D\tgone.txt\n"
+        );
+    }
+
+    #[test]
+    fn unstaging_a_rename_preserves_edits_and_unrelated_index_entries() {
+        let repo = repository();
+        let root = repo.path();
+        let r = root.to_str().unwrap();
+        base_file(root, "ø old.txt");
+        git(root, &["mv", "--", "ø old.txt", "-new [file].txt"]);
+        fs::write(root.join("-new [file].txt"), "later edit\n").unwrap();
+        fs::write(root.join("ø old.txt"), "replacement\n").unwrap();
+        fs::write(root.join("other.txt"), "staged\n").unwrap();
+        operations::stage(r, &["other.txt".into()]).unwrap();
+        let (replacement, _) = load_working_tree_file_view(r, None, "ø old.txt", false).unwrap();
+        assert_eq!(replacement.modified_content, "replacement\n");
+        operations::unstage(r, &["-new [file].txt".into()]).unwrap();
+        assert_eq!(
+            git(root, &["diff", "--cached", "--name-only"]),
+            "other.txt\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("-new [file].txt")).unwrap(),
+            "later edit\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("ø old.txt")).unwrap(),
+            "replacement\n"
+        );
+        let files = crate::git::repository::load_commit_files_from_root(r, "HEAD").unwrap();
+        assert_eq!(files[0].path, "ø old.txt");
+    }
+
+    #[test]
+    fn file_to_directory_replacement_cannot_stage_or_unstage_unselected_children() {
+        let repo = repository();
+        let root = repo.path();
+        let r = root.to_str().unwrap();
+        base_file(root, "old");
+        fs::rename(root.join("old"), root.join("new")).unwrap();
+        fs::create_dir(root.join("old")).unwrap();
+        fs::write(root.join("old/private"), "keep local\n").unwrap();
+        assert!(operations::stage(r, &["old".into()]).is_err());
+        assert_eq!(git(root, &["diff", "--cached"]), "");
+        operations::stage(r, &["old".into(), "old/private".into(), "new".into()]).unwrap();
+        let prior = git(root, &["diff", "--cached"]);
+        assert!(operations::unstage(r, &["new".into()]).is_err());
+        assert_eq!(git(root, &["diff", "--cached"]), prior);
+        operations::unstage(r, &[]).unwrap();
+        assert_eq!(git(root, &["diff", "--cached"]), "");
+        assert_eq!(
+            fs::read_to_string(root.join("old/private")).unwrap(),
+            "keep local\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commit_all_hook_rejection_keeps_the_index_and_original_head() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = repository();
+        let root = repo.path();
+        let r = root.to_str().unwrap();
+        git(root, &["config", "core.hooksPath", ".git/hooks"]);
+        fs::write(root.join("first.txt"), "initial\n").unwrap();
+        operations::stage_all_and_commit(r, "first commit").unwrap();
+        let head = git(root, &["rev-parse", "HEAD"]);
+        fs::write(root.join("first.txt"), "new version\n").unwrap();
+        fs::write(root.join("extra.txt"), "new file\n").unwrap();
+        let hook = root.join(".git/hooks/pre-commit");
+        fs::write(&hook, "#!/bin/sh\necho rejected >&2\nexit 1\n").unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+        let error = operations::stage_all_and_commit(r, "denied").unwrap_err();
+        assert!(error.message.contains("staged"));
+        assert!(error.stderr.contains("rejected"));
+        assert_eq!(git(root, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git(root, &["show", ":first.txt"]), "new version\n");
+        assert_eq!(git(root, &["show", ":extra.txt"]), "new file\n");
+    }
+
+    #[test]
+    fn staging_large_literal_selections_keeps_unselected_files_untouched() {
+        let repo = repository();
+        let root = repo.path();
+        let r = root.to_str().unwrap();
+        let paths = (0..400)
+            .map(|i| format!("-[literal] {i} {}.txt", "a".repeat(90)))
+            .collect::<Vec<_>>();
+        for path in &paths {
+            fs::write(root.join(path), "selected\n").unwrap();
+        }
+        fs::write(root.join("leave.txt"), "leave\n").unwrap();
+        operations::stage(r, &paths).unwrap();
+        assert_eq!(git(root, &["ls-files"]).lines().count(), paths.len());
+        operations::unstage(r, &paths).unwrap();
+        assert!(git(root, &["ls-files"]).is_empty());
+        assert!(paths.iter().all(|path| root.join(path).exists()));
+    }
+
+    #[test]
     fn git_hunks_respect_crlf_normalization_and_missing_final_newline() {
         let repo = repository();
         let root = repo.path();
@@ -1397,6 +1692,8 @@ mod tests {
         let repo = repository();
         let root = repo.path();
         let r = root.to_str().unwrap();
+        #[cfg(unix)]
+        git(root, &["config", "core.hooksPath", ".git/hooks"]);
         base_file(root, "file.txt");
         fs::write(root.join("file.txt"), b"binary\0content").unwrap();
         assert!(preview_hunks(r, "file.txt", false)
@@ -1420,13 +1717,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn discard_reports_completed_and_remaining_paths_after_external_change() {
-        let repo = repository();
-        let root = repo.path();
-        let r = root.to_str().unwrap();
-        base_file(root, "file.txt");
-        fs::write(root.join(".gitattributes"), "file.txt filter=change-next\n").unwrap();
+    fn configure_change_next_filter(root: &Path) {
         git(
             root,
             &[
@@ -1435,6 +1726,30 @@ mod tests {
                 "cat; printf newer > next.txt",
             ],
         );
+    }
+
+    fn commit_discard_files(root: &Path, paths: &[String]) {
+        for path in paths {
+            fs::write(root.join(path), "base\n").unwrap();
+        }
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+    }
+
+    fn edit_discard_files(root: &Path, paths: &[String]) {
+        for path in paths {
+            fs::write(root.join(path), "edit\n").unwrap();
+        }
+    }
+
+    #[test]
+    fn discard_reports_completed_and_remaining_paths_after_external_change() {
+        let repo = repository();
+        let root = repo.path();
+        let r = root.to_str().unwrap();
+        base_file(root, "file.txt");
+        fs::write(root.join(".gitattributes"), "file.txt filter=change-next\n").unwrap();
+        configure_change_next_filter(root);
         fs::write(root.join("file.txt"), "unstaged\n").unwrap();
         fs::write(root.join("next.txt"), "before\n").unwrap();
         let p = preview_discard(r, &["file.txt".into(), "next.txt".into()]).unwrap();
@@ -1476,14 +1791,8 @@ mod tests {
             let paths = (0..count)
                 .map(|i| format!("file [{i}].txt"))
                 .collect::<Vec<_>>();
-            for path in &paths {
-                fs::write(root.join(path), "base\n").unwrap();
-            }
-            git(root, &["add", "."]);
-            git(root, &["commit", "-qm", "base"]);
-            for path in &paths {
-                fs::write(root.join(path), "edit\n").unwrap();
-            }
+            commit_discard_files(root, &paths);
+            edit_discard_files(root, &paths);
             test_metrics::take();
             let review = preview_discard(r, &paths).unwrap();
             assert_eq!(test_metrics::take(), (3, count, count * 5));
@@ -1518,10 +1827,15 @@ mod tests {
             fs::read_to_string(root.join("file.txt")).unwrap(),
             "later\n"
         );
-        fs::write(root.join("file.txt"), "first\n").unwrap();
+        fs::write(root.join("file.txt"), "third\n").unwrap();
         git(root, &["add", "file.txt"]);
-        fs::write(root.join("file.txt"), "later\n").unwrap();
+        fs::write(root.join("file.txt"), "first\n").unwrap();
         assert!(discard(r, &review, false).is_err());
+        assert_eq!(
+            fs::read_to_string(root.join("file.txt")).unwrap(),
+            "first\n"
+        );
+        fs::write(root.join("file.txt"), "later\n").unwrap();
         let review = preview_discard(r, &["file.txt".into()]).unwrap();
         git(root, &["commit", "--allow-empty", "-qm", "new HEAD"]);
         assert!(discard(r, &review, false).is_err());
@@ -1536,28 +1850,16 @@ mod tests {
         let repo = repository();
         let root = repo.path();
         let r = root.to_str().unwrap();
-        for path in ["first.txt", "next.txt"] {
-            fs::write(root.join(path), "base\n").unwrap();
-        }
-        git(root, &["add", "."]);
-        git(root, &["commit", "-qm", "base"]);
+        let paths = ["first.txt".into(), "next.txt".into()];
+        commit_discard_files(root, &paths);
         fs::write(
             root.join(".gitattributes"),
             "first.txt filter=change-next\n",
         )
         .unwrap();
-        git(
-            root,
-            &[
-                "config",
-                "filter.change-next.smudge",
-                "cat; printf newer > next.txt",
-            ],
-        );
-        for path in ["first.txt", "next.txt"] {
-            fs::write(root.join(path), "edit\n").unwrap();
-        }
-        let review = preview_discard(r, &["first.txt".into(), "next.txt".into()]).unwrap();
+        configure_change_next_filter(root);
+        edit_discard_files(root, &paths);
+        let review = preview_discard(r, &paths).unwrap();
         let result = discard(r, &review, false).unwrap();
         assert_eq!(result.completed_paths, ["first.txt"]);
         assert_eq!(result.remaining_paths, ["next.txt"]);
@@ -1570,31 +1872,22 @@ mod tests {
         let repo = repository();
         let root = repo.path();
         let r = root.to_str().unwrap();
+        let paths = [
+            ".gitattributes".into(),
+            "first.txt".into(),
+            "next.txt".into(),
+        ];
         fs::write(
             root.join(".gitattributes"),
             "first.txt filter=change-next\n",
         )
         .unwrap();
-        for path in ["first.txt", "next.txt"] {
-            fs::write(root.join(path), "base\n").unwrap();
-        }
-        git(root, &["add", "."]);
-        git(root, &["commit", "-qm", "base"]);
+        commit_discard_files(root, &paths[1..]);
         fs::write(root.join(".gitattributes"), "first.txt -filter\n").unwrap();
-        git(
-            root,
-            &[
-                "config",
-                "filter.change-next.smudge",
-                "cat; printf newer > next.txt",
-            ],
-        );
-        for path in ["first.txt", "next.txt"] {
-            fs::write(root.join(path), "edit\n").unwrap();
-        }
+        configure_change_next_filter(root);
+        edit_discard_files(root, &paths[1..]);
         // Restoring the attributes first enables the indexed filter even on
         // Git versions that otherwise consult the disabled worktree version.
-        let paths = [".gitattributes".into(), "first.txt".into(), "next.txt".into()];
         assert!(prepare_discard(r, &paths, true).unwrap().filtered);
         let review = preview_discard(r, &paths).unwrap();
         let result = discard(r, &review, false).unwrap();
@@ -1612,14 +1905,8 @@ mod tests {
         let root = repo.path();
         let r = root.to_str().unwrap();
         let paths = ["a.txt".to_string(), "b.txt".to_string()];
-        for path in &paths {
-            fs::write(root.join(path), "base\n").unwrap();
-        }
-        git(root, &["add", "."]);
-        git(root, &["commit", "-qm", "base"]);
-        for path in &paths {
-            fs::write(root.join(path), "edit\n").unwrap();
-        }
+        commit_discard_files(root, &paths);
+        edit_discard_files(root, &paths);
         let review = preview_discard(r, &paths).unwrap();
         // Permit reading/writing, but refuse deletion while this handle lives.
         // Git can restore a.txt, then cannot unlink b.txt for checkout.

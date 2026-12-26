@@ -5,7 +5,8 @@
  * (`v0.1.2-nightly.20261021.3473`).
  *
  * Divergences from upstream:
- * - Absent HTTP trace IDs are omitted: `optionalKey` rejects explicit undefined.
+ * - HTTP failures share direct server metadata. Omit missing trace IDs because
+ *   `optionalKey` rejects explicit undefined.
  * - The relay error mapping (`relayProtectedError`, `mapManagedRelayError`,
  *   `mapRemoteDpopEnvironmentError`) is gone: GitGui has no relay and no DPoP.
  */
@@ -47,71 +48,61 @@ export function mapRemoteEnvironmentError(
   error: RemoteEnvironmentAuthError,
   _connectionMethod: ClientConnectionMethod = "direct",
 ): ConnectionAttemptError {
-  const unreachableHop = "server" as const;
-  const via = "direct" as const;
+  const metadata = {
+    hop: "server",
+    via: "direct",
+    ...("traceId" in error && error.traceId !== undefined ? { traceId: error.traceId } : {}),
+  } as const;
   switch (error._tag) {
     case "EnvironmentAuthInvalidError":
       return new ConnectionBlockedError({
         reason: "authentication",
         detail: "The environment credential is invalid.",
-        ...(error.traceId === undefined ? {} : { traceId: error.traceId }),
-        hop: "server",
-        via,
+        ...metadata,
       });
     case "EnvironmentScopeRequiredError":
     case "EnvironmentOperationForbiddenError":
       return new ConnectionBlockedError({
         reason: "permission",
         detail: "The environment credential does not grant the required access.",
-        ...(error.traceId === undefined ? {} : { traceId: error.traceId }),
-        hop: "server",
-        via,
+        ...metadata,
       });
     case "EnvironmentRequestInvalidError":
       return new ConnectionBlockedError({
         reason: "configuration",
         detail: "The environment rejected the authentication request.",
-        ...(error.traceId === undefined ? {} : { traceId: error.traceId }),
-        hop: "server",
-        via,
+        ...metadata,
       });
     case "EnvironmentResourceNotFoundError":
       return new ConnectionBlockedError({
         reason: "configuration",
         detail: "The environment endpoint could not be found.",
-        ...(error.traceId === undefined ? {} : { traceId: error.traceId }),
-        hop: "server",
-        via,
+        ...metadata,
       });
     case "RemoteEnvironmentAuthTimeoutError":
       return new ConnectionTransientError({
         reason: "timeout",
-        detail: `${error.message}`,
-        hop: unreachableHop,
-        via,
+        detail: error.message,
+        ...metadata,
       });
     case "RemoteEnvironmentAuthFetchError":
       return new ConnectionTransientError({
         reason: "network",
-        detail: `${error.message}`,
-        hop: unreachableHop,
-        via,
+        detail: error.message,
+        ...metadata,
       });
     case "EnvironmentInternalError":
       return new ConnectionTransientError({
         reason: "remote-unavailable",
         detail: "The environment could not authorize the connection.",
-        ...(error.traceId === undefined ? {} : { traceId: error.traceId }),
-        hop: "server",
-        via,
+        ...metadata,
       });
     case "RemoteEnvironmentAuthInvalidJsonError":
     case "RemoteEnvironmentAuthUndeclaredStatusError":
       return new ConnectionTransientError({
         reason: "remote-unavailable",
         detail: error.message,
-        hop: "server",
-        via,
+        ...metadata,
       });
   }
 }

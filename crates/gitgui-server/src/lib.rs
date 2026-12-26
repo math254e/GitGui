@@ -1,8 +1,8 @@
 //! Standalone GitGui HTTP/WebSocket host.
 //!
 //! The server owns the repository catalog for the machine on which it runs.
-//! Clients receive stable repository IDs and use those IDs for all read
-//! operations; repository paths never cross the wire after catalog lookup.
+//! Clients use server-issued IDs for repository-scoped reads. Summaries and
+//! snapshots also include paths for display.
 
 mod auth;
 mod environment_label;
@@ -50,8 +50,7 @@ use gitgui_core::git::{
         load_commit_working_tree_file_diff as load_core_commit_working_tree_file_diff,
         load_commit_working_tree_files as load_core_commit_working_tree_files,
         load_repository_for_display as load_core_repository,
-        load_repository_graph as load_core_repository_graph,
-        load_repository_status as load_core_repository_status, load_repository_status_from_root,
+        load_repository_graph as load_core_repository_graph, load_repository_status_from_root,
         load_working_tree_file_diff as load_core_working_tree_file_diff, resolve_repository,
     },
 };
@@ -85,7 +84,7 @@ use gitgui_protocol::{
     GraphEdgeType as ProtocolGraphEdgeType, MAX_GRAPH_TARGETS, MAX_PREFETCH_COMMIT_DIFF_TARGETS,
     MAX_PREFETCH_COMMIT_HASHES, METHOD_GIT_AMEND, METHOD_GIT_AMEND_INFO, METHOD_GIT_APPLY_HUNKS,
     METHOD_GIT_BRANCH_CREATE, METHOD_GIT_BRANCH_DELETE, METHOD_GIT_BRANCH_LIST,
-    METHOD_GIT_BRANCH_RENAME, METHOD_GIT_BRANCH_SWITCH, METHOD_GIT_COMMIT,
+    METHOD_GIT_BRANCH_RENAME, METHOD_GIT_BRANCH_RESTORE, METHOD_GIT_BRANCH_SWITCH, METHOD_GIT_COMMIT,
     METHOD_GIT_COMMIT_FILE_DIFF, METHOD_GIT_COMMIT_FILES, METHOD_GIT_DISCARD,
     METHOD_GIT_DISCARD_PREVIEW, METHOD_GIT_FETCH, METHOD_GIT_HUNK_PREVIEW,
     METHOD_GIT_PREFETCH_COMMIT_DIFFS, METHOD_GIT_PREFETCH_COMMIT_FILES, METHOD_GIT_PULL,
@@ -126,6 +125,7 @@ use std::{
     error::Error,
     fmt::{self, Display, Formatter},
     fs::{self, OpenOptions},
+    future::Future,
     io::{self, Write},
     net::{IpAddr, SocketAddr},
     path::{Component, Path, PathBuf},
@@ -171,7 +171,7 @@ pub const DEFAULT_ALLOWED_ORIGINS: &[&str] = &[
     "gitgui://app",
 ];
 
-/// Default bind IP. Loopback is required until authentication exists.
+/// Default bind IP.
 pub const DEFAULT_BIND_IP: &str = "127.0.0.1";
 /// Port `0` asks the operating system for an available ephemeral port.
 pub const DEFAULT_PORT: u16 = 0;
@@ -300,38 +300,18 @@ impl ServerConfig {
 
         let mut args = args.into_iter().map(Into::into).skip(1);
         while let Some(argument) = args.next() {
+            let mut value = || {
+                args.next().ok_or_else(|| ConfigError::MissingValue {
+                    flag: argument.clone(),
+                })
+            };
             match argument.as_str() {
-                "--bind" | "--bind-addr" => {
-                    let value = args.next().ok_or_else(|| ConfigError::MissingValue {
-                        flag: argument.clone(),
-                    })?;
-                    config.bind_addr.set_ip(parse_ip(&value)?);
-                }
-                "--port" => {
-                    let value = args.next().ok_or_else(|| ConfigError::MissingValue {
-                        flag: argument.clone(),
-                    })?;
-                    config.bind_addr.set_port(parse_port(&value)?);
-                }
-                "--data-dir" => {
-                    let value = args.next().ok_or_else(|| ConfigError::MissingValue {
-                        flag: argument.clone(),
-                    })?;
-                    config.data_dir = Some(parse_data_dir(&value)?);
-                }
+                "--bind" | "--bind-addr" => config.bind_addr.set_ip(parse_ip(&value()?)?),
+                "--port" => config.bind_addr.set_port(parse_port(&value()?)?),
+                "--data-dir" => config.data_dir = Some(parse_data_dir(&value()?)?),
                 "--ephemeral" => config.data_dir = None,
-                "--repository" | "--repo" => {
-                    let value = args.next().ok_or_else(|| ConfigError::MissingValue {
-                        flag: argument.clone(),
-                    })?;
-                    config.repository_paths.push(value);
-                }
-                "--web-dir" => {
-                    let value = args.next().ok_or_else(|| ConfigError::MissingValue {
-                        flag: argument.clone(),
-                    })?;
-                    config.web_dir = Some(parse_web_dir(&value)?);
-                }
+                "--repository" | "--repo" => config.repository_paths.push(value()?),
+                "--web-dir" => config.web_dir = Some(parse_web_dir(&value()?)?),
                 "--help" | "-h" => return Err(ConfigError::HelpRequested),
                 "--version" | "-V" => return Err(ConfigError::VersionRequested),
                 unknown => return Err(ConfigError::UnknownArgument(unknown.to_string())),
@@ -415,7 +395,7 @@ impl Error for ServerError {
 /// A running server started through [`start`].
 pub struct ServerHandle {
     local_addr: SocketAddr,
-    shutdown: Option<oneshot::Sender<()>>,
+    shutdown: oneshot::Sender<()>,
     task: JoinHandle<Result<(), std::io::Error>>,
     #[cfg(test)]
     state: Arc<ServerState>,
@@ -426,12 +406,8 @@ impl ServerHandle {
         self.local_addr
     }
 
-    pub async fn shutdown(mut self) -> Result<(), ServerError> {
-        let _ = self
-            .shutdown
-            .take()
-            .expect("shutdown sender is present")
-            .send(());
+    pub async fn shutdown(self) -> Result<(), ServerError> {
+        let _ = self.shutdown.send(());
         self.task
             .await
             .map_err(ServerError::Join)?
@@ -441,65 +417,20 @@ impl ServerHandle {
 
 /// Starts a server in a background Tokio task and returns its actual bound address.
 pub async fn start(config: ServerConfig) -> Result<ServerHandle, ServerError> {
-    validate_bind_security(&config).map_err(ServerError::Configuration)?;
-    #[cfg(target_os = "linux")]
-    let host = ssh_host::HostGuard::begin(&config, None)?.map(Arc::new);
-    let startup = prepare_startup(&config)
-        .await
-        .map_err(ServerError::Configuration)?;
-    let mut config = config;
-    config.server_id = startup.server_id;
-    let web_dir = resolve_web_dir(&config).map_err(ServerError::Configuration)?;
-
-    let listener = TcpListener::bind(config.bind_addr).await?;
-    let local_addr = listener.local_addr()?;
-    let state = initialize_state(&config, local_addr, startup.repositories, false).await?;
-    #[cfg(target_os = "linux")]
-    if let Some(host) = &host {
-        host.ready(&state)?;
-    }
-    let watcher = tokio::spawn(watching::run(Arc::downgrade(&state)));
-    let stash_worker = tokio::spawn(stash_preparation::run(Arc::downgrade(&state)));
-    let router = router(state.clone(), web_dir);
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let shutdown_state = state.clone();
-    #[cfg(target_os = "linux")]
-    let shutdown_host = host.clone();
-    #[cfg(test)]
-    let handle_state = state.clone();
-    let task = tokio::spawn(async move {
-        let result = axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
-                tokio::select! {
-                    _ = shutdown_rx => {},
-                    _ = async {
-                        #[cfg(target_os = "linux")]
-                        if let Some(host) = &shutdown_host { host.run(&shutdown_state).await; return; }
-                        std::future::pending::<()>().await;
-                    } => {},
-                }
-                // Axum signals completion before its signal task is dropped.
-                // Release this clone before the server task can release its own.
-                #[cfg(target_os = "linux")]
-                drop(shutdown_host);
-                shutdown_state
-                    .set_lifecycle(ServerLifecycle::Stopping)
-                    .await;
-            })
-            .await;
-        finish_shutdown(&state, watcher, stash_worker).await;
-        #[cfg(target_os = "linux")]
-        drop(host);
-        result
-    });
-
-    log_bind_address(local_addr, &config);
+    let (shutdown, shutdown_rx) = oneshot::channel();
+    let (local_addr, state, serve) = bind_server(config, None, None, async move {
+        // Dropping the handle also requests a graceful shutdown.
+        let _ = shutdown_rx.await;
+    })
+    .await?;
+    let task = tokio::spawn(serve);
+    log_bind_address(local_addr, &state.auth);
     Ok(ServerHandle {
         local_addr,
-        shutdown: Some(shutdown_tx),
+        shutdown,
         task,
         #[cfg(test)]
-        state: handle_state,
+        state,
     })
 }
 
@@ -521,15 +452,32 @@ async fn run_internal(
     control: Option<tokio::sync::mpsc::Receiver<local_control::Input>>,
     managed_instance: Option<String>,
 ) -> Result<(), ServerError> {
+    let (local_addr, state, serve) =
+        bind_server(config, control, managed_instance, shutdown_signal()).await?;
+    log_bind_address(local_addr, &state.auth);
+    emit_ready_line(local_addr);
+    serve.await.map_err(ServerError::Io)
+}
+
+async fn bind_server(
+    mut config: ServerConfig,
+    control: Option<tokio::sync::mpsc::Receiver<local_control::Input>>,
+    managed_instance: Option<String>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<
+    (
+        SocketAddr,
+        Arc<ServerState>,
+        impl Future<Output = io::Result<()>>,
+    ),
+    ServerError,
+> {
     validate_bind_security(&config).map_err(ServerError::Configuration)?;
     #[cfg(target_os = "linux")]
     let host = ssh_host::HostGuard::begin(&config, managed_instance.as_deref())?.map(Arc::new);
-    #[cfg(not(target_os = "linux"))]
-    let _ = managed_instance;
     let startup = prepare_startup(&config)
         .await
         .map_err(ServerError::Configuration)?;
-    let mut config = config;
     config.server_id = startup.server_id;
     let web_dir = resolve_web_dir(&config).map_err(ServerError::Configuration)?;
 
@@ -550,16 +498,14 @@ async fn run_internal(
     let stash_worker = tokio::spawn(stash_preparation::run(Arc::downgrade(&state)));
     let router = router(state.clone(), web_dir);
 
-    log_bind_address(local_addr, &config);
-    emit_ready_line(local_addr);
     let shutdown_state = state.clone();
     #[cfg(target_os = "linux")]
     let shutdown_host = host.clone();
-    let result = axum::serve(listener, router)
+    let server = axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             let state = shutdown_state;
             tokio::select! {
-                _ = shutdown_signal(state.clone()) => {},
+                _ = shutdown => {},
                 _ = async {
                     #[cfg(target_os = "linux")]
                     if let Some(host) = &shutdown_host { host.run(&state).await; return; }
@@ -576,13 +522,16 @@ async fn run_internal(
             #[cfg(target_os = "linux")]
             drop(shutdown_host);
             state.set_lifecycle(ServerLifecycle::Stopping).await;
-        })
-        .await
-        .map_err(ServerError::Io);
-    finish_shutdown(&state, watcher, stash_worker).await;
-    #[cfg(target_os = "linux")]
-    drop(host);
-    result
+        });
+    let handle_state = state.clone();
+    let serve = async move {
+        let result = server.await;
+        finish_shutdown(&state, watcher, stash_worker).await;
+        #[cfg(target_os = "linux")]
+        drop(host);
+        result
+    };
+    Ok((local_addr, handle_state, serve))
 }
 
 async fn initialize_state(
@@ -595,7 +544,7 @@ async fn initialize_state(
     if let Some(data_dir) = config.data_dir.clone() {
         let required = managed_auth
             || config.bootstrap_token.is_some()
-            || AuthStore::authentication_required(&data_dir).map_err(|_| {
+            || auth::authentication_required(&data_dir).map_err(|_| {
                 ServerError::Configuration(
                     "Could not read persistent environment authentication policy".into(),
                 )
@@ -769,26 +718,28 @@ struct TokenExchangeRequest {
     scope: Option<String>,
 }
 
-async fn exchange_token(
-    State(state): State<Arc<ServerState>>,
-    Form(request): Form<TokenExchangeRequest>,
-) -> Response {
-    match state
-        .auth
-        .exchange(&request.subject_token, request.scope.as_deref())
-        .await
-    {
+fn auth_response<T: Serialize>(result: Result<T, AuthError>) -> Response {
+    match result {
         Ok(response) => Json(response).into_response(),
         Err(error) => auth_error_response(error),
     }
 }
 
+async fn exchange_token(
+    State(state): State<Arc<ServerState>>,
+    Form(request): Form<TokenExchangeRequest>,
+) -> Response {
+    auth_response(
+        state
+            .auth
+            .exchange(&request.subject_token, request.scope.as_deref())
+            .await,
+    )
+}
+
 async fn auth_session(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
     let token = bearer_token(&headers).unwrap_or_default();
-    match state.auth.session(token).await {
-        Ok(session) => Json(session).into_response(),
-        Err(error) => auth_error_response(error),
-    }
+    auth_response(state.auth.session(token).await)
 }
 
 async fn issue_websocket_ticket(
@@ -796,10 +747,7 @@ async fn issue_websocket_ticket(
     headers: HeaderMap,
 ) -> Response {
     let token = bearer_token(&headers).unwrap_or_default();
-    match state.auth.issue_websocket_ticket(token).await {
-        Ok(ticket) => Json(ticket).into_response(),
-        Err(error) => auth_error_response(error),
-    }
+    auth_response(state.auth.issue_websocket_ticket(token).await)
 }
 
 async fn issue_pairing_credential(
@@ -807,10 +755,7 @@ async fn issue_pairing_credential(
     headers: HeaderMap,
 ) -> Response {
     let token = bearer_token(&headers).unwrap_or_default();
-    match state.auth.issue_pairing_credential(token).await {
-        Ok(credential) => Json(credential).into_response(),
-        Err(error) => auth_error_response(error),
-    }
+    auth_response(state.auth.issue_pairing_credential(token).await)
 }
 
 async fn websocket(
@@ -978,12 +923,9 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<ServerState>, session: 
                         break;
                     }
                 }
-                Ok(Message::Ping(payload)) => {
-                    if socket.send(Message::Pong(payload)).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(Message::Pong(_)) => {}
+                // Axum already queued the pong. Flush before any RPC/event write.
+                Ok(Message::Ping(_)) if socket.flush().await.is_err() => break,
+                Ok(Message::Ping(_) | Message::Pong(_)) => {}
                 Ok(Message::Close(_)) => {
                     let _ = socket.close().await;
                     break;
@@ -1028,8 +970,31 @@ async fn process_text_frame(
         }
         return Ok(());
     }
-    let result = parse_request(text);
-    process_request_result(socket, queue, session, result, request_id_from_text(text)).await
+    let request = match parse_request(text) {
+        Ok(request) => request,
+        Err(error) => {
+            return match request_id_from_text(text) {
+                Some(id) => send_json(socket, &ResponseEnvelope::error(id, error)).await,
+                None => send_json(socket, &ProtocolErrorMessage::new(error)).await,
+            };
+        }
+    };
+    // Check scope before admission: saturation or cancellation must not
+    // turn a forbidden operation into a different outcome.
+    if let Some(error) = authorization_error(&request.method, session) {
+        return send_json(socket, &ResponseEnvelope::error(request.id, error)).await;
+    }
+    let id = request.id.clone();
+    match queue.push(request) {
+        Ok(()) => Ok(()),
+        Err(code) => {
+            let response = ResponseEnvelope::error(
+                id,
+                ProtocolError::new(code, "RPC admission limit or duplicate request ID"),
+            );
+            send_json(socket, &response).await
+        }
+    }
 }
 
 fn parse_request(text: &str) -> Result<RequestEnvelope, ProtocolError> {
@@ -1056,39 +1021,6 @@ fn parse_request(text: &str) -> Result<RequestEnvelope, ProtocolError> {
     Ok(request)
 }
 
-async fn process_request_result(
-    socket: &mut WebSocket,
-    queue: &mut rpc_queue::RequestQueue,
-    session: &AuthSession,
-    result: Result<RequestEnvelope, ProtocolError>,
-    request_id: Option<String>,
-) -> Result<(), ()> {
-    match result {
-        Ok(request) => {
-            let id = request.id.clone();
-            // Check scope before admission: saturation or cancellation must not
-            // turn a forbidden operation into a different outcome.
-            if let Some(error) = authorization_error(&request.method, session) {
-                return send_json(socket, &ResponseEnvelope::error(id, error)).await;
-            }
-            match queue.push(request) {
-                Ok(()) => Ok(()),
-                Err(code) => {
-                    let response = ResponseEnvelope::error(
-                        id,
-                        ProtocolError::new(code, "RPC admission limit or duplicate request ID"),
-                    );
-                    send_json(socket, &response).await
-                }
-            }
-        }
-        Err(error) => match request_id {
-            Some(id) => send_json(socket, &ResponseEnvelope::error(id, error)).await,
-            None => send_json(socket, &ProtocolErrorMessage::new(error)).await,
-        },
-    }
-}
-
 fn request_id_from_text(text: &str) -> Option<String> {
     serde_json::from_str::<Value>(text)
         .ok()
@@ -1111,11 +1043,10 @@ async fn dispatch_authorized(
     }
     // Every repository-scoped request may start Git (even a read can refresh
     // caches/catalog state). Pause them all to hold a genuinely quiet barrier.
-    let _work = if required_scope_for_method(&request.method).is_some()
-        && !matches!(
-            request.method.as_str(),
-            METHOD_SERVER_GET_INFO | METHOD_SERVER_GET_STATUS
-        ) {
+    let _work = if !matches!(
+        request.method.as_str(),
+        METHOD_SERVER_GET_INFO | METHOD_SERVER_GET_STATUS
+    ) {
         match state.work.enter() {
             Some(work) => Some(work),
             None => {
@@ -1161,6 +1092,7 @@ fn required_scope_for_method(method: &str) -> Option<&'static str> {
         METHOD_GIT_STAGE
         | METHOD_GIT_UNSTAGE
         | METHOD_GIT_APPLY_HUNKS
+        | gitgui_protocol::METHOD_GIT_CONFLICT_RESOLVE
         | METHOD_GIT_DISCARD
         | METHOD_GIT_AMEND
         | METHOD_GIT_COMMIT
@@ -1182,6 +1114,7 @@ fn required_scope_for_method(method: &str) -> Option<&'static str> {
         | gitgui_protocol::METHOD_GIT_COMMIT_CHECKOUT
         | METHOD_GIT_BRANCH_RENAME
         | METHOD_GIT_BRANCH_DELETE
+        | METHOD_GIT_BRANCH_RESTORE
         | METHOD_GIT_WORKTREE_REMOVE
         | gitgui_protocol::METHOD_GIT_WORKTREE_CREATE
         | METHOD_GIT_STASH_PUSH
@@ -1202,6 +1135,7 @@ fn required_scope_for_method(method: &str) -> Option<&'static str> {
         | gitgui_protocol::METHOD_GIT_INTEGRATION_REVIEW
         | gitgui_protocol::METHOD_GIT_REWRITE_PUSH_REVIEW
         | METHOD_GIT_TAG_DETAILS
+        | gitgui_protocol::METHOD_GIT_CONFLICT_REVIEW
         | METHOD_GIT_HUNK_PREVIEW
         | METHOD_GIT_DISCARD_PREVIEW
         | METHOD_GIT_AMEND_INFO
@@ -1256,7 +1190,9 @@ async fn dispatch(request: RequestEnvelope, state: &ServerState) -> ResponseEnve
         METHOD_GIT_PREFETCH_COMMIT_DIFFS => {
             git_prefetch_commit_diffs(request.id, request.params, state).await
         }
-        METHOD_GIT_HUNK_PREVIEW
+        gitgui_protocol::METHOD_GIT_CONFLICT_REVIEW
+        | gitgui_protocol::METHOD_GIT_CONFLICT_RESOLVE
+        | METHOD_GIT_HUNK_PREVIEW
         | METHOD_GIT_APPLY_HUNKS
         | METHOD_GIT_DISCARD_PREVIEW
         | METHOD_GIT_DISCARD
@@ -1264,8 +1200,9 @@ async fn dispatch(request: RequestEnvelope, state: &ServerState) -> ResponseEnve
         | METHOD_GIT_AMEND => {
             git_working_tree(request.id, &request.method, request.params, state).await
         }
-        METHOD_GIT_STAGE => git_stage(request.id, request.params, state).await,
-        METHOD_GIT_UNSTAGE => git_unstage(request.id, request.params, state).await,
+        METHOD_GIT_STAGE | METHOD_GIT_UNSTAGE => {
+            git_stage(request.id, &request.method, request.params, state).await
+        }
         METHOD_GIT_COMMIT => git_commit(request.id, request.params, state).await,
         METHOD_GIT_FETCH => git_fetch(request.id, request.params, state).await,
         METHOD_GIT_PULL => git_pull(request.id, request.params, state).await,
@@ -1291,7 +1228,7 @@ async fn dispatch(request: RequestEnvelope, state: &ServerState) -> ResponseEnve
         METHOD_GIT_TAG_APPLY_FETCH => git_tag_apply_fetch(request.id, request.params, state).await,
         METHOD_GIT_BRANCH_SWITCH => git_branch_switch(request.id, request.params, state).await,
         gitgui_protocol::METHOD_GIT_COMMIT_CHECKOUT => git_commit_checkout(request.id, request.params, state).await,
-        METHOD_GIT_BRANCH_RENAME | METHOD_GIT_BRANCH_DELETE => {
+        METHOD_GIT_BRANCH_RENAME | METHOD_GIT_BRANCH_DELETE | METHOD_GIT_BRANCH_RESTORE => {
             git_branch_mutation(request.id, &request.method, request.params, state).await
         }
         METHOD_GIT_WORKTREE_REMOVE => git_worktree_remove(request.id, request.params, state).await,
@@ -1327,6 +1264,11 @@ async fn repositories_list(request_id: String, state: &ServerState) -> ResponseE
     )
 }
 
+fn catalog_persistence_error(request_id: String, error: String) -> ResponseEnvelope {
+    warn!(error = %error, "repository catalog persistence failed");
+    internal_error(request_id, "repository catalog could not be updated")
+}
+
 async fn repositories_open(
     request_id: String,
     params: Value,
@@ -1345,7 +1287,7 @@ async fn repositories_open(
     let loaded = spawn_blocking(move || load_open_repository(&path)).await;
     let (candidate, core_snapshot) = match loaded {
         Ok(Ok(value)) => value,
-        Ok(Err(OpenRepositoryError::NotFound)) => {
+        Ok(Err(RepositoryLoadError::NotFound)) => {
             return ResponseEnvelope::error(
                 request_id,
                 ProtocolError::new(
@@ -1354,7 +1296,7 @@ async fn repositories_open(
                 ),
             );
         }
-        Ok(Err(OpenRepositoryError::Git(error))) => {
+        Ok(Err(RepositoryLoadError::Git(error))) => {
             warn!(error = %error.message, "repository open operation failed");
             return git_failure(request_id, "repository could not be loaded");
         }
@@ -1366,22 +1308,18 @@ async fn repositories_open(
 
     let repository = match state.upsert_repository(candidate).await {
         Ok(repository) => repository,
-        Err(error) => {
-            warn!(error = %error, "repository catalog persistence failed");
-            return internal_error(request_id, "repository catalog could not be updated");
-        }
+        Err(error) => return catalog_persistence_error(request_id, error),
     };
     let mut snapshot = protocol_snapshot(core_snapshot, &repository.summary);
     state
         .prepare_stashes(&repository, &mut snapshot, cache_generation)
         .await;
-    let repository_summary = repository.summary.clone();
 
     response_success(
         request_id,
         RepositoriesOpenResult {
-            repository: repository_summary.clone(),
-            snapshot: normalize_snapshot(snapshot, &repository_summary),
+            repository: repository.summary,
+            snapshot,
         },
     )
 }
@@ -1466,19 +1404,15 @@ async fn repositories_create(
 
     let repository = match state.upsert_repository(candidate).await {
         Ok(repository) => repository,
-        Err(error) => {
-            warn!(error = %error, "repository catalog persistence failed");
-            return internal_error(request_id, "repository catalog could not be updated");
-        }
+        Err(error) => return catalog_persistence_error(request_id, error),
     };
     let snapshot = protocol_snapshot(core_snapshot, &repository.summary);
-    let repository_summary = repository.summary.clone();
 
     response_success(
         request_id,
         RepositoriesCreateResult {
-            repository: repository_summary.clone(),
-            snapshot: normalize_snapshot(snapshot, &repository_summary),
+            repository: repository.summary,
+            snapshot,
         },
     )
 }
@@ -1500,10 +1434,7 @@ async fn repositories_remove(
     match state.remove_repository(&repository_id).await {
         Ok(true) => response_success(request_id, RepositoriesRemoveResult { repository_id }),
         Ok(false) => repository_not_configured(request_id, &repository_id),
-        Err(error) => {
-            warn!(error = %error, "repository catalog persistence failed");
-            internal_error(request_id, "repository catalog could not be updated")
-        }
+        Err(error) => catalog_persistence_error(request_id, error),
     }
 }
 
@@ -1623,29 +1554,25 @@ async fn repositories_refresh(
         Err(error) => return ResponseEnvelope::error(request_id, error),
     };
 
+    let failed = |repository_id, error| RepositoryRefreshItem {
+        repository_id,
+        repository: None,
+        snapshot: None,
+        error: Some(error),
+    };
     let mut repositories = Vec::with_capacity(params.repository_ids.len());
     for repository_id in params.repository_ids {
         if let Err(error) = validate_repository_id(&repository_id) {
-            repositories.push(RepositoryRefreshItem {
-                repository_id,
-                repository: None,
-                snapshot: None,
-                error: Some(error),
-            });
+            repositories.push(failed(repository_id, error));
             continue;
         }
 
         let cache_generation = state.stash_cache.generation();
         let Some(repository) = state.repository_with_metadata(&repository_id).await else {
-            repositories.push(RepositoryRefreshItem {
-                repository_id: repository_id.clone(),
-                repository: None,
-                snapshot: None,
-                error: Some(repository_not_configured_error(&repository_id)),
-            });
+            let error = repository_not_configured_error(&repository_id);
+            repositories.push(failed(repository_id, error));
             continue;
         };
-        let repository_summary = repository.summary.clone();
 
         let snapshot_repository = repository.clone();
         let result = spawn_blocking(move || load_snapshot(&snapshot_repository)).await;
@@ -1656,34 +1583,27 @@ async fn repositories_refresh(
                     .await;
                 repositories.push(RepositoryRefreshItem {
                     repository_id,
-                    repository: Some(repository_summary.clone()),
-                    snapshot: Some(normalize_snapshot(snapshot, &repository_summary)),
+                    repository: Some(repository.summary),
+                    snapshot: Some(snapshot),
                     error: None,
                 })
             }
-            Ok(Err(RepositoryLoadError::NotFound)) => repositories.push(RepositoryRefreshItem {
-                repository_id,
-                repository: None,
-                snapshot: None,
-                error: Some(repository_not_found_error()),
-            }),
+            Ok(Err(RepositoryLoadError::NotFound)) => {
+                repositories.push(failed(repository_id, repository_not_found_error()));
+            }
             Ok(Err(RepositoryLoadError::Git(error))) => {
                 warn!(error = %error.message, "repository refresh operation failed");
-                repositories.push(RepositoryRefreshItem {
+                repositories.push(failed(
                     repository_id,
-                    repository: None,
-                    snapshot: None,
-                    error: Some(git_failure_error("repository refresh could not be loaded")),
-                });
+                    git_failure_error("repository refresh could not be loaded"),
+                ));
             }
             Err(error) => {
                 warn!(error = %error, "repository refresh worker failed");
-                repositories.push(RepositoryRefreshItem {
+                repositories.push(failed(
                     repository_id,
-                    repository: None,
-                    snapshot: None,
-                    error: Some(git_failure_error("repository refresh worker failed")),
-                });
+                    git_failure_error("repository refresh worker failed"),
+                ));
             }
         }
     }
@@ -1713,8 +1633,8 @@ async fn git_status(request_id: String, params: Value, state: &ServerState) -> R
                 status: protocol_status(status),
             },
         ),
-        Ok(Err(StatusLoadError::NotFound)) => repository_not_found(request_id),
-        Ok(Err(StatusLoadError::Git(error))) => {
+        Ok(Err(RepositoryLoadError::NotFound)) => repository_not_found(request_id),
+        Ok(Err(RepositoryLoadError::Git(error))) => {
             warn!(error = %error.message, "Git status operation failed");
             git_failure(request_id, "Git status could not be read")
         }
@@ -1743,11 +1663,19 @@ where
         .await
         .ok_or_else(|| repository_not_configured_error(repository_id))?;
     let lock = state.git_mutation_lock(repository_id).await;
-    let _guard = lock.lock().await;
-    spawn_blocking(move || operation(&repository.operation_path))
-        .await
-        .map_err(|_| git_failure_error("Git worker failed"))?
-        .map_err(git_operation_error)
+    // A disconnected client must not release the lock while Git is writing.
+    let guard = lock.lock_owned().await;
+    let shared = stash::lock_common(state, &repository.operation_path).await?;
+    spawn_blocking(move || {
+        let _guard = guard;
+        let _shared = shared.check(&repository.operation_path)?;
+        ensure_checkout_root(&repository.operation_path).map_err(git_operation_error)?;
+        operation(&repository.operation_path).map_err(git_operation_error)
+    })
+    .await
+    .map_err(|_| {
+        git_failure_error("Git operation worker failed; refresh to inspect the current state")
+    })?
 }
 
 async fn git_working_tree(
@@ -1761,6 +1689,48 @@ async fn git_working_tree(
     // checks filesystem ancestry before reading or modifying a path.
     let result: Result<Value, ProtocolError> = async {
         match method {
+            gitgui_protocol::METHOD_GIT_CONFLICT_REVIEW => {
+                let p = parse_params::<gitgui_protocol::GitConflictReviewParams>(params, method)?;
+                validate_relative_file_path(&p.file_path)?;
+                let review = reviewed_git_operation(state, &p.repository_id, move |root| {
+                    gitgui_core::git::conflict::review(root, &p.file_path)
+                }).await?;
+                serialize_workflow_result(gitgui_protocol::GitConflictReview {
+                    revision: review.revision,
+                    base: review.base,
+                    ours: review.ours,
+                    theirs: review.theirs,
+                    worktree: review.worktree,
+                    binary: review.binary,
+                    has_ours: review.has_ours,
+                    has_theirs: review.has_theirs,
+                    marker_size: review.marker_size,
+                })
+            }
+            gitgui_protocol::METHOD_GIT_CONFLICT_RESOLVE => {
+                use gitgui_protocol::GitConflictChoice;
+                let p = parse_params::<gitgui_protocol::GitConflictResolveParams>(params, method)?;
+                validate_relative_file_path(&p.file_path)?;
+                validate_revision(&p.revision)?;
+                if matches!(p.choice, GitConflictChoice::Edited) != p.content.is_some()
+                    || p.content.as_ref().is_some_and(|text| text.len() > 1024 * 1024 || text.contains('\0'))
+                {
+                    return Err(ProtocolError::new(error_codes::INVALID_PARAMS,
+                        "Only edited resolutions accept text, up to 1 MiB."));
+                }
+                let choice = match p.choice {
+                    GitConflictChoice::Edited => "edited",
+                    GitConflictChoice::Ours => "ours",
+                    GitConflictChoice::Theirs => "theirs",
+                    GitConflictChoice::Delete => "delete",
+                };
+                reviewed_git_operation(state, &p.repository_id, move |root| {
+                    gitgui_core::git::conflict::resolve(
+                        root, &p.file_path, &p.revision, choice, p.content.as_deref(),
+                    )
+                }).await?;
+                Ok(Value::Null)
+            }
             METHOD_GIT_HUNK_PREVIEW => {
                 let p = parse_params::<GitHunkPreviewParams>(params, method)?;
                 validate_relative_file_path(&p.file_path)?;
@@ -1861,12 +1831,7 @@ async fn git_working_tree(
             }
             METHOD_GIT_AMEND => {
                 let p = parse_params::<GitAmendParams>(params, method)?;
-                validate_commit_text(&p.summary, "summary", 4096)?;
-                validate_optional_text(
-                    p.description.as_deref().unwrap_or(""),
-                    "description",
-                    64 * 1024,
-                )?;
+                validate_commit_message(&p.summary, p.description.as_deref())?;
                 if !matches!(p.expected_head.len(), 40 | 64)
                     || !p.expected_head.bytes().all(|b| b.is_ascii_hexdigit())
                 {
@@ -1915,8 +1880,13 @@ fn applied_refresh_error(mut error: ProtocolError) -> ProtocolError {
     error
 }
 
-async fn git_stage(request_id: String, params: Value, state: &ServerState) -> ResponseEnvelope {
-    let params = match parse_params::<GitPathsParams>(params, "git.stage") {
+async fn git_stage(
+    request_id: String,
+    method: &str,
+    params: Value,
+    state: &ServerState,
+) -> ResponseEnvelope {
+    let params = match parse_params::<GitPathsParams>(params, method) {
         Ok(params) => params,
         Err(error) => return ResponseEnvelope::error(request_id, error),
     };
@@ -1926,34 +1896,23 @@ async fn git_stage(request_id: String, params: Value, state: &ServerState) -> Re
         return ResponseEnvelope::error(request_id, error);
     }
 
-    let repository_id = params.repository_id.clone();
-    let paths = params.paths;
-    match run_git_action(state, &repository_id, move |root| run_stage(root, &paths)).await {
-        Ok((repository, snapshot, _)) => response_success(
+    let stage = method == METHOD_GIT_STAGE;
+    let operation = if stage { run_stage } else { run_unstage };
+    match run_git_action(
+        state,
+        &params.repository_id,
+        GitAction::Mutation,
+        move |root| operation(root, &params.paths),
+    )
+    .await
+    {
+        Ok((repository, snapshot, _)) if stage => response_success(
             request_id,
             GitStageResult {
                 repository,
                 snapshot,
             },
         ),
-        Err(error) => ResponseEnvelope::error(request_id, error),
-    }
-}
-
-async fn git_unstage(request_id: String, params: Value, state: &ServerState) -> ResponseEnvelope {
-    let params = match parse_params::<GitPathsParams>(params, "git.unstage") {
-        Ok(params) => params,
-        Err(error) => return ResponseEnvelope::error(request_id, error),
-    };
-    if let Err(error) = validate_repository_id(&params.repository_id)
-        .and_then(|_| validate_git_paths(&params.paths))
-    {
-        return ResponseEnvelope::error(request_id, error);
-    }
-
-    let repository_id = params.repository_id.clone();
-    let paths = params.paths;
-    match run_git_action(state, &repository_id, move |root| run_unstage(root, &paths)).await {
         Ok((repository, snapshot, _)) => response_success(
             request_id,
             GitUnstageResult {
@@ -1971,23 +1930,24 @@ async fn git_commit(request_id: String, params: Value, state: &ServerState) -> R
         Err(error) => return ResponseEnvelope::error(request_id, error),
     };
     if let Err(error) = validate_repository_id(&params.repository_id)
-        .and_then(|_| validate_commit_text(&params.summary, "summary", 4096))
-        .and_then(|_| {
-            params
-                .description
-                .as_deref()
-                .map(|description| validate_optional_text(description, "description", 64 * 1024))
-                .unwrap_or(Ok(()))
-        })
+        .and_then(|_| validate_commit_message(&params.summary, params.description.as_deref()))
     {
         return ResponseEnvelope::error(request_id, error);
     }
 
-    let repository_id = params.repository_id.clone();
     let message = build_commit_message(&params.summary, params.description.as_deref());
-    match run_git_action(state, &repository_id, move |root| {
-        run_commit(root, &message)
-    })
+    match run_git_action(
+        state,
+        &params.repository_id,
+        GitAction::Mutation,
+        move |root| {
+            if params.stage_all.unwrap_or(false) {
+                gitgui_core::git::operations::stage_all_and_commit(root, &message)
+            } else {
+                run_commit(root, &message)
+            }
+        },
+    )
     .await
     {
         Ok((repository, snapshot, _)) => {
@@ -2015,7 +1975,7 @@ async fn git_fetch(request_id: String, params: Value, state: &ServerState) -> Re
     if let Err(error) = validate_repository_id(&params.repository_id) {
         return ResponseEnvelope::error(request_id, error);
     }
-    match run_git_action(state, &params.repository_id, run_fetch).await {
+    match run_git_action(state, &params.repository_id, GitAction::Mutation, run_fetch).await {
         Ok((repository, snapshot, outcome)) => response_success(
             request_id,
             GitFetchResult {
@@ -2040,18 +2000,29 @@ async fn git_fetch(request_id: String, params: Value, state: &ServerState) -> Re
 }
 
 async fn git_pull(request_id: String, params: Value, state: &ServerState) -> ResponseEnvelope {
-    git_repository_action(
-        request_id,
-        params,
+    let params = match parse_params::<gitgui_protocol::GitPullParams>(params, METHOD_GIT_PULL) {
+        Ok(params) => params,
+        Err(error) => return ResponseEnvelope::error(request_id, error),
+    };
+    match run_checkout_action(
         state,
-        "git.pull",
+        &params.repository_id,
+        params.stash_before,
+        true,
         run_pull,
-        |repository, snapshot| GitPullResult {
-            repository,
-            snapshot,
-        },
     )
     .await
+    {
+        Ok((repository, snapshot, stash_issue)) => response_success(
+            request_id,
+            GitPullResult {
+                repository,
+                snapshot,
+                stash_issue,
+            },
+        ),
+        Err(error) => ResponseEnvelope::error(request_id, error),
+    }
 }
 
 async fn git_push(request_id: String, params: Value, state: &ServerState) -> ResponseEnvelope {
@@ -2062,13 +2033,14 @@ async fn git_push(request_id: String, params: Value, state: &ServerState) -> Res
     if let Err(error) = validate_repository_id(&params.repository_id) {
         return ResponseEnvelope::error(request_id, error);
     }
-    match run_git_action(state, &params.repository_id, run_push).await {
+    match run_git_action(state, &params.repository_id, GitAction::Mutation, run_push).await {
         Ok((repository, snapshot, outcome)) => response_success(
             request_id,
             GitPushResult {
                 repository,
                 snapshot,
                 tag_error: outcome.tag_error,
+                rejected_upstream: outcome.rejected_upstream,
             },
         ),
         Err(error) => ResponseEnvelope::error(request_id, error),
@@ -2085,43 +2057,86 @@ async fn git_branch_sync(request_id: String, method: &str, params: Value, state:
     }
     let pull = method == gitgui_protocol::METHOD_GIT_BRANCH_PULL;
     let gitgui_protocol::GitBranchSyncParams { repository_id, branch_ref, expected_oid } = params;
-    match run_git_action(state, &repository_id, move |root| {
+    match run_git_action(state, &repository_id, GitAction::Mutation, move |root| {
         if pull { gitgui_core::git::operations::pull_branch(root, &branch_ref, &expected_oid) }
         else { gitgui_core::git::operations::push_branch(root, &branch_ref, &expected_oid) }
     }).await {
         Ok((repository, snapshot, ())) => {
-            if pull { response_success(request_id, GitPullResult { repository, snapshot }) }
-            else { response_success(request_id, GitPushResult { repository, snapshot, tag_error: None }) }
+            if pull {
+                response_success(
+                    request_id,
+                    GitPullResult {
+                        repository,
+                        snapshot,
+                        stash_issue: None,
+                    },
+                )
+            } else {
+                response_success(
+                    request_id,
+                    GitPushResult {
+                        repository,
+                        snapshot,
+                        tag_error: None,
+                        rejected_upstream: None,
+                    },
+                )
+            }
         }
         Err(error) => ResponseEnvelope::error(request_id, error),
     }
 }
 
-async fn git_repository_action<T, F, R>(
-    request_id: String,
-    params: Value,
+/// Keep the stash and the operation under the same worktree and shared-ref locks.
+/// Pull returns to the same checkout. Switching leaves the changes on the stash.
+async fn run_checkout_action<F>(
     state: &ServerState,
-    method: &str,
+    repository_id: &str,
+    stash_before: Option<gitgui_protocol::GitStashBefore>,
+    pull: bool,
     operation: F,
-    result: R,
-) -> ResponseEnvelope
+) -> Result<(RepositorySummary, RepositorySnapshot, Option<String>), ProtocolError>
 where
     F: FnOnce(&str) -> Result<(), GitError> + Send + 'static,
-    R: FnOnce(RepositorySummary, RepositorySnapshot) -> T,
-    T: Serialize,
 {
-    let params = match parse_params::<GitRepositoryParams>(params, method) {
-        Ok(params) => params,
-        Err(error) => return ResponseEnvelope::error(request_id, error),
+    validate_repository_id(repository_id)?;
+    let Some(review) = stash_before else {
+        return run_git_action(state, repository_id, GitAction::Mutation, operation)
+            .await
+            .map(|(repository, snapshot, ())| (repository, snapshot, None));
     };
-    if let Err(error) = validate_repository_id(&params.repository_id) {
-        return ResponseEnvelope::error(request_id, error);
-    }
-
-    match run_git_action(state, &params.repository_id, operation).await {
-        Ok((repository, snapshot, _)) => response_success(request_id, result(repository, snapshot)),
-        Err(error) => ResponseEnvelope::error(request_id, error),
-    }
+    validate_object_id(&review.expected_head)?;
+    let repository = state
+        .repository(repository_id)
+        .await
+        .ok_or_else(|| repository_not_configured_error(repository_id))?;
+    stash::mutate(state, repository_id, move |root| {
+        let check = || {
+            gitgui_core::git::operations::verify_checkout(
+                root,
+                &review.expected_head,
+                review.expected_branch.as_deref(),
+            )
+        };
+        check().map_err(git_operation_error)?;
+        let ((), stash_issue) = gitgui_core::git::integration::with_temporary_stash(
+            root,
+            if pull { "Pull" } else { "Checkout" },
+            !pull,
+            || {
+                check()?;
+                operation(root)
+            },
+        )
+        .map_err(git_operation_error)?;
+        let snapshot = load_snapshot(&repository).map_err(|_| {
+            applied_refresh_error(git_failure_error(
+                "Repository snapshot could not be refreshed",
+            ))
+        })?;
+        Ok((repository.summary, snapshot, stash_issue))
+    })
+    .await
 }
 
 async fn git_branch_list(
@@ -2137,9 +2152,12 @@ async fn git_branch_list(
         return ResponseEnvelope::error(request_id, error);
     }
 
-    match run_git_action(state, &params.repository_id, |root| {
-        list_local_branches(root)
-    })
+    match run_git_action(
+        state,
+        &params.repository_id,
+        GitAction::Read,
+        list_local_branches,
+    )
     .await
     {
         Ok((repository, snapshot, names)) => {
@@ -2173,10 +2191,27 @@ async fn git_worktree_create(request_id: String, params: Value, state: &ServerSt
         .and_then(|_| params.name.as_deref().map(|name| validate_branch_argument(name, "name")).unwrap_or(Ok(()))) {
         return ResponseEnvelope::error(request_id, error);
     }
-    match run_git_action(state, &params.repository_id, move |root| {
-        gitgui_core::git::operations::create_worktree(root, &params.source, params.name.as_deref())
-    }).await {
-        Ok((repository, snapshot, _)) => response_success(request_id, GitBranchCreateResult { repository, snapshot }),
+    match run_git_action(
+        state,
+        &params.repository_id,
+        GitAction::Mutation,
+        move |root| {
+            gitgui_core::git::operations::create_worktree(
+                root,
+                &params.source,
+                params.name.as_deref(),
+            )
+        },
+    )
+    .await
+    {
+        Ok((repository, snapshot, _)) => response_success(
+            request_id,
+            GitBranchCreateResult {
+                repository,
+                snapshot,
+            },
+        ),
         Err(error) => ResponseEnvelope::error(request_id, error),
     }
 }
@@ -2203,13 +2238,20 @@ async fn git_branch_create(
         return ResponseEnvelope::error(request_id, error);
     }
 
-    let repository_id = params.repository_id.clone();
-    let name = params.name;
-    let start_point = params.start_point;
-    let checkout = params.checkout;
-    match run_git_action(state, &repository_id, move |root| {
-        run_create_branch(root, &name, start_point.as_deref(), checkout)
-    })
+    match run_checkout_action(
+        state,
+        &params.repository_id,
+        params.stash_before.filter(|_| params.checkout),
+        false,
+        move |root| {
+            run_create_branch(
+                root,
+                &params.name,
+                params.start_point.as_deref(),
+                params.checkout,
+            )
+        },
+    )
     .await
     {
         Ok((repository, snapshot, _)) => response_success(
@@ -2248,9 +2290,12 @@ async fn git_tag_create(
     {
         return ResponseEnvelope::error(request_id, error);
     }
-    match run_git_action(state, &params.repository_id, move |root| {
-        run_create_tag(root, &params.name, &params.target)
-    })
+    match run_git_action(
+        state,
+        &params.repository_id,
+        GitAction::Mutation,
+        move |root| run_create_tag(root, &params.name, &params.target),
+    )
     .await
     {
         Ok((repository, snapshot, _)) => response_success(
@@ -2275,25 +2320,21 @@ async fn git_tag_delete(
     };
     if let Err(error) = validate_repository_id(&params.repository_id)
         .and_then(|_| validate_branch_argument(&params.name, "name"))
-        .and_then(|_| validate_object_id(&params.expected_object_id))
         .and_then(|_| {
-            if matches!(params.expected_object_id.len(), 40 | 64)
-                && params.expected_object_id.bytes().any(|b| b != b'0')
-            {
-                Ok(())
-            } else {
-                Err(ProtocolError::new(
-                    error_codes::INVALID_PARAMS,
-                    "expectedObjectId must be a full nonzero object ID",
-                ))
-            }
+            validate_full_object_id(
+                &params.expected_object_id,
+                "expectedObjectId must be a full nonzero object ID",
+            )
         })
     {
         return ResponseEnvelope::error(request_id, error);
     }
-    match run_git_action(state, &params.repository_id, move |root| {
-        run_delete_tag(root, &params.name, &params.expected_object_id)
-    })
+    match run_git_action(
+        state,
+        &params.repository_id,
+        GitAction::Mutation,
+        move |root| run_delete_tag(root, &params.name, &params.expected_object_id),
+    )
     .await
     {
         Ok((repository, snapshot, _)) => response_success(
@@ -2319,21 +2360,21 @@ async fn git_tag_target(
     };
     if let Err(error) = validate_repository_id(&params.repository_id)
         .and_then(|_| validate_branch_argument(&params.name, "name"))
-        .and_then(|_| validate_tag_object_id(&params.expected_object_id))
+        .and_then(|_| {
+            validate_full_object_id(
+                &params.expected_object_id,
+                "A full nonzero tag object ID is required",
+            )
+        })
     {
         return ResponseEnvelope::error(request_id, error);
     }
     if method == METHOD_GIT_TAG_DETAILS {
-        let repository = match state.repository(&params.repository_id).await {
-            Some(repository) => repository,
-            None => {
-                return ResponseEnvelope::error(
-                    request_id,
-                    repository_not_configured_error(&params.repository_id),
-                );
-            }
+        let Some(repository) = state.repository(&params.repository_id).await else {
+            return repository_not_configured(request_id, &params.repository_id);
         };
         return match spawn_blocking(move || {
+            ensure_checkout_root(&repository.operation_path)?;
             gitgui_core::git::tag_operations::details(
                 &repository.operation_path,
                 &params.name,
@@ -2357,21 +2398,27 @@ async fn git_tag_target(
         };
     }
     let checkout = method == METHOD_GIT_TAG_CHECKOUT;
-    match run_git_action(state, &params.repository_id, move |root| {
-        if checkout {
-            gitgui_core::git::tag_operations::checkout(
-                root,
-                &params.name,
-                &params.expected_object_id,
-            )
-        } else {
-            gitgui_core::git::tag_operations::push_tag(
-                root,
-                &params.name,
-                &params.expected_object_id,
-            )
-        }
-    })
+    match run_checkout_action(
+        state,
+        &params.repository_id,
+        params.stash_before.filter(|_| checkout),
+        false,
+        move |root| {
+            if checkout {
+                gitgui_core::git::tag_operations::checkout(
+                    root,
+                    &params.name,
+                    &params.expected_object_id,
+                )
+            } else {
+                gitgui_core::git::tag_operations::push_tag(
+                    root,
+                    &params.name,
+                    &params.expected_object_id,
+                )
+            }
+        },
+    )
     .await
     {
         Ok((repository, snapshot, _)) => response_success(
@@ -2408,9 +2455,12 @@ async fn git_tag_apply_fetch(
             },
         )
         .collect::<Vec<_>>();
-    match run_git_action(state, &params.repository_id, move |root| {
-        gitgui_core::git::tag_operations::apply_fetched_tags(root, &conflicts)
-    })
+    match run_git_action(
+        state,
+        &params.repository_id,
+        GitAction::Mutation,
+        move |root| gitgui_core::git::tag_operations::apply_fetched_tags(root, &conflicts),
+    )
     .await
     {
         Ok((repository, snapshot, _)) => response_success(
@@ -2424,18 +2474,37 @@ async fn git_tag_apply_fetch(
     }
 }
 
-async fn git_commit_checkout(request_id: String, params: Value, state: &ServerState) -> ResponseEnvelope {
-    let params = match parse_params::<CommitFilesParams>(params, gitgui_protocol::METHOD_GIT_COMMIT_CHECKOUT) {
+async fn git_commit_checkout(
+    request_id: String,
+    params: Value,
+    state: &ServerState,
+) -> ResponseEnvelope {
+    let params = match parse_params::<gitgui_protocol::GitCommitCheckoutParams>(
+        params,
+        gitgui_protocol::METHOD_GIT_COMMIT_CHECKOUT,
+    ) {
         Ok(params) => params,
         Err(error) => return ResponseEnvelope::error(request_id, error),
     };
     if let Err(error) = validate_repository_id(&params.repository_id).and_then(|_| validate_object_id(&params.commit_hash)) {
         return ResponseEnvelope::error(request_id, error);
     }
-    match run_git_action(state, &params.repository_id, move |root| {
-        gitgui_core::git::operations::checkout_commit(root, &params.commit_hash)
-    }).await {
-        Ok((repository, snapshot, _)) => response_success(request_id, GitBranchSwitchResult { repository, snapshot }),
+    match run_checkout_action(
+        state,
+        &params.repository_id,
+        params.stash_before,
+        false,
+        move |root| gitgui_core::git::operations::checkout_commit(root, &params.commit_hash),
+    )
+    .await
+    {
+        Ok((repository, snapshot, _)) => response_success(
+            request_id,
+            GitBranchSwitchResult {
+                repository,
+                snapshot,
+            },
+        ),
         Err(error) => ResponseEnvelope::error(request_id, error),
     }
 }
@@ -2455,12 +2524,13 @@ async fn git_branch_switch(
         return ResponseEnvelope::error(request_id, error);
     }
 
-    let repository_id = params.repository_id.clone();
-    let name = params.name;
-    let merge = params.merge;
-    match run_git_action(state, &repository_id, move |root| {
-        run_switch_branch(root, &name, merge)
-    })
+    match run_checkout_action(
+        state,
+        &params.repository_id,
+        params.stash_before,
+        false,
+        move |root| run_switch_branch(root, &params.name, params.merge),
+    )
     .await
     {
         Ok((repository, snapshot, _)) => response_success(
@@ -2482,7 +2552,24 @@ async fn git_branch_mutation(
 ) -> ResponseEnvelope {
     use gitgui_core::git::operations::{delete_branch, rename_branch, BranchDeleteOutcome};
     let result: Result<Value, ProtocolError> = async {
-        if method == METHOD_GIT_BRANCH_RENAME {
+        if method == METHOD_GIT_BRANCH_RESTORE {
+            use gitgui_core::git::operations::{restore_branch, DeletedBranch};
+            let p = parse_params::<gitgui_protocol::GitBranchRestoreParams>(params, method)?;
+            let recovery = p.recovery;
+            validate_branch_argument(&recovery.name, "name")?;
+            validate_full_object_id(&recovery.target, "Expected a full branch recovery commit ID")?;
+            for path in &recovery.worktree_paths {
+                validate_optional_text(path, "worktreePath", 32768)?;
+            }
+            reviewed_git_operation(state, &p.repository_id, move |root| {
+                restore_branch(root, &DeletedBranch {
+                    name: recovery.name,
+                    target: recovery.target,
+                    deleted_at_ms: recovery.deleted_at_ms,
+                    worktree_paths: recovery.worktree_paths,
+                })
+            }).await?;
+        } else if method == METHOD_GIT_BRANCH_RENAME {
             let p = parse_params::<gitgui_protocol::GitBranchRenameParams>(params, method)?;
             validate_branch_argument(&p.name, "name")?;
             validate_branch_argument(&p.new_name, "newName")?;
@@ -2499,6 +2586,9 @@ async fn git_branch_mutation(
                 delete_branch(root, &p.name, &p.expected_target, p.force)
             })
             .await?;
+            if let BranchDeleteOutcome::DeletedWithWarning(message) = outcome {
+                return Err(applied_refresh_error(git_failure_error(&message)));
+            }
             if outcome == BranchDeleteOutcome::NotMerged {
                 return Err(ProtocolError::new(
                     error_codes::BRANCH_NOT_MERGED,
@@ -2520,7 +2610,7 @@ async fn git_worktree_remove(
     params: Value,
     state: &ServerState,
 ) -> ResponseEnvelope {
-    use gitgui_core::git::worktrees::{remove, RemoveOutcome};
+    use gitgui_core::git::worktrees::{remove_with_stash, RemoveOutcome};
     use gitgui_protocol::{GitWorktreeRemoveParams, GitWorktreeRemoveResult};
     let result: Result<GitWorktreeRemoveResult, ProtocolError> = async {
         let p = parse_params::<GitWorktreeRemoveParams>(params, METHOD_GIT_WORKTREE_REMOVE)?;
@@ -2558,19 +2648,32 @@ async fn git_worktree_remove(
         for id in lock_ids {
             guards.push(state.git_mutation_lock(&id).await.lock_owned().await);
         }
-        let outcome = spawn_blocking(move || {
-            remove(
-                &repository.operation_path,
+        let save = p.stash_before.unwrap_or(false);
+        let execute = move |root: &str| {
+            let outcome = remove_with_stash(
+                root,
                 &p.worktree_path,
                 &p.expected_head,
                 p.expected_branch.as_deref(),
                 p.delete_branch,
                 p.force_branch_deletion,
+                save,
             )
-        })
-        .await
-        .map_err(|_| git_failure_error("Worktree removal worker failed"))?
-        .map_err(git_operation_error)?;
+            .map_err(git_operation_error)?;
+            Ok((guards, outcome))
+        };
+        let (_guards, outcome) = if save {
+            stash::mutate_locked(state, repository, execute).await?
+        } else {
+            let shared = stash::lock_common(state, &repository.operation_path).await?;
+            spawn_blocking(move || {
+                let _shared = shared.check(&repository.operation_path)?;
+                ensure_checkout_root(&repository.operation_path).map_err(git_operation_error)?;
+                execute(&repository.operation_path)
+            })
+            .await
+            .map_err(|_| git_failure_error("Worktree removal worker failed"))??
+        };
         let (branch_deleted, mut warning) = match outcome {
             RemoveOutcome::NotMerged => {
                 return Err(ProtocolError::new(
@@ -2624,17 +2727,15 @@ async fn git_stash_push(
         return ResponseEnvelope::error(request_id, error);
     }
 
-    let repository_id = params.repository_id.clone();
-    let message = params.message;
-    let include_untracked = params.include_untracked;
-    match stash::legacy_action(state, &repository_id, move |root| {
-        run_stash_push(root, message.as_deref(), include_untracked)
+    match stash::legacy_action(state, &params.repository_id, move |root| {
+        run_stash_push(root, params.message.as_deref(), params.include_untracked)
     })
     .await
     {
-        Ok((repository, snapshot, _)) => response_success(
+        Ok((repository, snapshot, created)) => response_success(
             request_id,
             GitStashPushResult {
+                no_changes: (!created).then_some(true),
                 repository,
                 snapshot,
             },
@@ -2648,10 +2749,6 @@ async fn git_stash_pop(request_id: String, params: Value, state: &ServerState) -
         Ok(params) => params,
         Err(error) => return ResponseEnvelope::error(request_id, error),
     };
-    if let Err(error) = validate_repository_id(&params.repository_id) {
-        return ResponseEnvelope::error(request_id, error);
-    }
-
     match stash::legacy_action(state, &params.repository_id, run_stash_pop).await {
         Ok((repository, snapshot, _)) => response_success(
             request_id,
@@ -2664,9 +2761,15 @@ async fn git_stash_pop(request_id: String, params: Value, state: &ServerState) -
     }
 }
 
+enum GitAction {
+    Read,
+    Mutation,
+}
+
 async fn run_git_action<T, F>(
     state: &ServerState,
     repository_id: &str,
+    action: GitAction,
     operation: F,
 ) -> Result<(RepositorySummary, RepositorySnapshot, T), ProtocolError>
 where
@@ -2679,26 +2782,38 @@ where
         .await
         .ok_or_else(|| repository_not_configured_error(repository_id))?;
     let lock = state.git_mutation_lock(repository_id).await;
-    let _guard = lock.lock().await;
+    let guard = lock.lock_owned().await;
     let operation_path = repository.operation_path.clone();
-    let value = spawn_blocking(move || operation(&operation_path))
-        .await
-        .map_err(|error| {
-            warn!(error = %error, "Git operation worker failed");
-            git_failure_error("Git operation worker failed")
-        })?
-        .map_err(|error| {
-            warn!(error = %error.message, "Git mutation failed");
-            git_operation_error(error)
-        })?;
+    let shared = match action {
+        GitAction::Read => None,
+        GitAction::Mutation => Some(stash::lock_common(state, &operation_path).await?),
+    };
+    let (_guard, result) = spawn_blocking(move || {
+        let _shared = shared.map(|guard| guard.check(&operation_path)).transpose()?;
+        let result = ensure_checkout_root(&operation_path).and_then(|_| operation(&operation_path));
+        Ok::<_, ProtocolError>((guard, result))
+    })
+    .await
+    .map_err(|error| {
+        warn!(error = %error, "Git operation worker failed");
+        git_failure_error("Git operation worker failed")
+    })??;
+    let value = result.map_err(|error| {
+        warn!(error = %error.message, "Git operation failed");
+        git_operation_error(error)
+    })?;
     let snapshot_repository = repository.clone();
+    let refresh_error = |error| match action {
+        GitAction::Read => error,
+        GitAction::Mutation => applied_refresh_error(error),
+    };
     let mut snapshot = spawn_blocking(move || load_snapshot(&snapshot_repository))
         .await
         .map_err(|error| {
             warn!(error = %error, "repository refresh worker failed");
             git_failure_error("repository snapshot refresh failed")
         })
-        .map_err(applied_refresh_error)?
+        .map_err(refresh_error)?
         .map_err(|error| match error {
             RepositoryLoadError::NotFound => repository_not_found_error(),
             RepositoryLoadError::Git(error) => {
@@ -2706,7 +2821,7 @@ where
                 git_failure_error("repository snapshot could not be refreshed")
             }
         })
-        .map_err(applied_refresh_error)?;
+        .map_err(refresh_error)?;
     state
         .prepare_stashes(&repository, &mut snapshot, cache_generation)
         .await;
@@ -2734,6 +2849,7 @@ async fn git_commit_files(
     let cache = state.cache.clone();
     let commit_hash = params.commit_hash;
     match spawn_blocking(move || {
+        ensure_checkout_root(&repository.operation_path)?;
         load_commit_files_cached(&cache, &repository.operation_path, &commit_hash)
     })
     .await
@@ -2776,6 +2892,7 @@ async fn git_commit_working_tree_files(
         return repository_not_configured(request_id, &params.repository_id);
     };
     let result = spawn_blocking(move || {
+        ensure_checkout_root(&repository.operation_path)?;
         load_core_commit_working_tree_files(&repository.operation_path, &params.commit_hash)
     })
     .await;
@@ -2822,6 +2939,7 @@ async fn git_commit_working_tree_file_diff(
         return repository_not_configured(request_id, &params.repository_id);
     };
     let result = spawn_blocking(move || {
+        ensure_checkout_root(&repository.operation_path)?;
         let files =
             load_core_commit_working_tree_files(&repository.operation_path, &params.commit_hash)?;
         let Some(file) = find_commit_file(&files, &params.file_path) else {
@@ -2870,15 +2988,11 @@ async fn git_commit_file_diff(
     if let Err(error) = validate_repository_id(&params.repository_id) {
         return ResponseEnvelope::error(request_id, error);
     }
-    if let Err(error) = validate_object_id(&params.commit_hash) {
-        return ResponseEnvelope::error(request_id, error);
-    }
-    if let Some(parent_hash) = params.parent_hash.as_deref() {
-        if let Err(error) = validate_object_id(parent_hash) {
-            return ResponseEnvelope::error(request_id, error);
-        }
-    }
-    if let Err(error) = validate_relative_file_path(&params.file_path) {
+    if let Err(error) = validate_commit_diff_target(
+        &params.commit_hash,
+        params.parent_hash.as_deref(),
+        &params.file_path,
+    ) {
         return ResponseEnvelope::error(request_id, error);
     }
     let Some(repository) = state.repository(&params.repository_id).await else {
@@ -2889,19 +3003,13 @@ async fn git_commit_file_diff(
     let parent_hash = params.parent_hash;
     let file_path = params.file_path;
     match spawn_blocking(move || {
-        let files = load_commit_files_cached(&cache, &repository.operation_path, &commit_hash)
-            .map_err(FileDiffLoadError::Git)?;
-        let Some(file) = find_commit_file(&files, &file_path) else {
-            return Err(FileDiffLoadError::MissingFile);
-        };
-        load_commit_file_diff_cached(
+        load_commit_diff(
             &cache,
             &repository.operation_path,
             &commit_hash,
             parent_hash.as_deref(),
-            &file,
+            &file_path,
         )
-        .map_err(FileDiffLoadError::Git)
     })
     .await
     {
@@ -2969,14 +3077,14 @@ async fn git_working_tree_file_diff(
         None => None,
     };
     match spawn_blocking(move || {
+        ensure_checkout_root(&repository.operation_path)?;
         if prepare_hunks {
             let (diff, context) = gitgui_core::git::working_tree::load_working_tree_file_view(
                 &repository.operation_path,
                 head_hash.as_deref(),
                 &file_path,
                 staged,
-            )
-            .map_err(StatusLoadError::Git)?;
+            )?;
             let (hunk_context_id, hunk_error) = match context {
                 Ok(context) => {
                     let id = context.id();
@@ -2993,24 +3101,14 @@ async fn git_working_tree_file_diff(
                 hunk_error,
             });
         }
-        let snapshot = load_core_repository_status(&repository.operation_path)
-            .map_err(StatusLoadError::Git)?;
-        let file = snapshot
-            .status
-            .changed_files
-            .iter()
-            .find(|file| {
-                file.path == file_path || file.original_path.as_deref() == Some(&file_path)
-            })
-            .map(core_changed_file_to_commit_file)
-            .unwrap_or_else(|| CoreCommitFile {
-                path: file_path.clone(),
-                original_path: None,
-                status: "MM".to_string(),
-            });
+        let status = load_repository_status_from_root(&repository.operation_path)?;
+        let file = gitgui_core::git::working_tree::describe_change(
+            status.file_for_diff(&file_path, staged),
+            &file_path,
+        );
         load_core_working_tree_file_diff(
-            &snapshot.info.root,
-            head_hash.as_deref().or(snapshot.status.head_oid.as_deref()),
+            &repository.operation_path,
+            head_hash.as_deref().or(status.head_oid.as_deref()),
             &file,
             staged,
         )
@@ -3019,16 +3117,14 @@ async fn git_working_tree_file_diff(
             hunk_context_id: None,
             hunk_error: None,
         })
-        .map_err(StatusLoadError::Git)
     })
     .await
     {
         Ok(Ok(result)) => response_success(request_id, result),
-        Ok(Err(StatusLoadError::Git(error))) => {
+        Ok(Err(error)) => {
             warn!(error = %error.message, "working tree file diff operation failed");
             git_failure(request_id, "working tree file diff could not be loaded")
         }
-        Ok(Err(StatusLoadError::NotFound)) => repository_not_found(request_id),
         Err(error) => {
             warn!(error = %error, "working tree file diff worker failed");
             git_failure(request_id, "working tree file diff worker failed")
@@ -3063,13 +3159,11 @@ async fn git_prefetch_commit_files(
     let cache = state.cache.clone();
     // Prefetch is a hint. One target bounds non-cancellable blocking work and
     // avoids warming more full diffs than the user is likely to open.
-    let hashes = params
-        .commit_hashes
-        .into_iter()
-        .take(PREFETCH_BATCH_SIZE)
-        .collect::<Vec<_>>();
+    let mut hashes = params.commit_hashes;
+    hashes.truncate(PREFETCH_BATCH_SIZE);
     let count = hashes.len() as u32;
     match spawn_blocking(move || {
+        ensure_checkout_root(&repository.operation_path)?;
         for hash in &hashes {
             load_commit_files_cached(&cache, &repository.operation_path, hash)?;
         }
@@ -3112,15 +3206,11 @@ async fn git_prefetch_commit_diffs(
         return ResponseEnvelope::error(request_id, error);
     }
     for target in &params.targets {
-        if let Err(error) = validate_object_id(&target.commit_hash) {
-            return ResponseEnvelope::error(request_id, error);
-        }
-        if let Some(parent_hash) = target.parent_hash.as_deref() {
-            if let Err(error) = validate_object_id(parent_hash) {
-                return ResponseEnvelope::error(request_id, error);
-            }
-        }
-        if let Err(error) = validate_relative_file_path(&target.file_path) {
+        if let Err(error) = validate_commit_diff_target(
+            &target.commit_hash,
+            target.parent_hash.as_deref(),
+            &target.file_path,
+        ) {
             return ResponseEnvelope::error(request_id, error);
         }
     }
@@ -3128,53 +3218,33 @@ async fn git_prefetch_commit_diffs(
         return repository_not_configured(request_id, &params.repository_id);
     };
     let cache = state.cache.clone();
-    let targets = params
-        .targets
-        .into_iter()
-        .take(PREFETCH_BATCH_SIZE)
-        .collect::<Vec<_>>();
+    let mut targets = params.targets;
+    targets.truncate(PREFETCH_BATCH_SIZE);
     match spawn_blocking(move || {
-        let mut count = 0u32;
-        for target in &targets {
-            // This RPC is a performance hint. A missing file or a Git error for
-            // one target must not turn successful targets into a failed request.
-            let loaded = (|| {
-                let files = load_commit_files_cached(
-                    &cache,
-                    &repository.operation_path,
-                    &target.commit_hash,
-                )?;
-                let Some(file) = find_commit_file(&files, &target.file_path) else {
-                    return Ok::<bool, GitError>(false);
-                };
-                load_commit_file_diff_cached(
+        // A missing file or Git failure affects only the count for this hint.
+        targets
+            .into_iter()
+            .filter(|target| {
+                load_commit_diff(
                     &cache,
                     &repository.operation_path,
                     &target.commit_hash,
                     target.parent_hash.as_deref(),
-                    &file,
-                )?;
-                Ok(true)
-            })();
-            if matches!(loaded, Ok(true)) {
-                count += 1;
-            }
-        }
-        Ok::<u32, GitError>(count)
+                    &target.file_path,
+                )
+                .is_ok()
+            })
+            .count() as u32
     })
     .await
     {
-        Ok(Ok(count)) => response_success(
+        Ok(count) => response_success(
             request_id,
             PrefetchCommitDiffsResult {
                 accepted: true,
                 count,
             },
         ),
-        Ok(Err(error)) => {
-            warn!(error = %error.message, "commit diff prefetch failed");
-            git_failure(request_id, "commit diff prefetch could not be completed")
-        }
         Err(error) => {
             warn!(error = %error, "commit diff prefetch worker failed");
             git_failure(request_id, "commit diff prefetch worker failed")
@@ -3211,15 +3281,24 @@ fn validate_object_id(hash: &str) -> Result<(), ProtocolError> {
     Ok(())
 }
 
-fn validate_tag_object_id(hash: &str) -> Result<(), ProtocolError> {
+fn validate_full_object_id(hash: &str, message: &str) -> Result<(), ProtocolError> {
     validate_object_id(hash)?;
     if !matches!(hash.len(), 40 | 64) || hash.bytes().all(|byte| byte == b'0') {
-        return Err(ProtocolError::new(
-            error_codes::INVALID_PARAMS,
-            "A full nonzero tag object ID is required",
-        ));
+        return Err(ProtocolError::new(error_codes::INVALID_PARAMS, message));
     }
     Ok(())
+}
+
+fn validate_commit_diff_target(
+    commit: &str,
+    parent: Option<&str>,
+    path: &str,
+) -> Result<(), ProtocolError> {
+    validate_object_id(commit)?;
+    if let Some(hash) = parent {
+        validate_object_id(hash)?;
+    }
+    validate_relative_file_path(path)
 }
 
 fn validate_relative_file_path(path: &str) -> Result<(), ProtocolError> {
@@ -3264,6 +3343,11 @@ fn validate_git_paths(paths: &[String]) -> Result<(), ProtocolError> {
         validate_relative_file_path(path)?;
     }
     Ok(())
+}
+
+fn validate_commit_message(summary: &str, description: Option<&str>) -> Result<(), ProtocolError> {
+    validate_commit_text(summary, "summary", 4096)?;
+    validate_optional_text(description.unwrap_or_default(), "description", 64 * 1024)
 }
 
 fn validate_commit_text(value: &str, field: &str, max_length: usize) -> Result<(), ProtocolError> {
@@ -3403,19 +3487,13 @@ fn repository_not_configured_error(repository_id: &str) -> ProtocolError {
 }
 
 fn response_success<T: Serialize>(id: String, result: T) -> ResponseEnvelope {
-    ResponseEnvelope::success(id, result)
-        .unwrap_or_else(|_| internal_response("unable to serialize server response"))
-}
-
-fn internal_response(message: &str) -> ResponseEnvelope {
-    ResponseEnvelope::error(
-        String::new(),
-        ProtocolError::new(error_codes::INTERNAL, message),
-    )
+    ResponseEnvelope::success(id.clone(), result)
+        .unwrap_or_else(|_| internal_error(id, "unable to serialize server response"))
 }
 
 struct ServerState {
     info: ServerInfo,
+    is_loopback: bool,
     work: Arc<local_control::WorkGate>,
     sockets: Arc<local_control::WorkGate>,
     stopping: tokio::sync::watch::Sender<bool>,
@@ -3425,7 +3503,7 @@ struct ServerState {
     catalog_mutation: Mutex<()>,
     metadata_slots: Arc<tokio::sync::Semaphore>,
     git_mutation_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    stash_mutation_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    common_mutation_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     repository_events: broadcast::Sender<gitgui_protocol::OrderedEventEnvelope>,
     repository_event_sequence: std::sync::Mutex<u64>,
     data_dir: Option<PathBuf>,
@@ -3461,22 +3539,10 @@ enum RepositoryLoadError {
 }
 
 #[derive(Debug)]
-enum OpenRepositoryError {
-    NotFound,
-    Git(GitError),
-}
-
-#[derive(Debug)]
 enum CreateRepositoryError {
     ParentNotFound,
     AlreadyExists,
     Filesystem,
-    Git(GitError),
-}
-
-#[derive(Debug)]
-enum StatusLoadError {
-    NotFound,
     Git(GitError),
 }
 
@@ -3540,6 +3606,7 @@ impl ServerState {
                 bind_address: local_addr.to_string(),
                 capabilities,
             },
+            is_loopback: local_addr.ip().is_loopback(),
             work: Arc::default(),
             sockets: Arc::default(),
             stopping: tokio::sync::watch::channel(false).0,
@@ -3551,7 +3618,7 @@ impl ServerState {
                 repository_metadata::CONCURRENCY,
             )),
             git_mutation_locks: Mutex::new(HashMap::new()),
-            stash_mutation_locks: Mutex::new(HashMap::new()),
+            common_mutation_locks: Mutex::new(HashMap::new()),
             repository_events: broadcast::channel(256).0,
             repository_event_sequence: std::sync::Mutex::new(0),
             data_dir: config.data_dir.clone(),
@@ -3568,19 +3635,7 @@ impl ServerState {
     fn descriptor(&self) -> EnvironmentDescriptor {
         let http_url = format!("http://{}", self.info.bind_address);
         let websocket_url = format!("ws://{}/ws", self.info.bind_address);
-        let reachability = self
-            .info
-            .bind_address
-            .parse::<SocketAddr>()
-            .map(|address| {
-                if address.ip().is_loopback() {
-                    "loopback"
-                } else {
-                    "lan"
-                }
-            })
-            .unwrap_or("unknown")
-            .to_string();
+        let reachability = if self.is_loopback { "loopback" } else { "lan" }.to_owned();
         EnvironmentDescriptor {
             schema_version: 1,
             environment_id: self.info.environment_id.clone(),
@@ -3647,6 +3702,9 @@ impl ServerState {
 
     async fn git_mutation_lock(&self, id: &str) -> Arc<Mutex<()>> {
         let mut locks = self.git_mutation_locks.lock().await;
+        // A removed worktree may still have an owner or waiters. Keep the
+        // same lock across re-registration until the map is its sole owner.
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
         locks
             .entry(id.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
@@ -3659,29 +3717,8 @@ impl ServerState {
     ) -> Result<ConfiguredRepository, String> {
         let _mutation = self.catalog_mutation.lock().await;
         let mut repositories = self.repositories.read().await.clone();
-        let repository = {
-            if let Some(existing) = repositories.iter_mut().find(|existing| {
-                path_key(&existing.summary.root) == path_key(&candidate.summary.root)
-            }) {
-                existing.summary.name = candidate.summary.name.clone();
-                existing.summary.path = candidate.summary.path.clone();
-                existing.summary.root = candidate.summary.root.clone();
-                existing.summary.is_worktree = candidate.summary.is_worktree;
-                existing.summary.missing = candidate.summary.missing;
-                existing.summary.repository_identity =
-                    candidate.summary.repository_identity.clone();
-                existing.summary.worktree_family = candidate.summary.worktree_family.clone();
-                existing.summary.metadata_stale = candidate.summary.metadata_stale;
-                existing.operation_path = candidate.operation_path.clone();
-                // A new registration owns a fresh cache; late reads retain only
-                // their old entry and cannot overwrite this registration.
-                existing.metadata = candidate.metadata.clone();
-                existing.clone()
-            } else {
-                repositories.push(candidate.clone());
-                candidate
-            }
-        };
+        let (index, _) = upsert_catalog_entry(&mut repositories, candidate);
+        let repository = repositories[index].clone();
 
         self.persist_catalog(&repositories).await?;
         self.publish_catalog(repositories).await;
@@ -3705,12 +3742,11 @@ impl ServerState {
         self.persist_catalog(&repositories).await?;
         self.publish_catalog(repositories).await;
 
-        if let Ok(mut cache) = self.cache.lock() {
-            cache.evict_repo(&removed_repository.operation_path);
-        }
-        if let Ok(mut cache) = self.hunk_cache.lock() {
-            cache.evict_repo(&removed_repository.operation_path);
-        }
+        self.git_mutation_locks
+            .lock()
+            .await
+            .retain(|_, lock| Arc::strong_count(lock) > 1);
+        self.evict_worktree_caches(&removed_repository.operation_path);
         self.stash_cache
             .evict_repo(&removed_repository.operation_path);
         self.stash_preparation
@@ -3726,7 +3762,7 @@ impl ServerState {
             .iter()
             .map(PersistedRepository::from_configured)
             .collect::<Vec<_>>();
-        spawn_blocking(move || write_catalog(&data_dir, &entries))
+        spawn_blocking(move || write_catalog(&data_dir, entries))
             .await
             .map_err(|error| format!("catalog writer failed: {error}"))??;
         Ok(())
@@ -3814,40 +3850,27 @@ impl PersistedRepository {
         }
     }
 
-    fn into_configured(self) -> Option<ConfiguredRepository> {
+    fn into_configured(self) -> Result<ConfiguredRepository, String> {
         if self.schema_version != PERSISTENCE_SCHEMA_VERSION
             || self.id.trim().is_empty()
             || self.root.trim().is_empty()
         {
-            return None;
+            return Err("repository catalog entry is invalid or incompatible".into());
         }
         let root = canonicalize_path(&self.root);
-        Some(ConfiguredRepository {
-            summary: RepositorySummary {
-                id: self.id,
-                name: repository_name(&root),
-                path: if self.path.trim().is_empty() {
-                    root.clone()
-                } else {
-                    canonicalize_path(&self.path)
-                },
-                root: root.clone(),
-                is_worktree: is_linked_worktree(&root),
-                missing: directory_missing(&root).then_some(true),
-                repository_identity: None,
-                worktree_family: None,
-                metadata_stale: None,
-            },
-            operation_path: root,
-            metadata: Arc::default(),
-        })
+        let path = if self.path.trim().is_empty() {
+            root.clone()
+        } else {
+            canonicalize_path(&self.path)
+        };
+        Ok(ConfiguredRepository::new(self.id, path, root))
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
-struct PersistedCatalog<'a> {
+#[derive(Debug, Deserialize, Serialize)]
+struct PersistedCatalog {
     schema_version: u32,
-    repositories: &'a [PersistedRepository],
+    repositories: Vec<PersistedRepository>,
 }
 
 struct StartupState {
@@ -3896,37 +3919,37 @@ fn load_startup_state(config: &ServerConfig) -> Result<StartupState, String> {
     };
 
     let catalog_path = data_dir.join(REPOSITORY_CATALOG_FILE);
-    let mut repositories = read_json::<PersistedCatalogOwned>(&catalog_path)
-        .ok()
-        .filter(|catalog| catalog.schema_version == PERSISTENCE_SCHEMA_VERSION)
-        .map(|catalog| {
-            catalog
+    // A dangling symlink is still an existing catalog entry. Never replace
+    // unreadable, malformed or newer data with just the command-line paths.
+    let (mut repositories, missing) = match fs::symlink_metadata(&catalog_path) {
+        Ok(_) => {
+            let catalog = read_json::<PersistedCatalog>(&catalog_path).map_err(|error| {
+                format!(
+                    "could not read existing repository catalog: {}",
+                    error.kind()
+                )
+            })?;
+            if catalog.schema_version != PERSISTENCE_SCHEMA_VERSION {
+                return Err("existing repository catalog has an incompatible schema".into());
+            }
+            let entries = catalog
                 .repositories
                 .into_iter()
-                .filter_map(PersistedRepository::into_configured)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-
-    let mut changed = !catalog_path.exists();
-    for path in &config.repository_paths {
-        match resolve_repository(path) {
-            Ok(info) => {
-                let candidate = configured_from_repository_info(&info);
-                changed |= upsert_catalog_entry(&mut repositories, candidate);
-            }
-            Err(error) => {
-                warn!(error = %error.message, "ignoring configured path that is not a Git repository")
-            }
+                .map(PersistedRepository::into_configured)
+                .collect::<Result<Vec<_>, _>>()?;
+            (entries, false)
         }
-    }
-    if changed {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (Vec::new(), true),
+        Err(error) => return Err(format!("could not inspect repository catalog: {error}")),
+    };
+    let changed = merge_repository_paths(&mut repositories, &config.repository_paths);
+    if missing || changed {
         write_catalog(
             &data_dir,
-            &repositories
+            repositories
                 .iter()
                 .map(PersistedRepository::from_configured)
-                .collect::<Vec<_>>(),
+                .collect(),
         )?;
     }
 
@@ -3936,73 +3959,84 @@ fn load_startup_state(config: &ServerConfig) -> Result<StartupState, String> {
     })
 }
 
-#[derive(Debug, Deserialize)]
-struct PersistedCatalogOwned {
-    schema_version: u32,
-    repositories: Vec<PersistedRepository>,
-}
-
 fn build_repository_catalog(paths: &[String]) -> Vec<ConfiguredRepository> {
     let mut repositories = Vec::new();
+    merge_repository_paths(&mut repositories, paths);
+    repositories
+}
+
+fn merge_repository_paths(repositories: &mut Vec<ConfiguredRepository>, paths: &[String]) -> bool {
+    let mut changed = false;
     for path in paths {
         match resolve_repository(path) {
             Ok(info) => {
-                upsert_catalog_entry(&mut repositories, configured_from_repository_info(&info));
+                let (_, updated) =
+                    upsert_catalog_entry(repositories, configured_from_repository_info(&info));
+                changed |= updated;
             }
             Err(error) => {
                 warn!(error = %error.message, "ignoring configured path that is not a Git repository")
             }
         }
     }
-    repositories
+    changed
 }
 
 fn configured_from_repository_info(
     info: &gitgui_core::git::repository::RepositoryInfo,
 ) -> ConfiguredRepository {
-    let path = canonicalize_path(&info.path);
     let root = canonicalize_path(&info.root);
-    ConfiguredRepository {
-        summary: RepositorySummary {
-            id: stable_repository_id(&root),
-            name: repository_name(&root),
-            path,
-            root: root.clone(),
-            is_worktree: is_linked_worktree(&root),
-            missing: None,
-            repository_identity: None,
-            worktree_family: None,
-            metadata_stale: None,
-        },
-        operation_path: root,
-        metadata: Arc::default(),
+    ConfiguredRepository::new(
+        stable_repository_id(&root),
+        canonicalize_path(&info.path),
+        root,
+    )
+}
+
+impl ConfiguredRepository {
+    fn new(id: String, path: String, root: String) -> Self {
+        Self {
+            summary: RepositorySummary {
+                id,
+                name: repository_name(&root),
+                path,
+                root: root.clone(),
+                is_worktree: is_linked_worktree(&root),
+                missing: directory_missing(&root).then_some(true),
+                repository_identity: None,
+                worktree_family: None,
+                metadata_stale: None,
+            },
+            operation_path: root,
+            metadata: Arc::default(),
+        }
     }
 }
 
 fn upsert_catalog_entry(
     repositories: &mut Vec<ConfiguredRepository>,
-    candidate: ConfiguredRepository,
-) -> bool {
-    if let Some(existing) = repositories
+    mut candidate: ConfiguredRepository,
+) -> (usize, bool) {
+    let key = path_key(&candidate.summary.root);
+    if let Some((index, existing)) = repositories
         .iter_mut()
-        .find(|existing| path_key(&existing.summary.root) == path_key(&candidate.summary.root))
+        .enumerate()
+        .find(|(_, existing)| path_key(&existing.summary.root) == key)
     {
         let changed = existing.summary.path != candidate.summary.path
             || existing.summary.root != candidate.summary.root
             || existing.operation_path != candidate.operation_path;
-        existing.summary.path = candidate.summary.path;
-        existing.summary.name = candidate.summary.name;
-        existing.summary.root = candidate.summary.root;
-        existing.summary.is_worktree = candidate.summary.is_worktree;
-        existing.summary.missing = candidate.summary.missing;
-        existing.operation_path = candidate.operation_path;
-        return changed;
+        // Preserve the ID, but give each registration a fresh metadata owner
+        // so an old read cannot publish hints into its replacement.
+        candidate.summary.id = existing.summary.id.clone();
+        *existing = candidate;
+        return (index, changed);
     }
     repositories.push(candidate);
-    true
+    (repositories.len() - 1, true)
 }
 
-fn write_catalog(data_dir: &Path, repositories: &[PersistedRepository]) -> Result<(), String> {
+fn write_catalog(data_dir: &Path, repositories: Vec<PersistedRepository>) -> Result<(), String> {
     fs::create_dir_all(data_dir)
         .map_err(|error| format!("could not create catalog directory: {error}"))?;
     let path = data_dir.join(REPOSITORY_CATALOG_FILE);
@@ -4108,38 +4142,9 @@ fn is_linked_worktree(root: &str) -> bool {
 }
 
 fn repository_name(root: &str) -> String {
-    let root_path = Path::new(root);
-    let git_path = root_path.join(".git");
-    let main_root = if git_path.is_file() {
-        fs::read_to_string(&git_path)
-            .ok()
-            .and_then(|contents| {
-                contents
-                    .strip_prefix("gitdir:")
-                    .map(str::trim)
-                    .map(str::to_string)
-            })
-            .map(|git_dir| {
-                let git_dir = PathBuf::from(git_dir);
-                if git_dir.is_absolute() {
-                    git_dir
-                } else {
-                    root_path.join(git_dir)
-                }
-            })
-            .and_then(|git_dir| {
-                git_dir
-                    .parent()
-                    .and_then(Path::parent)
-                    .and_then(Path::parent)
-                    .map(Path::to_path_buf)
-            })
-            .unwrap_or_else(|| root_path.to_path_buf())
-    } else {
-        root_path.to_path_buf()
-    };
-
-    main_root
+    // Metadata hydration uses Git's main checkout when there is one. Bare
+    // families and unavailable metadata keep this checkout's own name.
+    Path::new(root)
         .file_name()
         .and_then(|name| (!name.is_empty()).then(|| name.to_string_lossy().into_owned()))
         .unwrap_or_else(|| root.to_string())
@@ -4177,28 +4182,25 @@ fn parse_port(value: &str) -> Result<u16, ConfigError> {
     })
 }
 
+fn nonempty_path(value: &str) -> Option<PathBuf> {
+    (!value.trim().is_empty()).then(|| PathBuf::from(value))
+}
+
 fn parse_data_dir(value: &str) -> Result<PathBuf, ConfigError> {
-    if value.trim().is_empty() {
-        return Err(ConfigError::InvalidDataDir {
-            value: value.to_string(),
-        });
-    }
-    Ok(PathBuf::from(value))
+    nonempty_path(value).ok_or_else(|| ConfigError::InvalidDataDir {
+        value: value.into(),
+    })
 }
 
 fn parse_web_dir(value: &str) -> Result<PathBuf, ConfigError> {
-    if value.trim().is_empty() {
-        return Err(ConfigError::InvalidWebDir {
-            value: value.to_string(),
-        });
-    }
-    Ok(PathBuf::from(value))
+    nonempty_path(value).ok_or_else(|| ConfigError::InvalidWebDir {
+        value: value.into(),
+    })
 }
 
 fn parse_dev_url(value: &str) -> Result<String, ConfigError> {
     let value = value.trim();
-    if value.is_empty()
-        || value.contains('#')
+    if value.contains('#')
         || value.chars().any(char::is_whitespace)
         || !(value.starts_with("http://") || value.starts_with("https://"))
     {
@@ -4294,11 +4296,14 @@ fn implemented_capabilities() -> Vec<String> {
         CAPABILITY_GIT_PREFETCH_COMMIT_FILES,
         CAPABILITY_GIT_PREFETCH_COMMIT_DIFFS,
         CAPABILITY_GIT_HUNKS,
+        gitgui_protocol::METHOD_GIT_CONFLICT_REVIEW,
+        gitgui_protocol::METHOD_GIT_CONFLICT_RESOLVE,
         CAPABILITY_GIT_DISCARD,
         CAPABILITY_GIT_AMEND,
         CAPABILITY_GIT_STAGE,
         CAPABILITY_GIT_UNSTAGE,
         CAPABILITY_GIT_COMMIT,
+        gitgui_protocol::CAPABILITY_GIT_COMMIT_STAGE_ALL,
         CAPABILITY_GIT_FETCH,
         CAPABILITY_GIT_PULL,
         CAPABILITY_GIT_PUSH,
@@ -4309,6 +4314,8 @@ fn implemented_capabilities() -> Vec<String> {
         gitgui_protocol::METHOD_GIT_INTEGRATION_START,
         gitgui_protocol::METHOD_GIT_INTEGRATION_RECOVER,
         gitgui_protocol::CAPABILITY_GIT_INTEGRATION_COMMIT_TARGET,
+        gitgui_protocol::CAPABILITY_GIT_STASH_BEFORE,
+        gitgui_protocol::CAPABILITY_GIT_COMMIT_ACTIONS,
         gitgui_protocol::METHOD_GIT_REWRITE_PUSH_REVIEW,
         gitgui_protocol::METHOD_GIT_REWRITE_PUSH_EXECUTE,
         CAPABILITY_GIT_BRANCH_LIST,
@@ -4323,6 +4330,7 @@ fn implemented_capabilities() -> Vec<String> {
         gitgui_protocol::CAPABILITY_GIT_COMMIT_CHECKOUT,
         CAPABILITY_GIT_BRANCH_RENAME,
         CAPABILITY_GIT_BRANCH_DELETE,
+        METHOD_GIT_BRANCH_RESTORE,
         gitgui_protocol::CAPABILITY_GIT_WORKTREE_REMOVE,
         gitgui_protocol::CAPABILITY_GIT_WORKTREE_CREATE,
         CAPABILITY_GIT_STASH_PUSH,
@@ -4342,25 +4350,11 @@ fn implemented_capabilities() -> Vec<String> {
 
 fn load_open_repository(
     path: &str,
-) -> Result<(ConfiguredRepository, CoreRepositorySnapshot), OpenRepositoryError> {
-    let info = resolve_repository(path).map_err(|_| OpenRepositoryError::NotFound)?;
-    let root = canonicalize_path(&info.root);
-    let snapshot = load_core_repository(&root).map_err(OpenRepositoryError::Git)?;
-    let candidate = ConfiguredRepository {
-        summary: RepositorySummary {
-            id: stable_repository_id(&root),
-            name: repository_name(&root),
-            path: canonicalize_path(&info.path),
-            root: root.clone(),
-            is_worktree: is_linked_worktree(&root),
-            missing: None,
-            repository_identity: None,
-            worktree_family: None,
-            metadata_stale: None,
-        },
-        operation_path: root,
-        metadata: Arc::default(),
-    };
+) -> Result<(ConfiguredRepository, CoreRepositorySnapshot), RepositoryLoadError> {
+    let info = resolve_repository(path).map_err(|_| RepositoryLoadError::NotFound)?;
+    let candidate = configured_from_repository_info(&info);
+    let snapshot =
+        load_core_repository(&candidate.operation_path).map_err(RepositoryLoadError::Git)?;
     Ok((candidate, snapshot))
 }
 
@@ -4389,49 +4383,48 @@ fn create_repository_at(
         .map_err(CreateRepositoryError::Git)?;
     let root = canonicalize_path(&root.display().to_string());
     let snapshot = load_core_repository(&root).map_err(CreateRepositoryError::Git)?;
-    let candidate = ConfiguredRepository {
-        summary: RepositorySummary {
-            id: stable_repository_id(&root),
-            name: repository_name(&root),
-            path: root.clone(),
-            root: root.clone(),
-            is_worktree: is_linked_worktree(&root),
-            missing: None,
-            repository_identity: None,
-            worktree_family: None,
-            metadata_stale: None,
-        },
-        operation_path: root,
-        metadata: Arc::default(),
-    };
+    let candidate = ConfiguredRepository::new(stable_repository_id(&root), root.clone(), root);
     Ok((candidate, snapshot))
+}
+
+/// Git walks up to an enclosing checkout if a nested checkout loses its .git
+/// entry. Compare against the canonical root saved at registration, inside the
+/// worker and after acquiring any mutation locks, before using Git or a cache.
+pub(crate) fn ensure_checkout_root(root: &str) -> Result<(), GitError> {
+    let resolved = resolve_repository(root)?;
+    if fs::canonicalize(resolved.root).is_ok_and(|path| path == Path::new(root)) {
+        return Ok(());
+    }
+    Err(GitError {
+        message: "The configured repository is no longer the checkout at this path".into(),
+        stderr: String::new(),
+        status: None,
+    })
 }
 
 fn load_snapshot(
     repository: &ConfiguredRepository,
 ) -> Result<RepositorySnapshot, RepositoryLoadError> {
-    resolve_repository(&repository.operation_path).map_err(|_| RepositoryLoadError::NotFound)?;
+    ensure_checkout_root(&repository.operation_path).map_err(|_| RepositoryLoadError::NotFound)?;
     let snapshot =
         load_core_repository(&repository.operation_path).map_err(RepositoryLoadError::Git)?;
-    Ok(normalize_snapshot(
-        protocol_snapshot(snapshot, &repository.summary),
-        &repository.summary,
-    ))
+    Ok(protocol_snapshot(snapshot, &repository.summary))
 }
 
 fn load_graph(
     repository: &ConfiguredRepository,
     target_commits: &[String],
 ) -> Result<CoreRepositoryGraph, RepositoryLoadError> {
-    resolve_repository(&repository.operation_path).map_err(|_| RepositoryLoadError::NotFound)?;
+    ensure_checkout_root(&repository.operation_path).map_err(|_| RepositoryLoadError::NotFound)?;
     load_core_repository_graph(&repository.operation_path, target_commits)
         .map_err(RepositoryLoadError::Git)
 }
 
-fn load_status(repository: &ConfiguredRepository) -> Result<CoreRepositoryStatus, StatusLoadError> {
-    let info =
-        resolve_repository(&repository.operation_path).map_err(|_| StatusLoadError::NotFound)?;
-    load_repository_status_from_root(&info.root).map_err(StatusLoadError::Git)
+fn load_status(
+    repository: &ConfiguredRepository,
+) -> Result<CoreRepositoryStatus, RepositoryLoadError> {
+    ensure_checkout_root(&repository.operation_path).map_err(|_| RepositoryLoadError::NotFound)?;
+    load_repository_status_from_root(&repository.operation_path).map_err(RepositoryLoadError::Git)
 }
 
 fn protocol_snapshot(
@@ -4456,21 +4449,20 @@ fn protocol_snapshot(
             .into_iter()
             .map(protocol_stash_info)
             .collect(),
+        deleted_branches: (!snapshot.deleted_branches.is_empty()).then(|| {
+            snapshot.deleted_branches.into_iter().map(|entry| gitgui_protocol::DeletedBranch {
+                name: entry.name,
+                target: entry.target,
+                deleted_at_ms: entry.deleted_at_ms,
+                worktree_paths: entry.worktree_paths,
+            }).collect()
+        }),
         worktrees: snapshot
             .worktrees
             .into_iter()
             .map(protocol_worktree_info)
             .collect(),
     }
-}
-
-fn normalize_snapshot(
-    mut snapshot: RepositorySnapshot,
-    summary: &RepositorySummary,
-) -> RepositorySnapshot {
-    snapshot.info.path = summary.path.clone();
-    snapshot.info.root = summary.root.clone();
-    snapshot
 }
 
 fn protocol_status(status: CoreRepositoryStatus) -> ProtocolRepositoryStatus {
@@ -4566,6 +4558,7 @@ fn protocol_commit_ref(reference: gitgui_core::git::repository::CommitRef) -> Pr
     ProtocolCommitRef {
         name: reference.name,
         short_name: reference.short_name,
+        upstream: reference.upstream,
         target: reference.target,
         object_id: reference.object_id,
         ref_type: match reference.ref_type {
@@ -4638,12 +4631,17 @@ fn native_patch_and_complete_content_survive_cache_and_wire_conversion() {
         .is_none());
 }
 
-fn core_changed_file_to_commit_file(file: &CoreChangedFile) -> CoreCommitFile {
-    CoreCommitFile {
-        path: file.path.clone(),
-        original_path: file.original_path.clone(),
-        status: format!("{}{}", file.index_status, file.worktree_status),
-    }
+fn load_commit_diff(
+    cache: &SharedCommitFilesCache,
+    root: &str,
+    commit: &str,
+    parent: Option<&str>,
+    path: &str,
+) -> Result<CoreCommitFileDiff, FileDiffLoadError> {
+    ensure_checkout_root(root).map_err(FileDiffLoadError::Git)?;
+    let files = load_commit_files_cached(cache, root, commit).map_err(FileDiffLoadError::Git)?;
+    let file = find_commit_file(&files, path).ok_or(FileDiffLoadError::MissingFile)?;
+    load_commit_file_diff_cached(cache, root, commit, parent, &file).map_err(FileDiffLoadError::Git)
 }
 
 fn find_commit_file(files: &[CoreCommitFile], requested_path: &str) -> Option<CoreCommitFile> {
@@ -4740,17 +4738,14 @@ fn cache_load_evicted() -> GitError {
 
 fn wait_for_diff_load(in_flight: InFlightCommitFileDiff) -> Result<CoreCommitFileDiff, GitError> {
     let (state, ready) = &*in_flight;
-    let mut state = state.lock().map_err(|_| GitError {
+    let unavailable = |_| GitError {
         message: "commit file diff load state is unavailable".to_string(),
         stderr: String::new(),
         status: None,
-    })?;
+    };
+    let mut state = state.lock().map_err(unavailable)?;
     while state.is_none() {
-        state = ready.wait(state).map_err(|_| GitError {
-            message: "commit file diff load state is unavailable".to_string(),
-            stderr: String::new(),
-            status: None,
-        })?;
+        state = ready.wait(state).map_err(unavailable)?;
     }
     state.clone().expect("diff load state should be ready")
 }
@@ -4766,11 +4761,6 @@ fn cache_error<T>(_error: std::sync::PoisonError<T>) -> GitError {
 fn parse_origin_list(value: &str) -> Result<Vec<String>, ConfigError> {
     let mut origins = Vec::new();
     append_origin_list(&mut origins, value)?;
-    if origins.is_empty() {
-        return Err(ConfigError::InvalidOrigin {
-            value: value.to_string(),
-        });
-    }
     Ok(origins)
 }
 
@@ -4815,14 +4805,12 @@ fn has_bootstrap_token(config: &ServerConfig) -> bool {
         .is_some_and(|token| !token.is_empty())
 }
 
-fn log_bind_address(local_addr: SocketAddr, config: &ServerConfig) {
-    if !config.bind_addr.ip().is_loopback() {
-        if has_bootstrap_token(config) {
-            info!(address = %local_addr, "GitGui server listening with bootstrap authentication");
-            return;
-        }
-        warn!(address = %local_addr, "GitGui server is listening without authentication; loopback-only development mode is active");
-    } else if !has_bootstrap_token(config) {
+fn log_bind_address(local_addr: SocketAddr, auth: &AuthStore) {
+    if !local_addr.ip().is_loopback() {
+        info!(address = %local_addr, "GitGui server listening with bootstrap authentication");
+        return;
+    }
+    if !auth.required() {
         warn!(
             "GitGui server is listening on loopback without authentication; use only for explicit local development"
         );
@@ -4855,7 +4843,7 @@ async fn send_text(socket: &mut WebSocket, text: String) -> Result<(), ()> {
         })
 }
 
-async fn shutdown_signal(state: Arc<ServerState>) {
+async fn shutdown_signal() {
     let ctrl_c = async {
         tokio::signal::ctrl_c()
             .await
@@ -4877,12 +4865,94 @@ async fn shutdown_signal(state: Arc<ServerState>) {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
-    state.set_lifecycle(ServerLifecycle::Stopping).await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_serialization_failure_preserves_the_request_id() {
+        // JSON object keys cannot be tuples.
+        let result = HashMap::from([((1, 2), true)]);
+        let ResponseEnvelope::Error(response) = response_success("request".into(), result) else {
+            panic!("unserializable result should produce a correlated error");
+        };
+        assert_eq!(response.id, "request");
+        assert_eq!(response.error.code, error_codes::INTERNAL);
+    }
+
+    #[test]
+    fn parser_preserves_directory_whitespace_and_rejects_empty_fields() {
+        for value in ["", "  "] {
+            assert!(matches!(
+                parse_data_dir(value),
+                Err(ConfigError::InvalidDataDir { .. })
+            ));
+            assert!(matches!(
+                parse_web_dir(value),
+                Err(ConfigError::InvalidWebDir { .. })
+            ));
+            assert!(matches!(
+                parse_dev_url(value),
+                Err(ConfigError::InvalidDevUrl { .. })
+            ));
+            assert!(matches!(
+                parse_origin_list(value),
+                Err(ConfigError::InvalidOrigin { .. })
+            ));
+        }
+        assert_eq!(parse_data_dir(" data ").unwrap(), Path::new(" data "));
+        assert_eq!(parse_web_dir(" web ").unwrap(), Path::new(" web "));
+        assert!(parse_origin_list("http://localhost,").is_err());
+    }
+
+    #[test]
+    fn missing_cli_value_reports_the_supplied_flag() {
+        for flag in [
+            "--bind",
+            "--bind-addr",
+            "--port",
+            "--data-dir",
+            "--repository",
+            "--repo",
+            "--web-dir",
+        ] {
+            let result = ServerConfig::from_env_and_args(["server", flag]);
+            assert!(
+                matches!(result, Err(ConfigError::MissingValue { flag: supplied }) if supplied == flag)
+            );
+        }
+    }
+
+    #[test]
+    fn descriptor_uses_bound_address_for_reachability_and_urls() {
+        for (addr, reachability) in [("[::1]:4500", "loopback"), ("192.0.2.3:8200", "lan")] {
+            let state =
+                ServerState::new(&ServerConfig::default(), addr.parse().unwrap(), Vec::new());
+            let descriptor = state.descriptor();
+            let endpoint = &descriptor.endpoints[0];
+            assert_eq!(endpoint.key, reachability);
+            assert_eq!(endpoint.reachability, reachability);
+            assert_eq!(endpoint.http_url, format!("http://{addr}"));
+            assert_eq!(endpoint.websocket_url, format!("ws://{addr}/ws"));
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_the_embedded_handle_requests_graceful_shutdown() {
+        let server = start(ServerConfig::default()).await.unwrap();
+        let state = server.state.clone();
+        drop(server);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state.lifecycle().await != ServerLifecycle::Stopped {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("server stopped after handle was dropped");
+        assert!(!state.readiness().await.ready);
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
@@ -4959,9 +5029,25 @@ mod tests {
             .unwrap()
             .access_token;
         first.shutdown().await.unwrap();
-        let second = start(config).await.unwrap();
+        let second = start(ServerConfig {
+            bootstrap_token: None,
+            ..config
+        })
+        .await
+        .unwrap();
         assert_eq!(second.state.info.environment_id, environment_id);
+        assert!(second.state.auth.required());
         assert!(second.state.auth.session(&token).await.is_ok());
+        let registration = second
+            .state
+            .repository("preserved-repository")
+            .await
+            .unwrap();
+        assert_eq!(registration.summary.id, "preserved-repository");
+        assert_eq!(
+            Path::new(&registration.summary.root),
+            root.path().canonicalize().unwrap()
+        );
         assert_eq!(
             fs::read(root.path().join(SERVER_ID_FILE)).unwrap(),
             identity
@@ -4971,6 +5057,170 @@ mod tests {
             catalog
         );
         second.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn unreadable_or_incompatible_catalog_is_never_replaced_by_startup_paths() {
+        let data = tempfile::tempdir().unwrap();
+        let repo = rpc_tests::repository();
+        let config = ServerConfig {
+            data_dir: Some(data.path().into()),
+            repository_paths: vec![repo.path().to_str().unwrap().into()],
+            ..ServerConfig::default()
+        };
+        let path = data.path().join(REPOSITORY_CATALOG_FILE);
+        for bytes in [
+            b"{".as_slice(),
+            br#"{"schema_version":1,"repositories":[{"schema_version":1,"id":"","root":"repo","path":""}]}"#,
+            br#"{"schema_version":2,"repositories":[]}"#,
+            br#"{"schema_version":1,"repositories":[{"schema_version":2,"id":"future","root":"repo","path":""}]}"#,
+        ] {
+            fs::write(&path, bytes).unwrap();
+            let error = load_startup_state(&config).err().unwrap();
+            assert!(error.contains("repository catalog"));
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(load_startup_state(&config).is_err());
+        assert!(path.is_dir());
+        #[cfg(unix)]
+        {
+            fs::remove_dir(&path).unwrap();
+            std::os::unix::fs::symlink("missing-catalog", &path).unwrap();
+            assert!(load_startup_state(&config).is_err());
+            assert!(path.is_symlink());
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_merges_all_repository_paths_and_preserves_saved_ids() {
+        let data = tempfile::tempdir().unwrap();
+        let first = rpc_tests::repository();
+        let second = rpc_tests::repository();
+        let first_root = first.path().to_str().unwrap();
+        let child = first.path().join("inside");
+        fs::create_dir(&child).unwrap();
+        let catalog = data.path().join(REPOSITORY_CATALOG_FILE);
+        fs::write(
+            &catalog,
+            json!({
+                "schema_version": 1,
+                "repositories": [
+                    {"schema_version":1, "id":"saved", "path":"", "root":first_root}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let config = ServerConfig {
+            data_dir: Some(data.path().into()),
+            repository_paths: vec![
+                second.path().to_str().unwrap().into(),
+                child.to_str().unwrap().into(),
+            ],
+            ..ServerConfig::default()
+        };
+        let startup = load_startup_state(&config).unwrap();
+        assert_eq!(startup.repositories.len(), 2);
+        let saved: PersistedCatalog = read_json(&catalog).unwrap();
+        assert_eq!(saved.repositories.len(), 2);
+        assert_eq!(saved.repositories[0].id, "saved");
+        assert_eq!(
+            saved.repositories[0].path,
+            canonicalize_path(child.to_str().unwrap())
+        );
+        assert_eq!(
+            saved.repositories[1].root,
+            canonicalize_path(second.path().to_str().unwrap())
+        );
+
+        let state = ServerState::new(
+            &config,
+            "127.0.0.1:0".parse().unwrap(),
+            startup.repositories,
+        );
+        let response = repositories_refresh(
+            "refresh".into(),
+            json!({"repositoryIds": ["", "unknown", "saved"]}),
+            &state,
+        )
+        .await;
+        let ResponseEnvelope::Success(response) = response else {
+            panic!("refresh failed")
+        };
+        let items = response.result["repositories"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["error"]["code"], error_codes::INVALID_PARAMS);
+        assert_eq!(
+            items[1]["error"]["code"],
+            error_codes::REPOSITORY_NOT_CONFIGURED
+        );
+        assert_eq!(items[2]["repository"]["id"], "saved");
+        assert_eq!(
+            items[2]["snapshot"]["info"]["path"],
+            saved.repositories[0].path
+        );
+        assert_eq!(
+            items[2]["snapshot"]["info"]["root"],
+            saved.repositories[0].root
+        );
+    }
+
+    #[tokio::test]
+    async fn linked_checkout_uses_main_name_or_its_own_name_for_a_bare_family() {
+        let main = rpc_tests::repository();
+        let parent = tempfile::tempdir().unwrap();
+        let bare = parent.path().join("project.git");
+        rpc_tests::git(
+            parent.path(),
+            &[
+                "clone",
+                "--bare",
+                main.path().to_str().unwrap(),
+                "project.git",
+            ],
+        );
+        for (source, name, expected) in [
+            (
+                main.path(),
+                "normal-link",
+                main.path().file_name().unwrap().to_str().unwrap(),
+            ),
+            (bare.as_path(), "bare-link", "bare-link"),
+        ] {
+            let linked = parent.path().join(name);
+            rpc_tests::git(
+                source,
+                &["worktree", "add", "--detach", linked.to_str().unwrap()],
+            );
+            let state = rpc_tests::state(&linked);
+            let summary = state.repository_summaries().await.remove(0);
+            assert!(summary.is_worktree);
+            assert_eq!(summary.name, expected);
+            ensure_checkout_root(&summary.root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn mutation_lock_survives_removal_and_reopening_until_idle() {
+        let root = rpc_tests::repository();
+        let state = rpc_tests::state(root.path());
+        let registration = state.repositories.read().await[0].clone();
+        let id = registration.summary.id.clone();
+        let lock = state.git_mutation_lock(&id).await;
+        let guard = lock.lock_owned().await;
+        let waiting = state.git_mutation_lock(&id).await;
+        state.remove_repository(&id).await.unwrap();
+        state.upsert_repository(registration).await.unwrap();
+        let reopened = state.git_mutation_lock(&id).await;
+        assert!(Arc::ptr_eq(&waiting, &reopened));
+        assert!(reopened.try_lock().is_err());
+        drop(guard);
+        drop(reopened);
+        drop(waiting);
+        state.remove_repository(&id).await.unwrap();
+        assert!(state.git_mutation_locks.lock().await.is_empty());
     }
 
     async fn file_view_test_rpc(state: &ServerState, method: &str, params: Value) -> Value {
@@ -4999,18 +5249,16 @@ mod tests {
             git(&["init", "-q", "-b", "main"]);
             git(&["config", "user.name", "Test"]);
             git(&["config", "user.email", "test@example.com"]);
+            git(&["config", "commit.gpgsign", "false"]);
             git(&["config", "core.autocrlf", "false"]);
             fs::write(root.join("file.txt"), "base\n").unwrap();
             git(&["add", "."]);
             git(&["commit", "-qm", "base"]);
             fs::write(root.join("file.txt"), "reviewed\n").unwrap();
-            let catalog = build_repository_catalog(&[root.to_str().unwrap().into()]);
-            let repository_id = catalog[0].summary.id.clone();
-            let state = ServerState::new(
-                &ServerConfig::default(),
-                "127.0.0.1:0".parse().unwrap(),
-                catalog,
-            );
+            root.to_str().expect("test path should be UTF-8");
+            let state = rpc_tests::state(root);
+            let registration = state.repositories.read().await[0].clone();
+            let repository_id = registration.summary.id;
             let mut params =
                 json!({ "repositoryId": repository_id, "filePath": "file.txt", "staged": false });
             if mode != "legacy" {
@@ -5020,12 +5268,21 @@ mod tests {
                 file_view_test_rpc(&state, METHOD_GIT_WORKING_TREE_FILE_DIFF, params.clone()).await;
             assert_eq!(diff["diff"]["modifiedContent"], "reviewed\n");
             assert!(diff.get("hunkError").is_none());
-            if mode == "evicted" {
-                *state.hunk_cache.lock().unwrap() = Default::default();
-            }
             let mut preview_params = params.clone();
-            if let Some(id) = diff.get("hunkContextId") {
-                preview_params["contextId"] = id.clone();
+            if mode == "legacy" {
+                assert!(diff.get("hunkContextId").is_none());
+            } else {
+                let id = diff["hunkContextId"]
+                    .as_str()
+                    .expect("prepared continuation");
+                let mut cache = state.hunk_cache.lock().unwrap();
+                assert!(cache
+                    .get_context(&registration.operation_path, "file.txt", false, id)
+                    .is_some());
+                if mode == "evicted" {
+                    *cache = Default::default();
+                }
+                preview_params["contextId"] = json!(id);
             }
             let preview = file_view_test_rpc(&state, METHOD_GIT_HUNK_PREVIEW, preview_params).await;
             assert_eq!(preview["hunks"].as_array().unwrap().len(), 1);
@@ -5064,26 +5321,6 @@ mod tests {
     }
 
     #[test]
-    fn reviewed_working_tree_methods_require_explicit_scopes() {
-        for method in [METHOD_GIT_APPLY_HUNKS, METHOD_GIT_DISCARD, METHOD_GIT_AMEND] {
-            assert_eq!(
-                required_scope_for_method(method),
-                Some(SCOPE_REPOSITORY_OPERATE)
-            );
-        }
-        for method in [
-            METHOD_GIT_HUNK_PREVIEW,
-            METHOD_GIT_DISCARD_PREVIEW,
-            METHOD_GIT_AMEND_INFO,
-        ] {
-            assert_eq!(
-                required_scope_for_method(method),
-                Some(SCOPE_REPOSITORY_READ)
-            );
-        }
-    }
-
-    #[test]
     fn every_registered_rpc_has_a_reviewed_scope_and_unknown_methods_fail_closed() {
         // This independent inventory makes additions and scope changes explicit
         // in review, rather than merely checking that a scope is present.
@@ -5094,6 +5331,7 @@ mod tests {
         ];
         let operate = [
             METHOD_GIT_STAGE,
+            gitgui_protocol::METHOD_GIT_CONFLICT_RESOLVE,
             METHOD_GIT_UNSTAGE,
             METHOD_GIT_APPLY_HUNKS,
             METHOD_GIT_DISCARD,
@@ -5117,6 +5355,7 @@ mod tests {
             gitgui_protocol::METHOD_GIT_COMMIT_CHECKOUT,
             METHOD_GIT_BRANCH_RENAME,
             METHOD_GIT_BRANCH_DELETE,
+            METHOD_GIT_BRANCH_RESTORE,
             METHOD_GIT_WORKTREE_REMOVE,
             gitgui_protocol::METHOD_GIT_WORKTREE_CREATE,
             METHOD_GIT_STASH_PUSH,
@@ -5140,6 +5379,7 @@ mod tests {
             gitgui_protocol::METHOD_GIT_REWRITE_PUSH_REVIEW,
             METHOD_GIT_TAG_DETAILS,
             METHOD_GIT_HUNK_PREVIEW,
+            gitgui_protocol::METHOD_GIT_CONFLICT_REVIEW,
             METHOD_GIT_DISCARD_PREVIEW,
             METHOD_GIT_AMEND_INFO,
             METHOD_GIT_COMMIT_FILES,
@@ -5213,40 +5453,39 @@ mod tests {
     }
 
     #[test]
+    fn commit_and_amend_validate_raw_bytes_before_trimming() {
+        assert!(validate_commit_message("title", None).is_ok());
+        assert!(validate_commit_message("title", Some("line 1\nline 2")).is_ok());
+        assert!(validate_commit_message("two\nlines", None).is_err());
+        assert!(validate_commit_message(&format!("{} ", "é".repeat(2048)), None).is_err());
+        assert!(validate_commit_message("title", Some(&" ".repeat(64 * 1024 + 1))).is_err());
+        assert!(validate_commit_message("title", Some("bad\0text")).is_err());
+    }
+
+    #[test]
     fn environment_identity_is_a_persisted_uuid() {
-        let data_dir = env::temp_dir().join(format!(
-            "gitgui-environment-id-test-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
+        let parent = tempfile::tempdir().unwrap();
+        let data_dir = parent.path().join("environment");
         let mut first_config = ServerConfig::default();
         first_config.data_dir = Some(data_dir.clone());
         let first = load_startup_state(&first_config).expect("first startup state");
         uuid::Uuid::parse_str(&first.server_id).expect("environment ID is a UUID");
 
         let mut second_config = ServerConfig::default();
-        second_config.data_dir = Some(data_dir.clone());
+        second_config.data_dir = Some(data_dir);
         let second = load_startup_state(&second_config).expect("second startup state");
         assert_eq!(first.server_id, second.server_id);
 
-        fs::remove_dir_all(data_dir).expect("remove isolated test state");
+        parent.close().expect("remove isolated test state");
     }
 
     #[tokio::test]
     async fn every_registered_method_is_dispatched() {
-        let data_dir = env::temp_dir().join(format!(
-            "gitgui-method-registry-test-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        let mut config = ServerConfig::default();
-        config.data_dir = Some(data_dir.clone());
-        let startup = load_startup_state(&config).expect("startup state");
-        let state = Arc::new(ServerState::new(
-            &config,
+        let state = ServerState::new(
+            &ServerConfig::default(),
             "127.0.0.1:0".parse().expect("test address"),
-            startup.repositories,
-        ));
+            Vec::new(),
+        );
 
         for method in gitgui_protocol::WS_METHOD_NAMES {
             let request = RequestEnvelope {
@@ -5264,24 +5503,14 @@ mod tests {
                 "{method} is registered but the server does not dispatch it"
             );
         }
-
-        let _ = fs::remove_dir_all(data_dir);
     }
 
     #[test]
     fn creates_and_loads_empty_repository() {
-        let parent = env::temp_dir().join(format!(
-            "gitgui-create-test-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system clock should be after Unix epoch")
-                .as_nanos()
-        ));
-        fs::create_dir(&parent).expect("test parent should be creatable");
+        let parent = tempfile::tempdir().expect("test parent should be creatable");
 
         let result = create_repository_at(
-            parent.to_str().expect("test path should be UTF-8"),
+            parent.path().to_str().expect("test path should be UTF-8"),
             "new-repo",
             Some("main"),
             false,
@@ -5290,11 +5519,11 @@ mod tests {
 
         assert_eq!(
             result.0.summary.root,
-            canonicalize_path(&parent.join("new-repo").display().to_string())
+            canonicalize_path(&parent.path().join("new-repo").display().to_string())
         );
-        assert!(parent.join("new-repo/.git").is_dir());
+        assert!(parent.path().join("new-repo/.git").is_dir());
         assert!(result.1.commits.is_empty());
 
-        fs::remove_dir_all(parent).expect("test repository should be removable");
+        parent.close().expect("test repository should be removable");
     }
 }

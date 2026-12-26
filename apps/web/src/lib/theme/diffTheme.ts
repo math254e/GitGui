@@ -1,17 +1,28 @@
 // Adapted from T3 Code's apps/web/src/lib/diffRendering.ts.
-// Keep Pierre's syntax themes; map renderer surfaces to GitGui's palette.
+// GitGui maps Pierre's body, selection and separators to its palette. Both
+// viewers omit file headers and use the visible line count for expansion.
 export const DIFF_THEME_NAMES = {
   light: "pierre-light",
   dark: "pierre-dark",
 } as const;
 
-export function resolveDiffThemeName(appearance: "light" | "dark") {
-  return DIFF_THEME_NAMES[appearance];
+// Pierre delegates clicks on data-unmodified-lines, but renders a span and
+// duplicates it in the hidden content column. Upgrade only new gutter labels
+// so virtualized repaints preserve focus and native Enter/Space activation.
+export function enableDiffExpansion(node: HTMLElement): void {
+  const labels = node.shadowRoot?.querySelectorAll("[data-gutter] [data-expand-index] span[data-unmodified-lines]");
+  for (const label of labels ?? []) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.dataset.unmodifiedLines = "";
+    button.textContent = label.textContent;
+    button.setAttribute("aria-label", `Expand context (${label.textContent})`);
+    label.replaceWith(button);
+  }
 }
 
 export const DIFF_SURFACE_THEME_UNSAFE_CSS = `
 :host,
-[data-diffs-header],
 [data-diff],
 [data-file],
 [data-error-wrapper],
@@ -53,7 +64,6 @@ export const DIFF_SURFACE_THEME_UNSAFE_CSS = `
     color-mix(in srgb, var(--app-theme-code-background) 60%, var(--diffs-addition-base)),
     color-mix(in srgb, var(--app-theme-code-background) 50%, var(--diffs-addition-base))
   );
-  --diffs-bg-addition-hover-override: color-mix(in srgb, var(--app-theme-code-background) 85%, var(--diffs-addition-base));
   --diffs-bg-addition-emphasis-override: color-mix(
     in srgb,
     var(--app-theme-code-background) 80%,
@@ -67,11 +77,6 @@ export const DIFF_SURFACE_THEME_UNSAFE_CSS = `
   --diffs-bg-deletion-number-override: light-dark(
     color-mix(in srgb, var(--app-theme-code-background) 60%, var(--app-theme-diff-deletion)),
     color-mix(in srgb, var(--app-theme-code-background) 50%, var(--app-theme-diff-deletion))
-  );
-  --diffs-bg-deletion-hover-override: color-mix(
-    in srgb,
-    var(--app-theme-code-background) 85%,
-    var(--app-theme-diff-deletion)
   );
   --diffs-bg-deletion-emphasis-override: color-mix(
     in srgb,
@@ -122,27 +127,6 @@ export const DIFF_VIEW_UNSAFE_CSS = `${DIFF_SURFACE_THEME_UNSAFE_CSS}
   ) !important;
 }
 
-[data-indicators="bars"]
-  :is([data-column-number], [data-gutter-buffer="annotation"])[data-selected-line] {
-  position: relative;
-}
-
-[data-indicators="bars"]
-  :is([data-column-number], [data-gutter-buffer="annotation"])[data-selected-line]::before {
-  position: absolute !important;
-  inset-block: 0 !important;
-  inset-inline-start: 0 !important;
-  display: block !important;
-  width: 4px !important;
-  min-width: 4px !important;
-  max-width: 4px !important;
-  height: auto !important;
-  padding: 0 !important;
-  content: "" !important;
-  background-color: var(--diffs-modified-base) !important;
-  background-image: none !important;
-}
-
 :is([data-separator="line-info"], [data-separator="line-info-basic"]) {
   height: 24px !important;
   margin-block: 0 !important;
@@ -175,8 +159,13 @@ export const DIFF_VIEW_UNSAFE_CSS = `${DIFF_SURFACE_THEME_UNSAFE_CSS}
   gap: 8px;
 }
 
-:is([data-separator="line-info"], [data-separator="line-info-basic"])[data-expand-index]
-  [data-unmodified-lines] {
+button[data-unmodified-lines] {
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
   cursor: pointer;
 }
 
@@ -201,47 +190,25 @@ export const DIFF_VIEW_UNSAFE_CSS = `${DIFF_SURFACE_THEME_UNSAFE_CSS}
   grid-column: 2 !important;
 }
 
-/* Visually hidden rather than display: none so the expand action stays keyboard-reachable. */
+/* The visible line count is the expansion button for both pointer and keyboard. */
 :is([data-separator="line-info"], [data-separator="line-info-basic"])
   [data-expand-button] {
-  position: absolute !important;
-  width: 1px !important;
-  height: 1px !important;
-  margin: -1px !important;
-  padding: 0 !important;
-  overflow: hidden !important;
-  clip-path: inset(50%) !important;
-  border: 0 !important;
-  white-space: nowrap !important;
+  display: none !important;
 }
 
-:is([data-separator="line-info"], [data-separator="line-info-basic"]):has(
-    [data-expand-button]
-  )
-  [data-separator-content] {
-  cursor: pointer;
-}
-
-:is([data-separator="line-info"], [data-separator="line-info-basic"]):has(
-    [data-expand-button]
-  ):is(:hover, :focus-within)
+[data-separator][data-expand-index]:is(:hover, :focus-within)
   [data-separator-content] {
   color: color-mix(in srgb, var(--app-theme-code-foreground) 90%, var(--app-theme-code-background)) !important;
 }
 
-:is([data-separator="line-info"], [data-separator="line-info-basic"]):has(
-    [data-expand-button]
-  ):is(:hover, :focus-within)
+[data-separator][data-expand-index]:is(:hover, :focus-within)
   [data-unmodified-lines]::before,
-:is([data-separator="line-info"], [data-separator="line-info-basic"]):has(
-    [data-expand-button]
-  ):is(:hover, :focus-within)
+[data-separator][data-expand-index]:is(:hover, :focus-within)
   [data-unmodified-lines]::after {
   background-color: color-mix(in srgb, var(--app-theme-code-background) 84%, var(--app-theme-code-foreground));
 }
 
-
-[data-separator-wrapper]:has([data-expand-button]:focus-visible) [data-separator-content] {
+button[data-unmodified-lines]:focus-visible {
   outline: 2px solid var(--app-theme-focus);
   outline-offset: -2px;
 }
@@ -259,12 +226,6 @@ export const DIFF_VIEW_UNSAFE_CSS = `${DIFF_SURFACE_THEME_UNSAFE_CSS}
 [data-no-newline] span {
   opacity: 1;
   color: var(--diffs-fg-number);
-}
-
-[data-file-info] {
-  background: var(--app-theme-code-background) !important;
-  color: var(--app-theme-code-foreground) !important;
-  border-color: var(--app-theme-border) !important;
 }
 
 [data-error-message] {

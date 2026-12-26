@@ -1,20 +1,66 @@
+mod support;
+
 use gitgui_server::{local_control::CONTROL_LINE_PREFIX, SERVER_READY_LINE_PREFIX};
 use serde_json::{json, Value};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpStream,
-    process::{Child, Command, Stdio},
+    path::Path,
+    process::{ChildStdin, Command, Stdio},
     sync::mpsc,
-    time::{Duration, Instant},
+    thread::JoinHandle,
+    time::Duration,
 };
+use support::TestChild;
 
-// Only isolated fixture repositories are used. Reap this exact process if a
-// regression prevents cooperative shutdown, without leaking a test server.
-struct Fixture(Child);
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+struct Fixture {
+    child: TestChild,
+    stdin: ChildStdin,
+    output: mpsc::Receiver<String>,
+    reader: JoinHandle<()>,
+}
+
+impl Fixture {
+    fn start(args: &[&str], path: &Path) -> Self {
+        let mut child = TestChild(
+            Command::new(env!("CARGO_BIN_EXE_gitgui-server"))
+                .args(["--bind", "127.0.0.1", "--port", "0"])
+                .args(args)
+                .arg(path)
+                .env("GITGUI_SERVER_BOOTSTRAP_STDIN", "1")
+                .env("GITGUI_SERVER_DESKTOP_CONTROL", "1")
+                .env("RUST_LOG", "error")
+                .env_remove("GITGUI_SERVER_WEB_DIR")
+                .env_remove("GITGUI_SERVER_DEV_URL")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let (tx, output) = mpsc::channel();
+        let stdout = child.0.stdout.take().unwrap();
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if tx.send(line.unwrap()).is_err() {
+                    break;
+                }
+            }
+        });
+        let stdin = child.0.stdin.take().unwrap();
+        Self {
+            child,
+            stdin,
+            output,
+            reader,
+        }
+    }
+
+    fn expect_shutdown(mut self) {
+        // The acknowledged shutdown must complete with the input pipe open.
+        assert!(self.child.wait_for_exit().unwrap().success());
+        drop(self.stdin);
+        self.reader.join().unwrap();
     }
 }
 
@@ -80,44 +126,15 @@ async fn inherited_control_allows_git_startup_and_repository_refresh_without_pip
         .status()
         .unwrap()
         .success());
-    let mut child = Fixture(
-        Command::new(env!("CARGO_BIN_EXE_gitgui-server"))
-            .args([
-                "--ephemeral",
-                "--bind",
-                "127.0.0.1",
-                "--port",
-                "0",
-                "--repository",
-            ])
-            .arg(repository.path())
-            .env("GITGUI_SERVER_BOOTSTRAP_STDIN", "1")
-            .env("GITGUI_SERVER_DESKTOP_CONTROL", "1")
-            .env("RUST_LOG", "error")
-            .env_remove("GITGUI_SERVER_WEB_DIR")
-            .env_remove("GITGUI_SERVER_DEV_URL")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let (tx, rx) = mpsc::channel();
-    let stdout = child.0.stdout.take().unwrap();
-    let reader = std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            if tx.send(line.unwrap()).is_err() {
-                break;
-            }
-        }
-    });
-    let mut stdin = child.0.stdin.take().unwrap();
+    let mut fixture = Fixture::start(&["--ephemeral", "--repository"], repository.path());
+    let stdin = &mut fixture.stdin;
     stdin.write_all(b"desktop-git-refresh-fixture\n").unwrap();
     stdin.flush().unwrap();
     // Keep stdin open and actively read by the control thread for every Git
     // command. EOF after bootstrap masked Windows inherited-handle deadlocks.
     let address = loop {
-        let line = rx
+        let line = fixture
+            .output
             .recv_timeout(Duration::from_secs(15))
             .expect("Git startup must finish while the desktop control pipe remains open");
         if let Some(payload) = line.strip_prefix(SERVER_READY_LINE_PREFIX) {
@@ -165,7 +182,10 @@ async fn inherited_control_allows_git_startup_and_repository_refresh_without_pip
     stdin.write_all(b"{\"id\":\"prepare\",\"command\":\"prepare-update\"}\n{\"id\":\"stop\",\"command\":\"shutdown\"}\n").unwrap();
     stdin.flush().unwrap();
     loop {
-        let line = rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        let line = fixture
+            .output
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap();
         if let Some(payload) = line.strip_prefix(CONTROL_LINE_PREFIX) {
             let value: Value = serde_json::from_str(payload).unwrap();
             assert_eq!(value["ok"], true);
@@ -174,9 +194,7 @@ async fn inherited_control_allows_git_startup_and_repository_refresh_without_pip
             }
         }
     }
-    assert!(child.0.wait().unwrap().success());
-    drop(stdin);
-    reader.join().unwrap();
+    fixture.expect_shutdown();
 }
 
 #[test]
@@ -186,38 +204,16 @@ fn inherited_pipe_pipelining_replies_and_exact_process_exit() {
     let catalog = br#"{"schema_version":1,"repositories":[]}"#;
     std::fs::write(data.path().join("server.json"), identity).unwrap();
     std::fs::write(data.path().join("repositories.json"), catalog).unwrap();
-    let mut child = Fixture(
-        Command::new(env!("CARGO_BIN_EXE_gitgui-server"))
-            .args(["--bind", "127.0.0.1", "--port", "0", "--data-dir"])
-            .arg(data.path())
-            .env("GITGUI_SERVER_BOOTSTRAP_STDIN", "1")
-            .env("GITGUI_SERVER_DESKTOP_CONTROL", "1")
-            .env("RUST_LOG", "error")
-            .env_remove("GITGUI_SERVER_WEB_DIR")
-            .env_remove("GITGUI_SERVER_DEV_URL")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let stdout = child.0.stdout.take().unwrap();
-    let (tx, rx) = mpsc::channel();
-    let reader = std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            if tx.send(line.unwrap()).is_err() {
-                break;
-            }
-        }
-    });
-    let mut stdin = child.0.stdin.take().unwrap();
+    let mut fixture = Fixture::start(&["--data-dir"], data.path());
+    let stdin = &mut fixture.stdin;
     // One write forces bootstrap read-ahead to retain following control frames.
     stdin.write_all(b"test-bootstrap-not-for-output\n{\"id\":\"reject\",\"command\":\"shutdown\"}\n{\"id\":\"prepare\",\"command\":\"prepare-update\"}\n{\"id\":\"resume\",\"command\":\"resume\"}\n{\"id\":\"prepare-again\",\"command\":\"prepare-update\"}\n{\"id\":\"stop\",\"command\":\"shutdown\"}\n").unwrap();
     stdin.flush().unwrap();
     let mut ready = false;
     let mut replies = Vec::new();
     while replies.len() < 5 {
-        let line = rx
+        let line = fixture
+            .output
             .recv_timeout(Duration::from_secs(15))
             .expect("bounded control reply");
         assert!(!line.contains("test-bootstrap-not-for-output"));
@@ -240,21 +236,13 @@ fn inherited_pipe_pipelining_replies_and_exact_process_exit() {
         assert_eq!(reply["id"], id);
         assert_eq!(reply["ok"], json!(ok));
     }
-    // Keep stdin open: accepted shutdown must not await pipe EOF or a signal.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            assert!(status.success());
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "server must exit after acknowledging shutdown"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    drop(stdin);
-    reader.join().unwrap();
-    assert_eq!(std::fs::read(data.path().join("server.json")).unwrap(), identity);
-    assert_eq!(std::fs::read(data.path().join("repositories.json")).unwrap(), catalog);
+    fixture.expect_shutdown();
+    assert_eq!(
+        std::fs::read(data.path().join("server.json")).unwrap(),
+        identity
+    );
+    assert_eq!(
+        std::fs::read(data.path().join("repositories.json")).unwrap(),
+        catalog
+    );
 }

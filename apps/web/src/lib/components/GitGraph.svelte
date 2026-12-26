@@ -1,25 +1,33 @@
 <script lang="ts">
   import { Cloud, Monitor, Tag } from "@lucide/svelte";
-  import { onDestroy, tick, untrack } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import { dismissContextMenu, showContextMenu } from "$lib/contextMenu";
+  import { isUnmerged } from "$lib/client-runtime/file-selection";
   import { commitMenuItems } from "$lib/workspace/commit-menu";
-  import { integrationRecoveryMenuItems } from "$lib/workspace/integration-menu";
-  import type { GitIntegrationRecovery, GitIntegrationState } from "@gitgui/contracts";
+  import { integrationNames, integrationRecoveryMenuItems } from "$lib/workspace/integration-menu";
+  import type {
+    CommitInfo,
+    CommitRef,
+    GitIntegrationRecovery,
+    GitIntegrationState,
+    GraphCommit,
+    RepositorySnapshot,
+    StashInfo,
+  } from "@gitgui/contracts";
   import { GraphRenderIndex, visibleRowRange, captureHistoryAnchor, restoreHistoryAnchor } from "$lib/git-graph/viewport";
   import { drawGitGraphCanvas } from "$lib/git-graph/canvas-renderer";
   import { buildRefBadges } from "$lib/git-graph/ref-badges";
   import { tagName } from "$lib/types/tags";
   import { APP_THEME_VARIABLES, GRAPH_THEME_COLOR_ROLES } from "$lib/theme/types";
-  import type { CommitInfo, CommitRef, GraphCommit, RepositorySnapshot, StashInfo } from "$lib/types/repository";
 
   type ColumnId = "branch" | "graph" | "message";
   type HistoryColumn = {
     id: ColumnId;
     label: string;
     width: number;
-    visible: boolean;
   };
   type ResizeState = {
+    pointerId: number;
     columnId: ColumnId;
     startX: number;
     startWidth: number;
@@ -69,8 +77,10 @@
     canIntegrate?: boolean;
     canRebase?: boolean;
     onIntegrateBranch?: (branch: CommitRef, action: "merge" | "rebase") => void;
+    onApplyCommit?: (commit: CommitInfo, action: "cherryPick" | "revert") => void;
     onRebaseCommit?: (commit: CommitInfo) => void;
     integrationState?: GitIntegrationState | null;
+    onResolveConflicts?: () => void;
     canRecoverIntegration?: boolean;
     onIntegrationRecovery?: (action: GitIntegrationRecovery) => void;
     canRenameBranch?: boolean;
@@ -123,7 +133,9 @@
     canRebase,
     onIntegrateBranch,
     onRebaseCommit,
+    onApplyCommit,
     integrationState = null,
+    onResolveConflicts,
     canRecoverIntegration = false,
     onIntegrationRecovery,
     canRenameBranch = false,
@@ -132,12 +144,11 @@
     contextKey = null,
   }: Props = $props();
   let columns = $state<HistoryColumn[]>([
-    { id: "branch", label: "Refs", width: 118, visible: true },
-    { id: "graph", label: "Graph", width: 92, visible: true },
-    { id: "message", label: "Message", width: 520, visible: true },
+    { id: "branch", label: "Refs", width: 118 },
+    { id: "graph", label: "Graph", width: 92 },
+    { id: "message", label: "Message", width: 520 },
   ]);
-  let resizeState = $state<ResizeState | null>(null);
-  let restoredColumns = false;
+  let resizeState: ResizeState | null = null;
   let hoveredRowHash = $state<string | null>(null);
   let contextMenuTarget = $state.raw<{ hash: string } | null>(null);
   const contextMenuOwner = {};
@@ -159,35 +170,32 @@
   let previousHistory: RepositorySnapshot | null = null;
   let lastHandledScrollCommandId: number | null = null;
 
-  $effect(() => {
-    if (restoredColumns) {
-      return;
+  function withColumnStorage(action: (storage: Storage) => void) {
+    try {
+      action(localStorage);
+    } catch {
+      // Storage can be blocked or full. Keep the current widths in memory.
     }
+  }
 
-    restoredColumns = true;
-    const stored = localStorage.getItem(columnStorageKey);
-
-    if (!stored) {
-      return;
-    }
-
+  onMount(() => withColumnStorage((storage) => {
+    const stored = storage.getItem(columnStorageKey);
+    if (!stored) return;
     try {
       const widths = JSON.parse(stored) as Partial<Record<ColumnId, number>>;
       columns = columns.map((column) => {
         const width = widths[column.id];
-
         return typeof width === "number" ? { ...column, width: clampColumnWidth(width) } : column;
       });
     } catch {
-      localStorage.removeItem(columnStorageKey);
+      storage.removeItem(columnStorageKey);
     }
-  });
+  }));
 
   onDestroy(() => {
     destroyed = true;
     dismissContextMenu(contextMenuOwner);
-    window.removeEventListener("pointermove", resizeColumn);
-    resizeState = null;
+    stopResize();
   });
 
   function openCommitContextMenu(commit: CommitInfo, position: { x: number; y: number }, clickedBranch?: CommitRef) {
@@ -223,6 +231,7 @@
       canPullOther: canPullOtherBranch && Boolean(onPullBranch), canPushOther: canPushOtherBranch && Boolean(onPushBranch),
       canCreateBranch: Boolean(onCreateBranch), canCreateTag: canCreateTag && Boolean(onCreateTag),
       canCreateWorktree: canCreateWorktree && Boolean(onCreateWorktree),
+      canApplyCommit: Boolean(onApplyCommit), mergeCommit: commit.parents.length > 1,
       canMerge: Boolean(canIntegrate && onIntegrateBranch), canRebase: Boolean(canRebase && (selectedBranch ? onIntegrateBranch : onRebaseCommit)),
       canRename: canRenameBranch && Boolean(onRenameBranch), canDelete: canDeleteBranch && Boolean(onDeleteBranch),
     });
@@ -238,6 +247,8 @@
       if (selected === "create") onCreateBranch?.(commit);
       if (selected === "checkout-commit") onCheckoutCommit?.(commit);
       if (selected === "worktree-commit") onCreateWorktree?.(commit);
+      if (selected === "cherry-pick") onApplyCommit?.(commit, "cherryPick");
+      if (selected === "revert") onApplyCommit?.(commit, "revert");
       if (selected === "createTag") onCreateTag?.(commit);
       if (selected === "rebase-commit") {
         if (selectedBranch) onIntegrateBranch?.(selectedBranch, "rebase");
@@ -270,9 +281,10 @@
   function openIntegrationContextMenu(position: { x: number; y: number }) {
     if (!integrationState || integrationState.kind === "unknown") return;
     const key = contextKey;
+    const kind = integrationState.kind;
     const items = integrationRecoveryMenuItems(integrationState, canRecoverIntegration);
     void showContextMenu(items, position, contextMenuOwner).then((action) => {
-      if (destroyed || key !== contextKey) return;
+      if (destroyed || key !== contextKey || kind !== integrationState?.kind || !canRecoverIntegration) return;
       if (action === "continue" || action === "abort" || action === "skip") onIntegrationRecovery?.(action);
     });
   }
@@ -316,7 +328,7 @@
       }
 
       restoring = true;
-      const restoredScrollTop = getRestoredScrollTop(nextRepositoryId);
+      const restoredScrollTop = selectedOperation ? 0 : getRestoredScrollTop(nextRepositoryId);
       setViewportScrollTop(viewport, restoredScrollTop);
       observedScrollTop = viewport.scrollTop;
 
@@ -397,54 +409,63 @@
   });
 
   const hasChanges = $derived(Boolean(snapshot?.status.changedFiles.length || integrationState));
-  const visibleColumns = $derived(columns.filter((column) => column.visible));
   // Status-only snapshots retain history identity so file edits do not rebuild labels/layout indexes.
   const historySnapshot = $derived(stableHistory(snapshot));
-  const graphRows = $derived(buildGraphRows(historySnapshot));
   const renderIndex = $derived(new GraphRenderIndex(historySnapshot?.graph ?? { commits: [], edges: [], width: 1, headLane: null }, historySnapshot?.commits ?? []));
+  const graphRows = $derived(buildGraphRows(historySnapshot));
+  const firstParentChildren = $derived(indexFirstParentChildren(historySnapshot?.commits ?? [], renderIndex.positions));
   const rowRange = $derived(visibleRowRange(graphRows.length, graphScrollTop, graphViewportHeight, rowHeight, hasChanges));
   const visibleRows = $derived(graphRows.slice(rowRange.start, rowRange.end));
-  const graphCommitByHash = $derived(new Map((historySnapshot?.graph.commits ?? []).map((commit) => [commit.hash, commit])));
   const graphRequiredWidth = $derived(
     Math.max(90, graphPadding * 2 + Math.max(0, (snapshot?.graph.width ?? 1) - 1) * laneGap + dotRadius * 2),
   );
   const graphColumnOffset = $derived(
-    visibleColumns
-      .slice(0, Math.max(0, visibleColumns.findIndex((column) => column.id === "graph")))
+    columns
+      .slice(0, Math.max(0, columns.findIndex((column) => column.id === "graph")))
       .reduce((total, column) => total + renderedColumnWidth(column), 0),
   );
   const gridTemplate = $derived(
-    visibleColumns
+    columns
       .map((column) => `${renderedColumnWidth(column)}px`)
       .join(" "),
   );
+  // Keep the action buttons beside the message, even on a wide history grid.
+  const workingTreeTemplate = $derived(integrationState
+    ? columns.map((column) => column.id === "message" ? "max-content 1fr" : `${renderedColumnWidth(column)}px`).join(" ")
+    : gridTemplate);
   const totalGridWidth = $derived(
-    visibleColumns.reduce((total, column) => total + renderedColumnWidth(column), 0),
+    columns.reduce((total, column) => total + renderedColumnWidth(column), 0),
   );
   const refsByTarget = $derived(groupRefsByTarget(historySnapshot?.refs ?? []));
   const refBadgesByTarget = $derived(buildRefBadges(refsByTarget));
   const branchRefByFirstParentCommit = $derived(groupBranchRefByFirstParentCommit(historySnapshot));
   const branchRefByLineCommit = $derived(groupBranchRefByLineCommit(historySnapshot));
-  const branchRefByLaneCommit = $derived(groupBranchRefByLaneCommit(historySnapshot, graphCommitByHash, refsByTarget));
+  const branchRefByLaneCommit = $derived(groupBranchRefByLaneCommit(historySnapshot, refsByTarget));
   const branchRefByMergeTargetCommit = $derived(
     groupBranchRefByMergeTargetCommit(historySnapshot, branchRefByFirstParentCommit, branchRefByLaneCommit),
   );
   const nearestDescendantRefs = $derived.by(() => {
     const hashes = [contextMenuTarget?.hash ?? hoveredRowHash, selectedCommit?.hash].filter((hash): hash is string => Boolean(hash) && !branchRefByLineCommit.has(hash!));
-    return groupBranchRefByNearestDescendantCommit(historySnapshot, graphCommitByHash, refsByTarget, hashes);
+    return groupBranchRefByNearestDescendantCommit(refsByTarget, hashes);
   });
-  const commitInfoByHash = $derived(new Map((historySnapshot?.commits ?? []).map((commit) => [commit.hash, commit])));
   const stashHashes = $derived(
     new Set((historySnapshot?.stashes ?? []).map((stash) => stash.hash)),
   );
 
+  // Inspection and file selection can arrive in either order after Git stops.
+  const selectedOperation = $derived(changesSelected ? integrationState?.kind : undefined);
+  let previousSelectedOperation: GitIntegrationState["kind"] | undefined;
   $effect.pre(() => {
     const viewport = graphViewport;
     const nextRows = renderIndex.rows;
     const nextHasChanges = hasChanges;
     const nextRepositoryId = repositoryId;
     const generation = ++anchorGeneration;
-    if (viewport && nextRepositoryId === previousRepositoryId && (nextRows !== previousRows || nextHasChanges !== previousHasChanges)) {
+    const revealOperation = selectedOperation && selectedOperation !== previousSelectedOperation;
+    previousSelectedOperation = selectedOperation;
+    if (viewport && revealOperation) {
+      setViewportScrollTop(viewport, 0);
+    } else if (viewport && nextRepositoryId === previousRepositoryId && (nextRows !== previousRows || nextHasChanges !== previousHasChanges)) {
       const anchor = captureHistoryAnchor(previousRows, untrack(() => viewport.scrollTop), rowHeight, previousHasChanges);
       const nextTop = anchor ? restoreHistoryAnchor(anchor, nextRows, rowHeight, nextHasChanges) : null;
       if (nextTop !== null) void tick().then(() => {
@@ -507,6 +528,7 @@
     const selectedHash = selectedCommit?.hash ?? null;
     const hoveredHash = contextMenuTarget?.hash ?? hoveredRowHash;
     const currentStashHashes = stashHashes;
+    const hasWorkingTreeRow = hasChanges;
     graphThemeRevision;
 
     if (!canvas || !currentSnapshot || viewportHeight <= 0 || width <= 0) {
@@ -521,9 +543,8 @@
     const frame = requestAnimationFrame(() => drawGitGraphCanvas(canvas, {
       graph: currentSnapshot.graph,
       index: renderIndex,
-      commits: currentSnapshot.commits,
       headHash: currentSnapshot.status.headOid,
-      hasWorkingTreeRow: hasChanges,
+      hasWorkingTreeRow,
       stashHashes: currentStashHashes,
       selectedHash,
       hoveredHash,
@@ -542,11 +563,7 @@
     return () => cancelAnimationFrame(frame);
   });
 
-  function renderedColumnWidth(column: HistoryColumn | undefined) {
-    if (!column) {
-      return 0;
-    }
-
+  function renderedColumnWidth(column: HistoryColumn) {
     return column.width;
   }
 
@@ -554,19 +571,11 @@
     return Math.max(minimumColumnWidth, Math.round(width));
   }
 
-  function persistColumns(nextColumns: HistoryColumn[]) {
-    localStorage.setItem(
-      columnStorageKey,
-      JSON.stringify(Object.fromEntries(nextColumns.map((column) => [column.id, column.width]))),
-    );
-  }
-
   function buildGraphRows(currentSnapshot: RepositorySnapshot | null): GraphRow[] {
     if (!currentSnapshot) {
       return [];
     }
 
-    const commits = new Map(currentSnapshot.commits.map((commit) => [commit.hash, commit]));
     const stashes = new Map<string, StashInfo>();
     for (const stash of currentSnapshot.stashes ?? []) {
       // A graph object has one row even when the reflog stores it repeatedly.
@@ -574,14 +583,13 @@
       if (!stashes.has(stash.hash)) stashes.set(stash.hash, stash);
     }
 
-    return [...currentSnapshot.graph.commits]
-      .sort((first, second) => first.row - second.row)
-      .flatMap((graphCommit) => {
-        const commit = commits.get(graphCommit.hash);
-        return commit
-          ? [{ commit, graphCommit, stash: stashes.get(commit.hash) ?? null }]
-          : [];
-      });
+    const { rows, commits } = renderIndex;
+    return rows.flatMap((graphCommit) => {
+      const commit = commits.get(graphCommit.hash);
+      return commit
+        ? [{ commit, graphCommit, stash: stashes.get(commit.hash) ?? null }]
+        : [];
+    });
   }
 
   function groupRefsByTarget(refs: CommitRef[]) {
@@ -620,17 +628,22 @@
     return next;
   }
 
+  function branchRefOrder(current: string | null) {
+    const { commits } = renderIndex;
+    return (a: CommitRef, b: CommitRef) =>
+      Number(displayRefName(b) === current) - Number(displayRefName(a) === current)
+      || refRank(a) - refRank(b)
+      || (commits.get(b.target)?.timestamp ?? 0) - (commits.get(a.target)?.timestamp ?? 0)
+      || displayRefName(a).localeCompare(displayRefName(b));
+  }
+
   function groupBranchRefByFirstParentCommit(currentSnapshot: RepositorySnapshot | null) {
     const grouped = new Map<string, CommitRef>();
     if (!currentSnapshot) return grouped;
-    const commits = new Map(currentSnapshot.commits.map((commit) => [commit.hash, commit]));
-    const refs = currentSnapshot.refs.filter((ref) => ref.refType !== "tag").sort((a, b) => {
-      const current = currentSnapshot.status.currentBranch;
-      return Number(displayRefName(b) === current) - Number(displayRefName(a) === current)
-        || refRank(a) - refRank(b)
-        || (commits.get(b.target)?.timestamp ?? 0) - (commits.get(a.target)?.timestamp ?? 0)
-        || displayRefName(a).localeCompare(displayRefName(b));
-    });
+    const { commits } = renderIndex;
+    const refs = currentSnapshot.refs
+      .filter((ref) => ref.refType !== "tag")
+      .sort(branchRefOrder(currentSnapshot.status.currentBranch));
     for (const ref of refs) {
       let hash: string | undefined = ref.target;
       while (hash && commits.has(hash) && !grouped.has(hash)) {
@@ -642,35 +655,11 @@
   }
 
   function bestBranchRef(refs: CommitRef[], currentSnapshot: RepositorySnapshot) {
-    const commitByHash = commitInfoByHash;
-    const currentBranch = currentSnapshot.status.currentBranch;
-    const rankedRefs = [...refs].sort((first, second) => {
-      if (currentBranch) {
-        const firstIsCurrent = displayRefName(first) === currentBranch;
-        const secondIsCurrent = displayRefName(second) === currentBranch;
-
-        if (firstIsCurrent !== secondIsCurrent) {
-          return firstIsCurrent ? -1 : 1;
-        }
-      }
-
-      const rankDelta = refRank(first) - refRank(second);
-
-      if (rankDelta !== 0) {
-        return rankDelta;
-      }
-
-      const firstTime = commitByHash.get(first.target)?.timestamp ?? 0;
-      const secondTime = commitByHash.get(second.target)?.timestamp ?? 0;
-
-      return secondTime - firstTime || displayRefName(first).localeCompare(displayRefName(second));
-    });
-
-    return rankedRefs[0] ?? null;
+    return [...refs].sort(branchRefOrder(currentSnapshot.status.currentBranch || null))[0] ?? null;
   }
 
-  function bestBranchNameRef(refs: CommitRef[], currentSnapshot: RepositorySnapshot) {
-    const commitByHash = commitInfoByHash;
+  function bestBranchNameRef(refs: CommitRef[]) {
+    const commitByHash = renderIndex.commits;
 
     return [...refs].sort((first, second) => {
       const firstTime = commitByHash.get(first.target)?.timestamp ?? 0;
@@ -693,21 +682,10 @@
       return grouped;
     }
 
-    const commitByHash = new Map(currentSnapshot.commits.map((commit) => [commit.hash, commit]));
-    const firstParentChildrenByParent = new Map<string, CommitInfo[]>();
+    const commitByHash = renderIndex.commits;
     const branchRefs = currentSnapshot.refs.filter((ref) => ref.refType !== "tag" && commitByHash.has(ref.target));
     const refsByName = new Map<string, CommitRef[]>();
     const labelsByCommit = new Map<string, BranchLabel[]>();
-
-    for (const commit of currentSnapshot.commits) {
-      const firstParentHash = commit.parents[0];
-
-      if (firstParentHash && commitByHash.has(firstParentHash)) {
-        const children = firstParentChildrenByParent.get(firstParentHash) ?? [];
-        children.push(commit);
-        firstParentChildrenByParent.set(firstParentHash, children);
-      }
-    }
 
     for (const ref of branchRefs) {
       const name = displayRefName(ref);
@@ -718,7 +696,7 @@
     }
 
     const branchRefByName = new Map(
-      [...refsByName].map(([name, refs]) => [name, bestBranchNameRef(dedupeRemoteRefsWhenLocalExists(refs), currentSnapshot)]),
+      [...refsByName].map(([name, refs]) => [name, bestBranchNameRef(dedupeRemoteRefsWhenLocalExists(refs))]),
     );
 
     for (const commit of currentSnapshot.commits) {
@@ -740,7 +718,7 @@
       const firstParentHash = commit.parents[0];
 
       if (firstParentHash && commitByHash.has(firstParentHash)) {
-        const firstParentChildCount = firstParentChildrenByParent.get(firstParentHash)?.length ?? 0;
+        const firstParentChildCount = firstParentChildren.get(firstParentHash)?.length ?? 0;
         const crossesBranchPoint = firstParentChildCount > 1;
 
         for (const label of currentLabels) {
@@ -826,39 +804,14 @@
   }
 
   function parseMergeBranchNames(message: string) {
-    const explicitTargetMatch = message.match(/^Merge (?:remote-tracking )?branch ['"](?:origin\/)?([^'"]+)['"] into ([^\s]+)/i);
-
-    if (explicitTargetMatch) {
-      return {
-        source: explicitTargetMatch[1],
-        target: explicitTargetMatch[2],
-      };
-    }
-
-    const sourceMatch = message.match(/^Merge (?:remote-tracking )?branch ['"](?:origin\/)?([^'"]+)['"]/i);
-
-    return {
-      source: sourceMatch?.[1],
-      target: undefined,
-    };
+    const match = message.match(/^Merge (?:remote-tracking )?branch ['"](?:origin\/)?([^'"]+)['"](?: into (\S+))?/i);
+    return { source: match?.[1], target: match?.[2] };
   }
 
-  function groupBranchRefByNearestDescendantCommit(
-    currentSnapshot: RepositorySnapshot | null,
-    graphCommits: Map<string, GraphCommit>,
-    refsByCommit: Map<string, CommitRef[]>,
-    targetHashes: string[],
-  ) {
-    const grouped = new Map<string, CommitRef>();
-
-    if (!currentSnapshot || !targetHashes.length) {
-      return grouped;
-    }
-
-    const commitByHash = new Map(currentSnapshot.commits.map((commit) => [commit.hash, commit]));
+  function indexFirstParentChildren(commits: CommitInfo[], graphCommits: Map<string, GraphCommit>) {
     const firstParentChildrenByParent = new Map<string, CommitInfo[]>();
 
-    for (const commit of currentSnapshot.commits) {
+    for (const commit of commits) {
       const firstParentHash = commit.parents[0];
 
       if (firstParentHash) {
@@ -875,14 +828,22 @@
         return firstRow - secondRow || second.timestamp - first.timestamp;
       });
     }
+    return firstParentChildrenByParent;
+  }
 
+  function groupBranchRefByNearestDescendantCommit(
+    refsByCommit: Map<string, CommitRef[]>,
+    targetHashes: string[],
+  ) {
+    const grouped = new Map<string, CommitRef>();
+    const { positions: graphCommits, commits: commitByHash } = renderIndex;
     for (const hash of targetHashes) {
       const commit = commitByHash.get(hash);
       if (!commit) continue;
       const startGraphCommit = graphCommits.get(commit.hash);
       const candidates: Array<{ ref: CommitRef; target: string; distance: number }> = [];
       const seen = new Set<string>([commit.hash]);
-      const queue: Array<{ hash: string; distance: number }> = (firstParentChildrenByParent.get(commit.hash) ?? []).map((child) => ({
+      const queue: Array<{ hash: string; distance: number }> = (firstParentChildren.get(commit.hash) ?? []).map((child) => ({
         hash: child.hash,
         distance: 1,
       }));
@@ -910,7 +871,7 @@
           }
         }
 
-        for (const child of firstParentChildrenByParent.get(item.hash) ?? []) {
+        for (const child of firstParentChildren.get(item.hash) ?? []) {
           if (!seen.has(child.hash)) {
             queue.push({ hash: child.hash, distance: item.distance + 1 });
           }
@@ -945,11 +906,7 @@
         return refRank(first.ref) - refRank(second.ref) || displayRefName(first.ref).localeCompare(displayRefName(second.ref));
       });
 
-      const branchRef = candidates[0]?.ref;
-
-      if (branchRef && commitByHash.has(commit.hash)) {
-        grouped.set(commit.hash, branchRef);
-      }
+      grouped.set(commit.hash, candidates[0].ref);
     }
 
     return grouped;
@@ -957,7 +914,6 @@
 
   function groupBranchRefByLaneCommit(
     currentSnapshot: RepositorySnapshot | null,
-    graphCommits: Map<string, GraphCommit>,
     refsByCommit: Map<string, CommitRef[]>,
   ) {
     const grouped = new Map<string, CommitRef>();
@@ -966,7 +922,11 @@
       return grouped;
     }
 
-    const sortedGraphCommits = [...graphCommits.values()].sort((first, second) => first.row - second.row);
+    // Preserve last-position-per-hash semantics if malformed input repeats a hash.
+    const { rows, positions } = renderIndex;
+    const sortedGraphCommits = rows.length === positions.size
+      ? rows
+      : [...positions.values()].sort((first, second) => first.row - second.row);
     const laneRefs = new Map<number, CommitRef>();
 
     for (const graphCommit of sortedGraphCommits) {
@@ -1003,7 +963,7 @@
       return grouped;
     }
 
-    const commitByHash = new Map(currentSnapshot.commits.map((commit) => [commit.hash, commit]));
+    const commitByHash = renderIndex.commits;
 
     for (const mergeCommit of [...currentSnapshot.commits].reverse()) {
       if (mergeCommit.parents.length < 2) {
@@ -1018,10 +978,7 @@
 
       for (const mergedParentHash of mergeCommit.parents.slice(1)) {
         let hash: string | undefined = mergedParentHash;
-        const seen = new Set<string>();
-
-        while (hash && !seen.has(hash) && !firstParentRefs.has(hash) && !grouped.has(hash)) {
-          seen.add(hash);
+        while (hash && !firstParentRefs.has(hash) && !grouped.has(hash)) {
           grouped.set(hash, targetRef);
 
           hash = commitByHash.get(hash)?.parents[0];
@@ -1077,35 +1034,38 @@
   }
 
   function startResize(event: PointerEvent, column: HistoryColumn) {
+    if (resizeState) return;
     event.preventDefault();
     resizeState = {
+      pointerId: event.pointerId,
       columnId: column.id,
       startX: event.clientX,
       startWidth: column.width,
     };
     window.addEventListener("pointermove", resizeColumn);
-    window.addEventListener("pointerup", stopResize, { once: true });
+    window.addEventListener("pointerup", stopResize);
+    window.addEventListener("pointercancel", stopResize);
   }
 
   function resizeColumn(event: PointerEvent) {
-    if (!resizeState) {
-      return;
-    }
-
-    columns = columns.map((column) => {
-      if (column.id !== resizeState?.columnId) {
-        return column;
-      }
-
-      const nextWidth = clampColumnWidth(resizeState.startWidth + event.clientX - resizeState.startX);
-      return { ...column, width: Math.round(nextWidth) };
-    });
+    const resize = resizeState;
+    if (!resize || event.pointerId !== resize.pointerId) return;
+    const width = clampColumnWidth(resize.startWidth + event.clientX - resize.startX);
+    columns = columns.map((column) => column.id === resize.columnId ? { ...column, width } : column);
   }
 
-  function stopResize() {
-    persistColumns(columns);
+  function stopResize(event?: PointerEvent) {
+    if (!resizeState || (event && event.pointerId !== resizeState.pointerId)) return;
     resizeState = null;
     window.removeEventListener("pointermove", resizeColumn);
+    window.removeEventListener("pointerup", stopResize);
+    window.removeEventListener("pointercancel", stopResize);
+    if (event?.type === "pointerup") {
+      withColumnStorage((storage) => {
+        const widths = Object.fromEntries(columns.map((column) => [column.id, column.width]));
+        storage.setItem(columnStorageKey, JSON.stringify(widths));
+      });
+    }
   }
 
   function setViewportScrollTop(viewport: HTMLDivElement, scrollTop: number) {
@@ -1142,6 +1102,17 @@
 
 </script>
 
+{#snippet refBadgeContent(ref: CommitRef)}
+  {#if ref.refType === "remoteBranch"}
+    <Cloud class="h-3 w-3 shrink-0" size={12} strokeWidth={1.75} />
+  {:else if ref.refType === "localBranch"}
+    <Monitor class="h-3 w-3 shrink-0" size={12} strokeWidth={1.75} />
+  {:else}
+    <Tag class="h-3 w-3 shrink-0" size={12} strokeWidth={1.75} />
+  {/if}
+  <span class="truncate">{displayRefName(ref)}</span>
+{/snippet}
+
 <section class="h-full min-h-0 bg-[var(--app-theme-surface)]">
   {#if snapshot}
     <div class="flex h-full min-h-0 flex-col">
@@ -1149,10 +1120,10 @@
         class="grid border-b border-[var(--app-theme-sidebar-border-subtle)] bg-[var(--app-theme-sidebar)] text-xs font-medium text-[var(--app-theme-sidebar-foreground)]"
         style={`grid-template-columns: ${gridTemplate}; min-width: ${totalGridWidth}px; height: ${headerHeight}px;`}
       >
-        {#each visibleColumns as column, index (column.id)}
+        {#each columns as column, index (column.id)}
           <div class="relative flex items-center border-r border-[var(--app-theme-sidebar-border-subtle)] px-1 last:border-r-0">
             <span class="truncate">{column.label}</span>
-            {#if index < visibleColumns.length - 1}
+            {#if index < columns.length - 1}
               <button
                 class="absolute top-0 right-[-4px] z-30 h-full w-2 cursor-col-resize focus-visible:outline-2 focus-visible:outline-[var(--app-theme-focus)]"
                 type="button"
@@ -1177,15 +1148,16 @@
         ></canvas>
         <ol aria-label="Commit history" class="relative" style={`min-width: ${totalGridWidth}px;`}>
           {#if hasChanges}
-            <li>
+            {@const unresolved = integrationState?.unresolvedPaths.length ?? 0}
+            {@const operation = integrationState && integrationNames[integrationState.kind]}
+            <li class="grid items-center" style={`grid-template-columns: ${workingTreeTemplate}; height: ${rowHeight}px;`}>
               <button
                 data-working-tree
                 onkeydown={handleWorkingTreeKeydown}
                 oncontextmenu={(event) => { if (integrationState && integrationState.kind !== "unknown") { event.preventDefault(); openIntegrationContextMenu({ x: event.clientX, y: event.clientY }); } }}
-                class={`grid w-full items-center border-b border-[var(--app-theme-border-subtle)] text-left transition focus-visible:outline-2 focus-visible:outline-[var(--app-theme-focus)] ${
+                class={`col-span-full row-start-1 grid h-full w-full grid-cols-subgrid items-center border-b border-[var(--app-theme-border-subtle)] text-left transition focus-visible:outline-2 focus-visible:outline-[var(--app-theme-focus)] ${
                   changesSelected ? "bg-[var(--app-theme-row-selected-subtle)]" : "bg-[var(--app-theme-surface)] hover:bg-[var(--app-theme-row-hover-subtle)]"
                 }`}
-                style={`grid-template-columns: ${gridTemplate}; height: ${rowHeight}px;`}
                 type="button"
                 onclick={onSelectChanges}
               >
@@ -1199,11 +1171,43 @@
                 <span class="relative h-full" aria-hidden="true"></span>
                 <span class="relative z-30 flex h-full min-w-0 items-center pl-2 pr-1" style="background-color: inherit;">
                   <span class="block truncate text-[13px] font-semibold text-[var(--app-theme-text)]">
-                    {integrationState?.kind === "merge" ? "Merge in progress" : integrationState?.kind === "rebase" ? "Rebase in progress" : integrationState ? "Git operation in progress" : "Changed files"}
-                    <span class="ml-0.5 text-[11px] font-medium text-[var(--app-theme-text-muted)]">{snapshot.status.changedFiles.length} files</span>
+                    {#if integrationState?.kind === "unknown" && unresolved}Unresolved conflicts
+                    {:else if operation}{operation} in progress
+                    {:else}Changed files{/if}
+                    <span class="ml-0.5 text-[11px] font-medium text-[var(--app-theme-text-muted)]">
+                      {#if unresolved}{unresolved} unresolved {unresolved === 1 ? "file" : "files"}
+                      {:else if integrationState?.kind === "unknown"}Finish in Git
+                      {:else if !integrationState}{snapshot.status.changedFiles.length} {snapshot.status.changedFiles.length === 1 ? "file" : "files"}{/if}
+                    </span>
                   </span>
                 </span>
               </button>
+              {#if integrationState && operation}
+                <div class="relative z-30 col-start-4 row-start-1 flex items-center gap-1 justify-self-start pl-1 text-xs">
+                  {#if unresolved || integrationState.kind !== "unknown"}
+                    {@const resolveLabel = onResolveConflicts ? "Resolve conflicts" : "View files"}
+                    {@const waitingForFiles = !!onResolveConflicts && (pending || !snapshot.status.changedFiles.some(isUnmerged))}
+                    <button
+                      type="button"
+                      class="whitespace-nowrap rounded-sm bg-[var(--app-theme-accent-surface)] px-2 py-1 font-medium text-[var(--app-theme-accent-surface-foreground)] hover:underline disabled:opacity-50"
+                      disabled={unresolved ? waitingForFiles : !canRecoverIntegration}
+                      onclick={unresolved ? onResolveConflicts ?? onSelectChanges : () => onIntegrationRecovery?.("continue")}
+                    >{unresolved ? resolveLabel : `Continue ${operation.toLowerCase()}`}</button>
+                  {/if}
+                  {#if integrationState.kind !== "unknown"}
+                    <button
+                      type="button"
+                      aria-label={`${operation} actions`}
+                      aria-haspopup="menu"
+                      class="size-6 rounded-sm text-base leading-none text-[var(--app-theme-text)] hover:bg-[var(--app-theme-row-hover-subtle)]"
+                      onclick={(event) => {
+                        const rect = event.currentTarget.getBoundingClientRect();
+                        openIntegrationContextMenu({ x: rect.left, y: rect.bottom });
+                      }}
+                    >…</button>
+                  {/if}
+                </div>
+              {/if}
             </li>
           {/if}
 
@@ -1248,14 +1252,7 @@
                           class="relative z-30 flex max-w-full items-center gap-0.5 rounded-sm border px-0.5 py-0 text-[11px] font-semibold leading-4 hover:z-[100] hover:max-w-none hover:whitespace-nowrap"
                           style={refBadgeStyle(ref.refType, graphCommit)}
                         >
-                          {#if ref.refType === "remoteBranch"}
-                            <Cloud class="h-3 w-3 shrink-0" size={12} strokeWidth={1.75} />
-                          {:else if ref.refType === "localBranch"}
-                            <Monitor class="h-3 w-3 shrink-0" size={12} strokeWidth={1.75} />
-                          {:else}
-                            <Tag class="h-3 w-3 shrink-0" size={12} strokeWidth={1.75} />
-                          {/if}
-                          <span class="truncate">{displayRefName(ref)}</span>
+                          {@render refBadgeContent(ref)}
                         </span>
                       {/each}
                       {#if refBadges?.additionalTags}
@@ -1264,17 +1261,12 @@
                       {/if}
                     {/if}
                     {#if !stash && !commitRefs.length && (hoveredRowHash === commit.hash || contextMenuTarget?.hash === commit.hash || selectedCommit?.hash === commit.hash)}
-                      {#if ghostRef}
+                      {#if ghostRef && ghostRef.refType !== "tag"}
                         <span
                           class="relative z-30 flex max-w-full items-center gap-0.5 rounded-sm border border-dashed px-0.5 py-0 text-[11px] font-semibold leading-4 opacity-50 hover:z-[100] hover:max-w-none hover:whitespace-nowrap"
                           style={refBadgeStyle(ghostRef.refType, graphCommit)}
                         >
-                          {#if ghostRef.refType === "remoteBranch"}
-                            <Cloud class="h-3 w-3 shrink-0" size={12} strokeWidth={1.75} />
-                          {:else if ghostRef.refType === "localBranch"}
-                            <Monitor class="h-3 w-3 shrink-0" size={12} strokeWidth={1.75} />
-                          {/if}
-                          <span class="truncate">{displayRefName(ghostRef)}</span>
+                          {@render refBadgeContent(ghostRef)}
                         </span>
                       {/if}
                     {/if}

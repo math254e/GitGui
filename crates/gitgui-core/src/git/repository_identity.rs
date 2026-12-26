@@ -2,9 +2,10 @@
 //! `apps/server/src/project/RepositoryIdentityResolver.ts` and
 //! `packages/shared/src/git.ts` at 70cd258d8aac43ea57494527b00bf36de3efa6c0.
 //!
-//! GitGui never returns the raw URL: unsupported or ambiguous forms do not
-//! produce a cross-host identity. Git execution and output are bounded and
-//! raw remote URLs are never returned or logged.
+//! GitGui rejects unsupported or ambiguous URLs. It validates hostnames,
+//! bracketed IPv6 addresses and optional ports before dropping the port
+//! from the grouping key. Git execution and output are bounded and raw
+//! remote URLs are never returned or logged.
 
 use super::command::git_command;
 use std::{
@@ -186,11 +187,7 @@ fn run_bounded(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| IdentityReadError::Unavailable)?;
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(IdentityReadError::Unavailable);
-    };
+    let stdout = child.stdout.take().expect("piped stdout");
     let (sender, receiver) = mpsc::sync_channel(1);
     thread::spawn(move || {
         let mut output = Vec::new();
@@ -305,29 +302,15 @@ fn normalize_remote(input: &str) -> Option<String> {
 }
 
 fn url_hostname(authority: &str) -> Option<&str> {
-    if authority.starts_with('[') {
+    let (host, port) = if authority.starts_with('[') {
         let end = authority.find(']')?;
-        let host = &authority[..=end];
-        let remainder = &authority[end + 1..];
-        if !remainder.is_empty() && !valid_port(remainder) {
-            return None;
-        }
-        if host[1..end].parse::<std::net::Ipv6Addr>().is_err() {
-            return None;
-        }
-        Some(host)
+        authority[1..end].parse::<std::net::Ipv6Addr>().ok()?;
+        authority.split_at(end + 1)
     } else {
-        let (host, port) = authority
-            .split_once(':')
-            .map_or((authority, ""), |(host, port)| (host, port));
-        if !port.is_empty() && port.parse::<u16>().is_err() {
-            return None;
-        }
-        if authority.ends_with(':') {
-            return None;
-        }
-        valid_host(host)
-    }
+        let (host, port) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
+        (valid_host(host)?, port)
+    };
+    (port.is_empty() || valid_port(port)).then_some(host)
 }
 
 fn valid_port(value: &str) -> bool {
@@ -367,14 +350,11 @@ mod tests {
             .success());
     }
 
-    #[test]
-    fn metadata_correlates_linked_worktrees_but_keeps_independent_clones_separate() {
-        let directory = tempfile::tempdir().unwrap();
-        let main = directory.path().join("main checkout ü");
-        std::fs::create_dir(&main).unwrap();
-        git(&main, &["init", "-b", "main"]);
+    fn init_checkout(root: &std::path::Path) {
+        std::fs::create_dir(root).unwrap();
+        git(root, &["init", "-b", "main"]);
         git(
-            &main,
+            root,
             &[
                 "-c",
                 "user.name=Test",
@@ -388,6 +368,13 @@ mod tests {
                 "initial",
             ],
         );
+    }
+
+    #[test]
+    fn metadata_correlates_linked_worktrees_but_keeps_independent_clones_separate() {
+        let directory = tempfile::tempdir().unwrap();
+        let main = directory.path().join("main checkout ü");
+        init_checkout(&main);
         let linked = directory.path().join("linked checkout ü");
         git(
             &main,
@@ -449,23 +436,7 @@ mod tests {
     fn submodule_is_its_own_main_checkout_and_bare_family_has_no_main_checkout() {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("source");
-        std::fs::create_dir(&source).unwrap();
-        git(&source, &["init", "-b", "main"]);
-        git(
-            &source,
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.test",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "--allow-empty",
-                "-m",
-                "initial",
-            ],
-        );
+        init_checkout(&source);
         let parent = directory.path().join("parent");
         std::fs::create_dir(&parent).unwrap();
         git(&parent, &["init"]);
@@ -564,6 +535,18 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_and_ipv6_hosts_share_optional_port_validation() {
+        for host in ["git.example.com", "[2001:db8::1]"] {
+            for port in ["", ":22", ":+22", ":65535"] {
+                assert_eq!(super::url_hostname(&format!("{host}{port}")), Some(host));
+            }
+            for port in [":", ":ssh", ":22:22", ":65536"] {
+                assert_eq!(super::url_hostname(&format!("{host}{port}")), None);
+            }
+        }
+    }
+
+    #[test]
     fn prefers_upstream_then_origin_then_sorted_remote() {
         let output = "z git@host:z/repo (fetch)\norigin git@host:fork/repo (fetch)\nupstream https://host/team/repo (fetch)\n";
         assert_eq!(identity(output), Some("host/team/repo".into()));
@@ -606,25 +589,16 @@ mod tests {
     fn resolves_a_real_git_repository_and_limits_output() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
-        assert!(git_command()
-            .arg("init")
-            .current_dir(root)
-            .output()
-            .unwrap()
-            .status
-            .success());
-        assert!(git_command()
-            .args([
+        git(root, &["init"]);
+        git(
+            root,
+            &[
                 "remote",
                 "add",
                 "origin",
-                "https://user:secret@example.com/Team/Repo.git"
-            ])
-            .current_dir(root)
-            .output()
-            .unwrap()
-            .status
-            .success());
+                "https://user:secret@example.com/Team/Repo.git",
+            ],
+        );
         assert_eq!(
             resolve_repository_identity(root).unwrap(),
             Some("example.com/team/repo".into())

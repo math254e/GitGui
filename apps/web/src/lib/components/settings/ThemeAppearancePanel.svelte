@@ -16,16 +16,12 @@
     selectedThemeId?: string;
     selectedThemeIds?: Partial<Record<ThemeAppearance, string>>;
     appearanceMode?: ThemeAppearanceMode;
-    selectedThemeAppearance?: ThemeAppearanceMode;
-    heading?: string;
-    description?: string;
     onAppearanceModeChange?: AppearanceModeChangeHandler;
     onThemeSelect?: ThemeSelectionHandler;
     onCreateTheme?: () => void;
     onImportTheme?: () => void;
     onDuplicateTheme?: (themeId: string) => void;
     onRemoveTheme?: (themeId: string) => void;
-    class?: string;
   };
 
   let {
@@ -33,16 +29,12 @@
     selectedThemeId = "t3-code",
     selectedThemeIds,
     appearanceMode = "system",
-    selectedThemeAppearance,
-    heading = "Appearance",
-    description = "Choose how GitGui looks. Use a built-in theme or make your own.",
     onAppearanceModeChange,
     onThemeSelect,
     onCreateTheme,
     onImportTheme,
     onDuplicateTheme,
     onRemoveTheme,
-    class: className = "",
   }: Props = $props();
 
   const schemeOptions: Array<{ id: ThemeAppearanceMode; label: string; description: string }> = [
@@ -52,7 +44,6 @@
   ];
 
   const availableThemes = $derived(themes.length > 0 ? themes : DEFAULT_THEME_DEFINITIONS);
-  const activeThemeAppearance = $derived(selectedThemeAppearance ?? appearanceMode);
   const activeThemeIds = $derived(
     selectedThemeIds ?? { light: selectedThemeId, dark: selectedThemeId },
   );
@@ -63,20 +54,16 @@
   const darkPreview = $derived(
     (availableThemes.find((theme) => theme.id === activeThemeIds.dark) ?? availableThemes[0]).colors.dark,
   );
-
-  function selectAppearance(mode: ThemeAppearanceMode) {
-    onAppearanceModeChange?.(mode);
-  }
 </script>
 
 <section
-  class={`min-h-full w-full px-5 py-6 text-[var(--app-theme-text,#f4f4f5)] sm:px-8 sm:py-8 lg:px-12 lg:py-8 ${className}`}
+  class="min-h-full w-full px-5 py-6 text-[var(--app-theme-text,#f4f4f5)] sm:px-8 sm:py-8 lg:px-12 lg:py-8"
   style="background: var(--app-theme-canvas, #0a0a0b)"
 >
   <div class="mx-auto max-w-[1080px]">
     <header class="max-w-[760px]">
-      <h1 class="text-xl font-semibold tracking-tight">{heading}</h1>
-      <p class="mt-2 text-sm leading-6 text-[var(--app-theme-text-muted,#92939b)]">{description}</p>
+      <h1 class="text-xl font-semibold tracking-tight">Appearance</h1>
+      <p class="mt-2 text-sm leading-6 text-[var(--app-theme-text-muted,#92939b)]">Choose how GitGui looks. Use a built-in theme or make your own.</p>
     </header>
 
     <section class="mt-6" aria-labelledby="theme-color-scheme-heading">
@@ -91,7 +78,7 @@
             data-selected={isSelected}
             aria-pressed={isSelected}
             aria-label={`${option.label}: ${option.description}`}
-            onclick={() => selectAppearance(option.id)}
+            onclick={() => onAppearanceModeChange?.(option.id)}
           >
             <div class="h-[86px] sm:h-[112px]">
               <ThemeWireframe
@@ -143,10 +130,8 @@
           {@const darkSelected = (appearanceMode === "system" || appearanceMode === "dark") && activeThemeIds.dark === theme.id}
           <ThemeCard
             {theme}
-            selected={selectedThemeId === theme.id && !selectedThemeIds}
-            selectedAppearance={selectedThemeId === theme.id ? activeThemeAppearance : undefined}
-            selectedLight={selectedThemeIds ? lightSelected : undefined}
-            selectedDark={selectedThemeIds ? darkSelected : undefined}
+            selectedLight={lightSelected}
+            selectedDark={darkSelected}
             onSelect={onThemeSelect}
             onDuplicate={onDuplicateTheme}
             onRemove={onRemoveTheme}

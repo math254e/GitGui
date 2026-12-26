@@ -79,5 +79,4 @@ export async function stageDesktop(root, stage) {
     }
   }
   await copyDependencies(desktop, resolve(stage), new Map());
-  return productionManifest;
 }

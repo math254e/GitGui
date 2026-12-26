@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { effect_root, flush } from "svelte/internal/client";
 import type { GitGuiClient } from "@gitgui/client-runtime";
 import type { GitDiscardFile, GitDiscardResult, OrderedEventEnvelope, RepositorySnapshot, RepositorySummary } from "@gitgui/contracts";
-import { ClientWorkspace, InMemoryWorkspaceMetadataAdapter, type ClientWorkspaceState } from "../client-runtime";
+import { ClientWorkspace, InMemoryWorkspaceMetadataAdapter } from "../client-runtime";
 import type { WebApplicationRuntime, WebApplicationRuntimeState } from "../connection/runtime";
 import { WorkspaceStore } from "./workspace-store.svelte";
 
@@ -16,12 +16,6 @@ const files: GitDiscardFile[] = ["one", "two"].map((path) => ({ path, untracked:
 const receipt: GitDiscardResult = { completedPaths: ["one", "two"], remainingPaths: [], error: null };
 const cleanups: Array<() => void> = [];
 const drain = async () => { for (let i = 0; i < 15; i++) await Promise.resolve(); flush(); };
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
-  return { promise, resolve, reject };
-}
 
 async function setup(environmentId = "env") {
   let event: ((event: OrderedEventEnvelope) => void) | undefined;
@@ -34,7 +28,8 @@ async function setup(environmentId = "env") {
       { path: "other", originalPath: null, indexStatus: ".", worktreeStatus: "M" },
     ] }, commits: [], refs: [], worktrees: [], stashes: [], graph: { commits: [], edges: [], headLane: null, width: 1 },
   };
-  const client = {
+  // Match GitGuiClient's stable class identity across projections.
+  const client = Object.assign(new class {}, {
     serverWelcome: { capabilities: ["repositories.watch"] },
     on: vi.fn((_name, listener) => { event = listener; return () => { event = undefined; }; }), onSequenceGap: vi.fn(() => () => {}),
     listRepositories: vi.fn(async () => [repository]),
@@ -42,24 +37,30 @@ async function setup(environmentId = "env") {
     getGitStatus: vi.fn(async () => ({ repository, status: snapshot.status })),
     getAmendInfo: vi.fn(async () => ({})), prefetchCommitFiles: vi.fn(async () => {}),
     previewDiscard: vi.fn(async () => files), discard: vi.fn(async (): Promise<unknown> => receipt),
-  };
+  });
   const metadata = new InMemoryWorkspaceMetadataAdapter([{ identity: { environmentId }, metadata: { schemaVersion: 1, openRepositoryIds: ["repo"], activeRepositoryId: "repo", recentRepositories: [] } }]);
   const workspace = new ClientWorkspace({ client: client as unknown as GitGuiClient, identity: { environmentId }, metadataAdapter: metadata });
   workspace.startUpdates();
   await workspace.restore();
   cleanups.push(() => workspace.dispose());
   client.refreshRepositories.mockClear();
-  const runtimeState = { client, workspace, registry: { selectedEnvironmentId: environmentId, entries: [] }, loading: false, error: "", connection: null, workspaceState: workspace.state };
+  const service = { client, workspace, workspaceState: workspace.state, welcome: client.serverWelcome, generation: 1,
+    sessionScopes: ["repository:read", "repository:operate"] };
+  const entry = { registration: { environmentId }, connection: { phase: "connected" } };
+  const runtimeState = { registry: { entries: [entry] }, catalogs: {}, environmentWorkspaces: { [environmentId]: service } };
   const runtime = { isDesktop: false, get state() { return runtimeState; } };
   let store!: WorkspaceStore;
   cleanups.push(effect_root(() => { store = new WorkspaceStore(runtime as unknown as WebApplicationRuntime); }));
-  store.client = client as unknown as GitGuiClient;
-  store.workspace = workspace;
-  const internals = store as unknown as { connectionEnvironmentId: string; applyWorkspaceState(state: ClientWorkspaceState): void; applyApplicationRuntimeState(state: WebApplicationRuntimeState): void };
-  internals.connectionEnvironmentId = environmentId;
-  cleanups.push(workspace.subscribe((state) => { runtimeState.workspaceState = state; internals.applyWorkspaceState(state); }));
+  store.applicationTabs = { tabs: [{ tabId: "tab", target: { environmentId, repositoryId: "repo" } }], activeTabId: "tab" };
+  const internals = store as unknown as { applyApplicationRuntimeState(state: WebApplicationRuntimeState): void };
+  const project = () => internals.applyApplicationRuntimeState(runtimeState as unknown as WebApplicationRuntimeState);
+  project();
+  cleanups.push(workspace.subscribe((state) => {
+    service.workspaceState = state;
+    if (store.workspace === workspace) project();
+  }));
   flush();
-  return { store, client, workspace, snapshot, runtimeState, internals,
+  return { store, client, workspace, snapshot, runtimeState, service, project, internals,
     emit: (paths?: string[]) => event?.({ type: "event", sequence: 1, event: "repository.changed", payload: { repositoryId: "repo", kind: "status", ...(paths ? { paths } : {}) } }),
   };
 }
@@ -102,12 +103,15 @@ describe("responsive discard", () => {
   it("releases its pending action after an environment switch without running the old queue", async () => {
     const a = await setup();
     const b = await setup("other");
-    const mutation = deferred<unknown>();
+    const originalTabs = a.store.applicationTabs;
+    const mutation = Promise.withResolvers<unknown>();
     a.client.discard.mockReturnValueOnce(mutation.promise);
     await a.store.openDiscard(["one", "two"]);
     a.store.confirmDiscard(files, false);
+    expect(a.store.gitActionPending).toBe(true);
     const queued = vi.fn(async () => {});
     a.store.queuedGitActions = [{ environmentId: "env", repositoryId: "repo", client: a.client as unknown as GitGuiClient, workspace: a.workspace, kind: "stage", label: "Staging", action: queued }];
+    a.store.applicationTabs = b.store.applicationTabs;
     a.internals.applyApplicationRuntimeState(b.runtimeState as unknown as WebApplicationRuntimeState);
     mutation.resolve(receipt);
     await drain();
@@ -115,12 +119,16 @@ describe("responsive discard", () => {
     expect(queued).not.toHaveBeenCalled();
     expect(b.workspace.state.repositories.repo.snapshot?.status.changedFiles).toEqual(b.snapshot.status.changedFiles);
     expect(b.client.getGitStatus).not.toHaveBeenCalled();
+    a.store.applicationTabs = originalTabs;
+    a.project();
+    expect(a.store.workspace).toBe(a.workspace);
+    expect(a.store.gitActionPending).toBe(false);
   });
 
   it("invalidates same-environment dialogs and their outstanding preview on session replacement", async () => {
     const a = await setup();
     const b = await setup();
-    const preview = deferred<GitDiscardFile[]>();
+    const preview = Promise.withResolvers<GitDiscardFile[]>();
     a.client.previewDiscard.mockReturnValueOnce(preview.promise);
     const opening = a.store.openDiscard(["one"]);
     a.internals.applyApplicationRuntimeState(b.runtimeState as unknown as WebApplicationRuntimeState);
@@ -132,10 +140,41 @@ describe("responsive discard", () => {
     expect(a.client.discard).not.toHaveBeenCalled();
     expect(b.client.discard).not.toHaveBeenCalled();
   });
+  it.each([true, false])("invalidates a discard across a generation change on the same client and workspace (loading=%s)", async (loading) => {
+    const { store, client, service, project } = await setup();
+    const pending = Promise.withResolvers<GitDiscardFile[]>();
+    if (loading) client.previewDiscard.mockReturnValueOnce(pending.promise);
+    const opening = store.openDiscard(["one", "two"]);
+    if (!loading) await opening;
+    expect(store.discardDialog?.loading).toBe(loading);
+    const originalClient = store.client;
+    const originalWorkspace = store.workspace;
+    service.generation++;
+    project();
+    expect(store.client).toBe(originalClient);
+    expect(store.workspace).toBe(originalWorkspace);
+    expect(store.discardDialog).toBeNull();
+    pending.resolve(files);
+    await opening;
+    store.confirmDiscard(files, false);
+    expect(store.discardDialog).toBeNull();
+    expect(client.discard).not.toHaveBeenCalled();
+  });
+
+  it("reports one file in the singular", async () => {
+    const { store, client } = await setup();
+    client.previewDiscard.mockResolvedValueOnce([files[0]]);
+    client.discard.mockResolvedValueOnce({ completedPaths: ["one"], remainingPaths: [], error: null });
+    await store.openDiscard(["one"]);
+    store.confirmDiscard([files[0]], false);
+    await drain();
+    expect(notifications.success).toHaveBeenCalledExactlyOnceWith("Discarded changes in 1 file");
+  });
+
   it("closes on submission, waits for a receipt to reconcile rows, and clears pending before the toast and status read", async () => {
     const { store, client, workspace, snapshot } = await setup();
-    const mutation = deferred<unknown>();
-    const refresh = deferred<Awaited<ReturnType<typeof client.getGitStatus>>>();
+    const mutation = Promise.withResolvers<unknown>();
+    const refresh = Promise.withResolvers<Awaited<ReturnType<typeof client.getGitStatus>>>();
     client.discard.mockReturnValueOnce(mutation.promise);
     client.getGitStatus.mockReturnValueOnce(refresh.promise);
     notifications.success.mockImplementation(() => { expect(store.gitActionPending).toBe(false); });
@@ -164,7 +203,7 @@ describe("responsive discard", () => {
 
   it("shows partial completion before refresh and keeps remaining paths and a newer selection", async () => {
     const { store, client, snapshot } = await setup();
-    const mutation = deferred<unknown>();
+    const mutation = Promise.withResolvers<unknown>();
     client.discard.mockReturnValueOnce(mutation.promise);
     await store.openDiscard(["one", "two"]);
     store.confirmDiscard(files, false);
@@ -177,7 +216,14 @@ describe("responsive discard", () => {
     expect(notifications.success).not.toHaveBeenCalled();
   });
 
-  it.each([null, {}, { ...receipt, completedPaths: ["outside"] }, { ...receipt, remainingPaths: ["one"] }])("treats malformed receipt %j as unknown, retains rows, and never replays", async (value) => {
+  it.each([
+    null, {},
+    { ...receipt, completedPaths: ["one"] },
+    { ...receipt, completedPaths: ["one", "outside"] },
+    { ...receipt, completedPaths: ["one", "one"] },
+    { ...receipt, completedPaths: ["one"], remainingPaths: ["two"] },
+    { ...receipt, remainingPaths: ["one"] },
+  ])("treats malformed receipt %j as unknown, retains rows, and never replays", async (value) => {
     const { store, client, snapshot } = await setup();
     client.discard.mockResolvedValueOnce(value);
     await store.openDiscard(["one", "two"]);
@@ -207,6 +253,37 @@ describe("responsive discard", () => {
     await vi.advanceTimersByTimeAsync(100);
     expect(client.discard).toHaveBeenCalledTimes(1);
     expect(client.getGitStatus).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a failed refresh and its retry scoped after discarding in another environment", async () => {
+    const a = await setup();
+    const b = await setup("other");
+    a.runtimeState.registry.entries.push(...b.runtimeState.registry.entries);
+    Object.assign(a.runtimeState.environmentWorkspaces, b.runtimeState.environmentWorkspaces);
+    const display = (environmentId: string) => {
+      a.store.applicationTabs = {
+        tabs: ["env", "other"].map((id) => ({ tabId: id, target: { environmentId: id, repositoryId: "repo" } })),
+        activeTabId: environmentId,
+      };
+      a.project();
+    };
+    a.client.getGitStatus.mockRejectedValueOnce(new Error("Refresh failed in A"));
+    for (const id of ["env", "other"]) {
+      display(id);
+      await a.store.openDiscard(["one", "two"]);
+      a.store.confirmDiscard(files, false);
+      await drain();
+    }
+    display("env");
+    await vi.advanceTimersByTimeAsync(100);
+    expect(notifications.warning).toHaveBeenCalledExactlyOnceWith("Discard status refresh failed",
+      expect.objectContaining({ description: "Refresh failed in A" }));
+    notifications.warning.mock.calls[0][1].action.onClick();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(a.client.getGitStatus).toHaveBeenCalledTimes(2);
+    expect(b.client.getGitStatus).toHaveBeenCalledTimes(1);
+    expect(a.client.discard).toHaveBeenCalledOnce();
+    expect(b.client.discard).toHaveBeenCalledOnce();
   });
 
   it("retains a successful result across refresh failure", async () => {
@@ -241,7 +318,7 @@ describe("responsive discard", () => {
 
   it("ignores an older preview response for the same repository", async () => {
     const { store, client } = await setup();
-    const old = deferred<GitDiscardFile[]>();
+    const old = Promise.withResolvers<GitDiscardFile[]>();
     client.previewDiscard.mockReturnValueOnce(old.promise);
     const opening = store.openDiscard(["one"]);
     client.previewDiscard.mockResolvedValueOnce([files[1]]);

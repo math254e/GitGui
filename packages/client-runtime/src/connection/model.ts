@@ -8,7 +8,8 @@
  * - GitGui has no relay route, so `RelayConnectionTarget` is gone.
  * - GitGui authenticates with bearer sessions only, so the DPoP branch of
  *   `PreparedHttpAuthorization` and `DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS` are gone.
- * - `ConnectionFailureCause` keeps only the causes GitGui can name.
+ * - `ConnectionFailureCause` keeps only the causes GitGui can name. Optional
+ *   failure metadata is independent of T3's omitted diagnosis presenter.
  * - Prepared connections can finalize a provisional SSH acquisition after
  *   RPC readiness, or cancel it if establishment fails.
  * - Prepared connections carry the authenticated session's secret-free scopes.
@@ -93,11 +94,7 @@ export const ConnectionFailureCause = Schema.Literals([
 ]);
 export type ConnectionFailureCause = typeof ConnectionFailureCause.Type;
 
-/**
- * Where and why a failure happened, when the code that saw it knows. See
- * `presentConnectionDiagnosis`. `via` names the route when the hop alone does
- * not: GitGui on the host can fail behind the tunnel or on a direct route.
- */
+/** The failing hop, route, cause and HTTP status when known. */
 const ConnectionFailureFields = {
   hop: Schema.optionalKey(ConnectionHop),
   via: Schema.optionalKey(Schema.Literals(["relay", "direct"])),

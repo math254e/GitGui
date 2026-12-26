@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { CommitInfo, CommitRef, RepositoryStatus, WorktreeInfo } from "$lib/types/repository";
+  import type { CommitInfo, CommitRef, RepositoryStatus, WorktreeInfo } from "@gitgui/contracts";
   import { isCurrentBranchRef } from "$lib/types/branch-visibility";
 
   let { branch, commit, status, worktrees }: {
@@ -19,6 +19,9 @@
   {#if commit}
     <dt class="text-[var(--app-theme-text-muted)]">Author</dt><dd class="break-words">{commit.author}</dd>
     <dt class="text-[var(--app-theme-text-muted)]">Date</dt><dd>{new Date(commit.timestamp * 1000).toLocaleString()}</dd>
+  {/if}
+  {#if branch.upstream}
+    <dt class="text-[var(--app-theme-text-muted)]">Tracks</dt><dd class="break-all">{branch.upstream.replace(/^refs\/(remotes|heads)\//, "")}</dd>
   {/if}
   {#if current && status && (status.ahead || status.behind)}
     <dt class="text-[var(--app-theme-text-muted)]">Upstream</dt><dd>{status.ahead} ahead · {status.behind} behind</dd>

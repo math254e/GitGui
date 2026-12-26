@@ -5,10 +5,11 @@ import { performStashOperation, selectedStashPaths, stashContextIsCurrent, stash
 import { captureStashActionContext, stashContextPaths } from "./stash-selection";
 import { stashMenuItems, unsupportedStashActions } from "./stash-menu";
 import { StashRead } from "./stash-read";
+import { stashReceiptFixtures } from "./stash-receipts.test-support";
 
 const stash: StashInfo = { selector: "stash@{0}", hash: "a".repeat(40), baseHash: "b".repeat(40), indexHash: null, branch: "main", message: "Saved work", timestamp: 1 };
-const receipt: GitStashMutationResult = { repositoryId: "repo", target: { selector: stash.selector, expectedOid: stash.hash }, outcome: "success", stashState: "retained", restore: "succeeded", branch: null, error: null };
-const diagnostic = { code: "stash_incomplete", message: "The stash was retained." };
+const { mutation: buildMutation, diagnostic, mutationCases, selectedCases } = stashReceiptFixtures(stash);
+const receipt = buildMutation({ stashState: "retained" });
 const request = (action: "apply" | "pop" | "drop" | "branch"): StashReceiptRequest =>
   action === "branch" ? { action, repositoryId: "repo", target: receipt.target, name: "rescue" } : { action, repositoryId: "repo", target: receipt.target };
 const selectedRequest = { action: "selected", repositoryId: "repo" } as const;
@@ -35,7 +36,9 @@ describe("stash review captures", () => {
   });
 
   it("requires separately advertised actions and presents ordinary menu items", () => {
-    expect(stashMenuItems(unsupportedStashActions).every((item) => item.disabled)).toBe(true);
+    expect(stashMenuItems(unsupportedStashActions).map((item) => [item.id, item.disabled])).toEqual([
+      ["apply", true], ["pop", true], ["drop", true], ["branch", true],
+    ]);
     const items = stashMenuItems({ ...unsupportedStashActions, pop: true });
     expect(items.filter((item) => !item.disabled).map((item) => item.id)).toEqual(["pop"]);
     expect(items.every((item) => !item.destructive)).toBe(true);
@@ -57,11 +60,23 @@ describe("stash operation receipts", () => {
     }
   });
 
-  it.each(["unauthorized", "forbidden", "invalid_params", "stash_target_changed", "method_not_found", "server_busy"])("keeps known server rejection %s definite", async (code) => {
+  it.each([
+    "unauthorized", "authentication_required", "forbidden", "invalid_request", "invalid_params",
+    "method_not_found", "repository_not_configured", "repository_not_found", "server_busy",
+    "unsupported_method", "not_implemented", "stash_target_changed", "stale_stash",
+  ])("keeps known server rejection %s definite", async (code) => {
     for (const error of [new GitGuiClientError("Rejected", { code }), { type: "response", ok: false, error: { code, message: "Rejected" } }]) {
       const result = await performStashOperation(request("pop"), async () => { throw error; }, async () => {});
       expect(result.notice).toEqual({ tone: "error", title: "Stash operation failed", description: "Rejected" });
     }
+  });
+
+  it("uses the outer stash error when the envelope lacks an error object", async () => {
+    const result = await performStashOperation(request("pop"), async () => {
+      throw { error: "malformed", message: "No receipt" };
+    }, async () => {});
+    expect(result.notice.title).toBe("Stash completion is unknown");
+    expect(result.notice.description).toContain("No receipt");
   });
 
   it.each(["success", "conflicts", "partial", "branchCreatedRestoreFailed"] as const)("retains %s details across refresh failure without replay", async (outcome) => {
@@ -77,7 +92,7 @@ describe("stash operation receipts", () => {
     expect(result.notice).toEqual(stashReceiptNotice(action, mutation));
     expect(result.notice.description).toContain(outcome === "success" ? "saved stash was removed" : "saved stash is retained");
     expect(result.refreshError).toBeInstanceOf(Error);
-    await refresh().catch(() => {});
+    expect(refresh).toHaveBeenCalledOnce();
     expect(mutate).toHaveBeenCalledTimes(1);
   });
 
@@ -115,59 +130,43 @@ describe("stash operation receipts", () => {
 });
 
 describe("untrusted successful stash receipts", () => {
-  it.each([
-    ["apply", {}, "success"],
-    ["pop", { stashState: "removed" }, "success"],
-    ["drop", { stashState: "removed", restore: "notAttempted" }, "success"],
-    ["apply", { outcome: "conflicts", restore: "conflicts", error: diagnostic }, "warning"],
-    ["pop", { outcome: "conflicts", restore: "conflicts", error: diagnostic }, "warning"],
-    ["apply", { outcome: "partial", restore: "failed", error: diagnostic }, "warning"],
-    ["pop", { outcome: "partial", restore: "failed", error: diagnostic }, "warning"],
-    ["pop", { outcome: "partial", error: diagnostic }, "warning"],
-    ["drop", { outcome: "partial", restore: "notAttempted", error: diagnostic }, "warning"],
-    ["branch", { stashState: "removed", branch: { name: "rescue", switched: true } }, "success"],
-    ["branch", { outcome: "partial", restore: "notAttempted", error: diagnostic }, "warning"],
-    ["branch", { outcome: "partial", restore: "notAttempted", branch: { name: "rescue", switched: false }, error: diagnostic }, "warning"],
-    ["branch", { outcome: "branchCreatedRestoreFailed", restore: "failed", branch: { name: "rescue", switched: true }, error: diagnostic }, "warning"],
-    ["branch", { outcome: "branchCreatedRestoreFailed", restore: "conflicts", branch: { name: "rescue", switched: true }, error: diagnostic }, "warning"],
-    ["branch", { outcome: "partial", branch: { name: "rescue", switched: true }, error: diagnostic }, "warning"],
-  ] satisfies Array<["apply" | "pop" | "drop" | "branch", Partial<GitStashMutationResult>, string]>)
-  ("accepts documented %s progress: %j", async (action, changes, tone) => {
-    const value = { ...receipt, ...changes, futureField: "compatible" };
-    const effect = vi.fn();
-    const result = await performStashOperation(request(action), async () => value, async () => {
-      expect(effect).toHaveBeenCalledExactlyOnceWith(value);
-    }, effect);
+  it.each(mutationCases)("accepts documented %s progress: %j", async (action, progress, tone, title) => {
+    const value = { ...progress, futureField: "compatible" };
+    const onReceipt = vi.fn();
+    const refresh = vi.fn(async () => {});
+    const result = await performStashOperation(request(action), async () => value, refresh, onReceipt);
+    expect(onReceipt).toHaveBeenCalledExactlyOnceWith(value);
+    expect(refresh).toHaveBeenCalledExactlyOnceWith();
+    expect(onReceipt).toHaveBeenCalledBefore(refresh);
+    expect(result.refreshError).toBeUndefined();
     expect(result.receipt).toEqual(value);
-    expect(result.notice.tone).toBe(tone);
-    expect(result.notice.title).not.toContain("unknown");
+    expect(result.notice).toMatchObject({ tone, title });
   });
 
-  it.each([
-    ["success", stash, null, "success"], ["noChanges", null, null, "info"],
-    ["partial", stash, diagnostic, "warning"], ["partial", null, diagnostic, "warning"],
-  ])("accepts selected %s with saved entry %j", async (outcome, saved, error, tone) => {
+  it.each(selectedCases)("accepts selected %s with saved entry %j", async (outcome, saved, error, tone, title) => {
     const value = { repositoryId: "repo", outcome, stash: saved, error, futureField: true, stashState: "an unrelated future field" };
     const result = await performStashOperation(selectedRequest, async () => value, async () => {});
     expect(result.receipt).toEqual(value);
-    expect(result.notice.tone).toBe(tone);
+    expect(result.notice).toMatchObject({ tone, title });
   });
 
+  const pop = buildMutation();
+  const partialPop = buildMutation({ outcome: "partial", stashState: "retained" });
   it.each([
-    null, {}, [], "success", { ...receipt, repositoryId: "other" },
-    { ...receipt, outcome: "futureOutcome" }, { ...receipt, stashState: "gone" }, { ...receipt, restore: "done" },
-    { ...receipt, target: { ...receipt.target, selector: "stash@{1}" } },
-    { ...receipt, target: { ...receipt.target, expectedOid: "c".repeat(40) } },
-    { ...receipt, target: { ...receipt.target, expectedOid: "a".repeat(64) } },
-    { ...receipt, target: { ...receipt.target, expectedOid: "A".repeat(40) } },
-    { ...receipt, target: { ...receipt.target, expectedOid: "aaaa" } },
-    { ...receipt, branch: undefined }, { ...receipt, branch: { name: "rescue", switched: true } },
-    { ...receipt, error: undefined }, { ...receipt, error: { code: 1, message: "Unsafe" } },
-    { ...receipt, error: { code: "partial", message: { text: "Unsafe" } } },
-    { ...receipt, outcome: "conflicts", restore: "succeeded", error: diagnostic },
-    { ...receipt, outcome: "partial", restore: "succeeded", error: null },
-    { ...receipt, outcome: "partial", restore: "failed", stashState: "removed", error: diagnostic },
-    { ...receipt, outcome: "branchCreatedRestoreFailed", restore: "failed", error: diagnostic },
+    null, {}, [], "success", { ...pop, repositoryId: "other" },
+    { ...pop, outcome: "futureOutcome" }, { ...pop, stashState: "gone" }, { ...pop, restore: "done" },
+    { ...pop, target: { ...pop.target, selector: "stash@{1}" } },
+    { ...pop, target: { ...pop.target, expectedOid: "c".repeat(40) } },
+    { ...pop, target: { ...pop.target, expectedOid: "a".repeat(64) } },
+    { ...pop, target: { ...pop.target, expectedOid: "A".repeat(40) } },
+    { ...pop, target: { ...pop.target, expectedOid: "aaaa" } },
+    { ...pop, branch: undefined }, { ...pop, branch: { name: "rescue", switched: true } },
+    { ...partialPop, error: undefined }, { ...partialPop, error: { code: 1, message: "Unsafe" } },
+    { ...partialPop, error: { code: "partial", message: { text: "Unsafe" } } },
+    { ...partialPop, outcome: "conflicts" },
+    { ...partialPop, error: null },
+    { ...partialPop, restore: "failed", stashState: "removed" },
+    { ...partialPop, outcome: "branchCreatedRestoreFailed", restore: "failed" },
     { repositoryId: "repo", outcome: "success", stash, error: null },
   ])("rejects malformed or mismatched mutation payload %j before side effects", async (value) => {
     const effect = vi.fn(); const refresh = vi.fn(async () => {});
@@ -180,6 +179,14 @@ describe("untrusted successful stash receipts", () => {
   it.each(["repositoryId", "target", "outcome", "stashState", "restore", "branch", "error"])("requires mutation field %s", (field) => {
     const value: Record<string, unknown> = { ...receipt }; delete value[field];
     expect(() => validateStashReceipt(request("apply"), value)).toThrow();
+  });
+
+  it.each([
+    { ...pop.target, selector: "stash@{01}" },
+    { ...pop.target, expectedOid: "A".repeat(40) },
+    { ...pop.target, expectedOid: "aaaa" },
+  ])("rejects an invalid target %j even if the request and receipt agree", (target) => {
+    expect(() => validateStashReceipt({ action: "pop", repositoryId: "repo", target }, { ...pop, target })).toThrow();
   });
 
   it.each([

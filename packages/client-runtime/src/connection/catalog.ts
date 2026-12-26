@@ -8,6 +8,8 @@
  * - GitGui has no relay registration, so `RelayConnectionRegistration` is gone.
  * - Bearer profiles keep the Tailscale hint but drop the `t3-connect`
  *   authorization marker, because GitGui has no managed relay.
+ * - A catalog entry extends its first route and tracks the route that supplied
+ *   the shared environment credential. The primary also uses bearer auth.
  */
 import { EnvironmentId, SshEnvironmentTarget } from "@gitgui/contracts/environment";
 import * as Option from "effect/Option";
@@ -57,10 +59,10 @@ export interface ConnectionRoute {
   readonly profile: Option.Option<ConnectionProfile>;
 }
 
-export interface ConnectionCatalogEntry {
-  readonly target: ConnectionTarget;
-  readonly profile: Option.Option<ConnectionProfile>;
+export interface ConnectionCatalogEntry extends ConnectionRoute {
   readonly alternateRoutes?: ReadonlyArray<ConnectionRoute>;
+  /** The latest pairing, independent of route order and learned addresses. */
+  readonly credentialSourceId?: string;
   readonly enabled: boolean;
   readonly unsupportedReason?: string;
   readonly serverUpdateRequired?: boolean;
@@ -111,10 +113,9 @@ export const ConnectionRegistration = Schema.Union([
 export type ConnectionRegistration = typeof ConnectionRegistration.Type;
 
 /**
- * The primary stays on same-origin cookie auth
- * (`PrimaryConnectionRegistration`); secondary local backends live on a
- * separate loopback origin and authenticate with a bearer token minted from
- * their bootstrap credential (`BearerConnectionRegistration`).
+ * GitGui currently discovers a primary whose bearer comes from PrimaryEnvironmentAuth
+ * (empty for anonymous development). A platform may also supply a bearer registration
+ * with its own credential for the environment's credential store.
  */
 export const PlatformConnectionRegistration = Schema.Union([
   PrimaryConnectionRegistration,
@@ -137,6 +138,7 @@ export function connectionRegistrationCatalogEntry(
       return {
         target: registration.target,
         profile: Option.some(registration.profile),
+        credentialSourceId: registration.target.connectionId,
         enabled: true,
       };
   }

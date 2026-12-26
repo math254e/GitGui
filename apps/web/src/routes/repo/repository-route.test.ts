@@ -3,7 +3,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import RepositoryRouteHarness from "./RepositoryRoute.test-harness.svelte";
 import type { RepositoryPageModel, RepositoryRouteSnapshot } from "$lib/workspace/repository-routing";
-import { resolveDeepLinkTarget } from "$lib/workspace/deep-links";
 import { repositoryRouteFromParams, REPOSITORY_ROUTE_ID, SCOPED_REPOSITORY_ROUTE_ID, type RepositoryRouteRequest } from "$lib/workspace/routes";
 
 vi.mock("./RepositoryPage.svelte", () => import("./RepositoryPage.test-fixture.svelte"));
@@ -74,7 +73,6 @@ describe("mounted repository route", () => {
 
   it("shows legacy deep-link ambiguity and replaces it only after an explicit location choice", async () => {
     const f = fixture();
-    expect(resolveDeepLinkTarget("gitgui://repo/same")).toBe("/repo/same");
     const request = repositoryRouteFromParams(REPOSITORY_ROUTE_ID, { repositoryId: "same" })!;
     mounted = mount(RepositoryRouteHarness, { target: document.body, props: {
       initialRequest: request, initialSnapshot: f.base, activate: f.activate, navigate: f.navigate,

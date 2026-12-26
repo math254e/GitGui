@@ -1,4 +1,4 @@
-import type { CommitRef } from "$lib/types/repository";
+import type { CommitRef } from "@gitgui/contracts";
 
 /** Stable client-owned identity used for per-repository graph visibility. */
 export function graphRefKey(ref: CommitRef) {

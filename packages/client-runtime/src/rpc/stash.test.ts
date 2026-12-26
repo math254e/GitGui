@@ -27,14 +27,16 @@ describe("stash RPC boundary", () => {
     } finally { client.dispose(); }
   });
 
-  it("preserves literal paths and selected side while retaining legacy defaults", async () => {
+  it("preserves literal paths, selected side and the legacy includeUntracked option", async () => {
     const { call, client } = setup();
     try {
       const paths = [" leading space ", ":(glob)*", "line\nbreak"];
       await client.stashPushSelected({ repositoryId: "repo", source: "unstaged", paths });
       expect(call).toHaveBeenLastCalledWith("git.stash.push_selected", { repositoryId: "repo", source: "unstaged", paths });
-      await client.stashPush({ repositoryId: "repo", includeUntracked: true });
-      expect(call).toHaveBeenLastCalledWith("git.stash.push", { repositoryId: "repo", includeUntracked: true });
+      for (const includeUntracked of [true, false]) {
+        await client.stashPush({ repositoryId: "repo", includeUntracked });
+        expect(call).toHaveBeenLastCalledWith("git.stash.push", { repositoryId: "repo", includeUntracked });
+      }
       await client.stashPop("repo");
       expect(call).toHaveBeenLastCalledWith("git.stash.pop", { repositoryId: "repo" });
     } finally { client.dispose(); }

@@ -1,3 +1,5 @@
+// GitGui translates T3 Code 70cd258d DesktopBackendManager to a Rust child.
+// Update installation requires its cooperative Git drain and a clean exit.
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -87,7 +89,9 @@ export class BackendManager {
     await running.control.request("shutdown", 10_000);
     // The update path never force-kills Git workers. A timeout cancels install.
     await waitForBackendExit(running.child, 10_000);
-    if (this.running === running) this.running = undefined;
+    if (running.child.exitCode !== 0 || running.child.signalCode !== null) {
+      throw new Error("The local server did not exit cleanly. Installation was cancelled.");
+    }
   }
 
   async recoverAfterUpdate(): Promise<void> {
@@ -103,7 +107,6 @@ export class BackendManager {
   }
 
   private async ensureStarted(): Promise<RunningBackend> {
-    if (this.stopping) throw new Error("The local server is stopping.");
     this.assertNoUnstoppedChild();
     if (this.starting) return this.starting;
     this.starting = this.startBackend();
@@ -213,7 +216,6 @@ export class BackendManager {
     running.stopping = true;
     running.control.dispose();
     await this.stopChild(running.child);
-    if (this.running === running) this.running = undefined;
   }
 }
 
@@ -277,13 +279,9 @@ function isChildRunning(child: ChildProcessWithoutNullStreams): boolean {
   return child.exitCode === null && child.signalCode === null;
 }
 
-function terminate(child: ChildProcessWithoutNullStreams): void {
-  if (isChildRunning(child) && !child.killed) child.kill();
-}
-
 async function stopOwnedChild(child: ChildProcessWithoutNullStreams): Promise<void> {
   if (!isChildRunning(child)) return;
-  terminate(child);
+  if (!child.killed) child.kill();
   try {
     await waitForBackendExit(child, 5_000);
   } catch {

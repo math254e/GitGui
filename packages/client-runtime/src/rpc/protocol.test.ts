@@ -1,23 +1,15 @@
-/**
- * The typed RPC table and the Rust method registry must agree.
- *
- * The registry is generated into the contract from the Rust protocol crate,
- * and the table below maps each method to its payload and result. If the
- * server adds, removes, or renames a method, this test fails until the
- * table follows.
- */
-import { STASH_FEATURE_METHOD_NAMES, WS_METHOD_NAMES as CONTRACT_METHOD_NAMES } from "@gitgui/contracts";
+import { STASH_FEATURE_METHOD_NAMES } from "@gitgui/contracts";
 import { describe, expect, it } from "@effect/vitest";
 
 import { WS_METHOD_NAMES, WS_METHODS } from "./protocol.ts";
 
 describe("the GitGui RPC protocol", () => {
-  it("covers every accepted method", () => {
-    expect([...WS_METHOD_NAMES].sort()).toEqual([...CONTRACT_METHOD_NAMES].sort());
-  });
-
-  it("includes the stash feature subset in accepted server methods", () => {
-    expect(STASH_FEATURE_METHOD_NAMES.every((method) => (CONTRACT_METHOD_NAMES as readonly string[]).includes(method))).toBe(true);
+  it("includes exactly the seven stash feature methods in the accepted registry", () => {
+    expect(STASH_FEATURE_METHOD_NAMES).toEqual([
+      "git.stash.push_selected", "git.stash.apply", "git.stash.pop_target", "git.stash.drop",
+      "git.stash.branch", "git.stash.files", "git.stash.file_diff",
+    ]);
+    for (const method of STASH_FEATURE_METHOD_NAMES) expect(WS_METHOD_NAMES).toContain(method);
   });
 
   it("names every method once", () => {

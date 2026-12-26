@@ -43,9 +43,27 @@ describe("appearance selection", () => {
     expect(onThemeSelect).toHaveBeenLastCalledWith("iris", "system");
     document.querySelector<HTMLButtonElement>('[aria-label="Duplicate Iris theme"]')!.click();
     expect(onDuplicateTheme).toHaveBeenCalledExactlyOnceWith("iris");
-    expect(onThemeSelect).toHaveBeenCalledTimes(3);
     document.querySelector<HTMLButtonElement>('[aria-label="Dark: Always use dark mode"]')!.click();
     expect(onAppearanceModeChange).toHaveBeenCalledExactlyOnceWith("dark");
     expect(onThemeSelect).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not activate a card on a secondary release or a drag ending over the card", () => {
+    const onThemeSelect = vi.fn();
+    component = mount(ThemeAppearancePanel, { target: document.body, props: {
+      selectedThemeId: "ocean", appearanceMode: "light", onThemeSelect,
+    } });
+    flushSync();
+    const useTheme = document.querySelector<HTMLButtonElement>('[aria-label="Use Ocean theme"]')!;
+    const card = useTheme.closest("article")!;
+    expect(useTheme.getAttribute("aria-pressed")).toBe("true");
+    expect(card.querySelector('[aria-label="Use Ocean Light theme"]')?.getAttribute("aria-pressed")).toBe("true");
+    expect(card.querySelector('[aria-label="Use Ocean Dark theme"]')?.getAttribute("aria-pressed")).toBe("false");
+    card.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 2 }));
+    document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+    card.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0 }));
+    expect(onThemeSelect).not.toHaveBeenCalled();
+    useTheme.click();
+    expect(onThemeSelect).toHaveBeenCalledExactlyOnceWith("ocean", "system");
   });
 });

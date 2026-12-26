@@ -102,15 +102,20 @@ no mutation happened or authorize a replay.
 ## Serialization and request lifetime
 
 Lock order is **one registration's existing worktree mutation lock, then one
-stash lock keyed by canonical common Git directory**. Git's
+shared writer lock keyed by canonical common Git directory**. Git's
 `rev-parse --path-format=absolute --git-common-dir` supplies that directory;
 bounded UTF-8 output is decoded without trimming path whitespace and the actual
 directory is filesystem-canonicalized, using the existing Windows path-key
 normalization. Common metadata legitimately lies outside a linked worktree.
 No renderer-supplied generic filesystem capability is introduced.
 
-All five new mutations and both legacy stash methods take these locks. Existing
-stage/commit/branch operations continue taking their per-registration lock.
+All five targeted mutations and both legacy stash methods take these locks.
+Opted-in integration starts and recovery share this lock order. Workers verify
+the registered checkout root under both locks before mutation. Foreground and
+speculative reads also verify the root. Common-directory lock entries with no
+remaining owners are pruned on the next acquisition. Existing
+stage/commit/branch operations also acquire the shared writer lock after
+their per-registration lock. See [branch concurrency](branch-workflows.md#concurrency-and-partial-completion-c41).
 Registration locks are deliberately distinct, even for linked worktrees. Stash
 code never takes another registration while holding the common-directory lock.
 The existing worktree-removal path continues acquiring its deduplicated

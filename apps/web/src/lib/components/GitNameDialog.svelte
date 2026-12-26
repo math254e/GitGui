@@ -1,6 +1,6 @@
 <script lang="ts">
   import { X } from "@lucide/svelte";
-  import { tick } from "svelte";
+  import { syncModalDialog } from "./modal-dialog";
   import BranchConcurrencyWarning from "./BranchConcurrencyWarning.svelte";
 
   export type GitNameDialogKind = "branch" | "renameBranch" | "tag" | "stash";
@@ -45,14 +45,10 @@
     kind === "renameBranch" ? "Rename branch" : kind === "tag" ? "Create tag" : isBranch ? "Create branch" : "Stash changes",
   );
 
-  $effect(() => {
-    if (open && dialog && !dialog.open) {
-      dialog.showModal();
-      void tick().then(() => { nameInput?.focus(); nameInput?.select(); });
-    } else if (!open && dialog?.open) {
-      dialog.close();
-    }
-  });
+  $effect(() => syncModalDialog(dialog, open, () => {
+    nameInput?.focus();
+    nameInput?.select();
+  }));
 
   function submit(event: SubmitEvent) {
     event.preventDefault();

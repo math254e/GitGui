@@ -1,13 +1,16 @@
 //! Read-only saved-object inspection. No worktree access or live hunk handles.
 use super::{
-    repository::{classify_content, file_diff, CommitFile, CommitFileDiff, FileContent},
+    repository::{
+        classify_content, file_diff, parse_comparison_files, CommitFile, CommitFileDiff,
+        FileContent,
+    },
     stash::{
-        invalid, read_git, validate_saved_path, StashError, StashObjects, StashTarget, TreeEntry,
+        invalid, read_git, read_git_input, resolve_stash_oid, validate_saved_path, StashError,
+        StashObjects, StashTarget, TreeEntry, METADATA_LIMIT,
     },
 };
 use std::collections::BTreeSet;
 
-const METADATA_LIMIT: usize = 32 * 1024 * 1024;
 /// Larger saved files receive a bounded explanatory payload rather than partial text.
 pub const STASH_CONTENT_LIMIT: usize = 8 * 1024 * 1024;
 
@@ -22,15 +25,11 @@ pub(crate) struct StashInspection {
 
 impl StashInspection {
     pub fn load(root: &str, target: &StashTarget) -> Result<Self, StashError> {
-        let objects = StashObjects::load(root, target)?;
-        Self::from_objects(root, objects)
+        Self::load_oid(root, &resolve_stash_oid(root, target)?)
     }
 
     pub fn load_oid(root: &str, oid: &str) -> Result<Self, StashError> {
-        Self::from_objects(root, StashObjects::load_oid(root, oid)?)
-    }
-
-    fn from_objects(root: &str, objects: StashObjects) -> Result<Self, StashError> {
+        let objects = StashObjects::load_oid(root, oid)?;
         let files = files(root, &objects)?;
         Ok(Self { objects, files })
     }
@@ -43,7 +42,6 @@ impl StashInspection {
     }
 
     pub fn diff(&self, root: &str, path: &str) -> Result<CommitFileDiff, StashError> {
-        validate_saved_path(path)?;
         let file = self.file(path)?;
         let original_path = file.original_path.as_deref().unwrap_or(path);
         let original = if file.status.starts_with('A') {
@@ -97,36 +95,19 @@ fn files(root: &str, objects: &StashObjects) -> Result<Vec<CommitFile>, StashErr
         ],
         METADATA_LIMIT,
     )?;
-    let mut fields = raw.split(|b| *b == 0).filter(|v| !v.is_empty());
-    let mut files = Vec::new();
-    while let Some(status) = fields.next() {
-        let status =
-            std::str::from_utf8(status).map_err(|_| invalid("Invalid saved file status"))?;
+    let output = std::str::from_utf8(&raw).map_err(|_| invalid("Invalid saved file path"))?;
+    let mut files = parse_comparison_files(output)?;
+    for file in &files {
         if !matches!(
-            status.as_bytes().first(),
+            file.status.as_bytes().first(),
             Some(b'A' | b'M' | b'D' | b'R' | b'C' | b'T')
         ) {
             return Err(invalid("Unsupported saved file status").into());
         }
-        let mut next_path = || -> Result<String, StashError> {
-            let path = fields
-                .next()
-                .and_then(|s| std::str::from_utf8(s).ok())
-                .ok_or_else(|| invalid("Invalid saved file path"))?;
-            validate_saved_path(path)?;
-            Ok(path.to_owned())
-        };
-        let first = next_path()?;
-        let (path, original_path) = if status.starts_with(['R', 'C']) {
-            (next_path()?, Some(first))
-        } else {
-            (first, None)
-        };
-        files.push(CommitFile {
-            path,
-            original_path,
-            status: status.into(),
-        });
+        validate_saved_path(&file.path)?;
+        if let Some(original) = &file.original_path {
+            validate_saved_path(original)?;
+        }
     }
     let displayed_replacements = files
         .iter()
@@ -156,17 +137,36 @@ pub fn load_stash_file_diff(
 }
 
 fn content(root: &str, entry: Option<&TreeEntry>) -> Result<FileContent, StashError> {
-    let entry = entry.ok_or_else(|| invalid("Missing saved tree entry"))?;
+    saved_content(
+        root,
+        entry.ok_or_else(|| invalid("Missing saved tree entry"))?,
+    )
+}
+
+pub(super) fn saved_content(root: &str, entry: &TreeEntry) -> Result<FileContent, StashError> {
     if entry.mode == "160000" {
         return Ok(FileContent::Missing(
             "Submodule content cannot be displayed.".into(),
         ));
     }
-    let size = read_git(root, &["cat-file", "-s", &entry.oid], 128)?;
-    let size = std::str::from_utf8(&size)
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .ok_or_else(|| invalid("Invalid saved blob size"))?;
+    // Literal type/size in one query: never peel a malformed tag into a blob.
+    let raw = read_git_input(
+        root,
+        &[
+            "cat-file",
+            "--batch-check=%(objectname) %(objecttype) %(objectsize)",
+        ],
+        256,
+        Some(format!("{}\n", entry.oid).as_bytes()),
+    )?;
+    let header = std::str::from_utf8(&raw).map_err(|_| invalid("Invalid saved blob metadata"))?;
+    let fields = header.trim_end_matches('\n').split(' ').collect::<Vec<_>>();
+    if fields.len() != 3 || fields[0] != entry.oid || fields[1] != "blob" {
+        return Err(invalid("Expected literal saved blob object").into());
+    }
+    let size = fields[2]
+        .parse::<u64>()
+        .map_err(|_| invalid("Invalid saved blob size"))?;
     if size > STASH_CONTENT_LIMIT as u64 {
         return Ok(FileContent::Missing(format!(
             "Saved file exceeds the {} MiB inspection limit.",

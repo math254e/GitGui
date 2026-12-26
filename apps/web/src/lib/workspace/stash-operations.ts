@@ -1,6 +1,6 @@
 import type { ChangedFile, GitStashMutationResult, GitStashPushSelectedResult, GitStashSelectionSource, GitStashTarget, ProtocolError, StashInfo } from "@gitgui/contracts";
 import type { StashActionContext } from "./types";
-import { summarizeGitError } from "./errors";
+import { mutationRejectionCodes, summarizeGitError } from "./errors";
 
 export type StashAction = "apply" | "pop" | "drop" | "branch";
 export const stashMethods = {
@@ -70,9 +70,21 @@ function receiptError(value: unknown): value is ProtocolError | null {
   return value === null || (record(value) && typeof value.code === "string" && typeof value.message === "string");
 }
 
-function mutationMeaning(request: Exclude<StashReceiptRequest, { action: "selected" }>, receipt: GitStashMutationResult): boolean {
-  const { outcome, stashState, restore, branch, error } = receipt;
-  if (request.action !== "branch" && branch !== null) return false;
+function matchesStashReceipt(request: StashReceiptRequest, receipt: unknown): receipt is StashReceipt {
+  if (!record(receipt) || receipt.repositoryId !== request.repositoryId || !receiptError(receipt.error)) return false;
+  if (request.action === "selected") {
+    const { outcome, stash, error } = receipt;
+    if (stash !== null && !savedStash(stash)) return false;
+    return (outcome === "success" && stash !== null && error === null) ||
+      (outcome === "noChanges" && stash === null && error === null) ||
+      (outcome === "partial" && error !== null);
+  }
+
+  const { target, outcome, stashState, restore, branch, error } = receipt;
+  if (!record(target) || !stashSelector(target.selector) || !fullOid(target.expectedOid) ||
+    target.selector !== request.target.selector || target.expectedOid !== request.target.expectedOid) return false;
+  if (branch !== null && !(request.action === "branch" && record(branch) &&
+    branch.name === request.name && typeof branch.switched === "boolean")) return false;
   if (outcome === "success") {
     if (error !== null) return false;
     if (request.action === "apply") return stashState === "retained" && restore === "succeeded";
@@ -96,34 +108,14 @@ function mutationMeaning(request: Exclude<StashReceiptRequest, { action: "select
  * captured request, never the live catalog: a real mutation may have reindexed it.
  * Ignore extra fields so compatible server additions remain usable. */
 export function validateStashReceipt(request: StashReceiptRequest, value: unknown): StashReceipt {
-  const invalid = () => { throw { code: "invalid_response", message: "The server returned an invalid stash receipt for the submitted action." }; };
-  if (!record(value) || value.repositoryId !== request.repositoryId || !receiptError(value.error)) return invalid();
-  if (request.action === "selected") {
-    if (!(value.stash === null || savedStash(value.stash))) return invalid();
-    if (!((value.outcome === "success" && value.stash !== null && value.error === null) ||
-      (value.outcome === "noChanges" && value.stash === null && value.error === null) ||
-      (value.outcome === "partial" && value.error !== null))) return invalid();
-    return value as GitStashPushSelectedResult;
+  if (!matchesStashReceipt(request, value)) {
+    throw { code: "invalid_response", message: "The server returned an invalid stash receipt for the submitted action." };
   }
-  if (!record(value.target) || !stashSelector(value.target.selector) || !fullOid(value.target.expectedOid) ||
-    value.target.selector !== request.target.selector || value.target.expectedOid !== request.target.expectedOid ||
-    !["success", "conflicts", "partial", "branchCreatedRestoreFailed"].includes(value.outcome as string) ||
-    !["retained", "removed"].includes(value.stashState as string) ||
-    !["notAttempted", "succeeded", "conflicts", "failed"].includes(value.restore as string)) return invalid();
-  if (value.branch !== null && !(request.action === "branch" && record(value.branch) &&
-    value.branch.name === request.name && typeof value.branch.switched === "boolean")) return invalid();
-  const receipt = value as GitStashMutationResult;
-  if (!mutationMeaning(request, receipt)) return invalid();
-  return receipt;
+  return value;
 }
 
-// Only explicit pre-mutation rejections prove that nothing ran. In particular,
-// request_timeout, transport, client_error and malformed responses do not.
 const stashRejectionCodes = new Set([
-  "unauthorized", "authentication_required", "forbidden", "unsupported_method",
-  "method_not_found", "not_implemented", "invalid_request", "invalid_params",
-  "repository_not_configured", "repository_not_found", "server_busy",
-  "stash_target_changed", "stale_stash",
+  ...mutationRejectionCodes, "unsupported_method", "not_implemented", "stash_target_changed", "stale_stash",
 ]);
 
 function stashFailureNotice(caught: unknown): StashNotice {

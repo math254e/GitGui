@@ -2,12 +2,16 @@
   import { FileTree } from "@pierre/trees";
   import { onMount } from "svelte";
   import { BRANCH_ICON_PATH, BRANCH_ICON_TRANSFORM } from "$lib/icons/branch";
-  import type { CommitInfo, CommitRef, CommitRefType, RepositoryStatus, WorktreeInfo } from "$lib/types/repository";
+  import type { CommitInfo, CommitRef, CommitRefType, RepositoryStatus, WorktreeInfo } from "@gitgui/contracts";
   import TreeDetailsHoverCard from "./TreeDetailsHoverCard.svelte";
   import BranchHoverDetails from "./BranchHoverDetails.svelte";
   import { graphRefKey, isCurrentBranchRef } from "$lib/types/branch-visibility";
   import { dismissContextMenu, showContextMenu } from "$lib/contextMenu";
   import { branchMenuItems } from "$lib/workspace/branch-menu";
+  import {
+    getExpandedPaths, getTreeHeight, highlightMenuRow, isDecorationEvent, normalizePath,
+    treeBaseCSS, treeFileRow, treeKeyboardRow, treeTruncationCSS,
+  } from "./sidebar-tree";
 
   type Props = {
     refs: CommitRef[];
@@ -29,7 +33,6 @@
     contextKey?: string | null;
     canRenameBranch?: boolean;
     canDeleteBranch?: boolean;
-    checkedOutBranches?: ReadonlySet<string>;
     onRenameBranch?: (branch: CommitRef) => void;
     onDeleteBranch?: (branch: CommitRef) => void;
     canIntegrate?: boolean;
@@ -62,7 +65,6 @@
     contextKey = null,
     canRenameBranch = false,
     canDeleteBranch = false,
-    checkedOutBranches = new Set<string>(),
     onRenameBranch,
     onDeleteBranch,
     canIntegrate,
@@ -132,7 +134,7 @@
       return;
     }
 
-    tree = new FileTree({
+    const currentTree = new FileTree({
       id: treeId,
       paths: branchPaths,
       initialExpansion: "open",
@@ -165,53 +167,8 @@
           white-space: nowrap;
         }
 
-        [data-file-tree-virtualized-scroll="true"] {
-          scrollbar-gutter: auto;
-        }
-
-        [data-type="item"][data-item-focused="true"]::before,
-        [data-type="item"]:focus-visible::before {
-          outline: none;
-        }
-
-        /* Branch names should keep their beginning visible when the sidebar is narrow. */
-        [data-item-section="content"] {
-          flex: 1 1 auto;
-          min-width: 0;
-          white-space: nowrap;
-        }
-
-        [data-item-section="content"] > [data-truncate-group-container="middle"] {
-          display: block;
-          min-width: 0;
-          max-width: 100%;
-          overflow: hidden;
-          text-overflow: ellipsis;
-          white-space: nowrap !important;
-        }
-
-        [data-item-section="content"] > [data-truncate-group-container="middle"] > div,
-        [data-item-section="content"] > [data-truncate-group-container="middle"] [data-truncate-container],
-        [data-item-section="content"] > [data-truncate-group-container="middle"] [data-truncate-grid],
-        [data-item-section="content"] > [data-truncate-group-container="middle"] [data-truncate-grid] > div:not([data-truncate-marker-cell]):not([data-truncate-fill]) {
-          display: contents;
-        }
-
-        [data-item-section="content"] > [data-truncate-group-container="middle"] [data-truncate-content="visible"] {
-          display: inline;
-          direction: ltr;
-          white-space: nowrap !important;
-        }
-
-        [data-item-section="content"] > [data-truncate-group-container="middle"] [data-truncate-content="visible"] > span {
-          unicode-bidi: normal;
-        }
-
-        [data-item-section="content"] > [data-truncate-group-container="middle"] [data-truncate-content="overflow"],
-        [data-item-section="content"] > [data-truncate-group-container="middle"] [data-truncate-marker-cell],
-        [data-item-section="content"] > [data-truncate-group-container="middle"] [data-truncate-fill] {
-          display: none;
-        }
+        ${treeBaseCSS}
+        ${treeTruncationCSS}
 
         [data-item-section="decoration"] > span {
           opacity: 0;
@@ -238,14 +195,15 @@
       onSelectionChange: handleSelectionChange,
       renderRowDecoration: renderRowDecoration,
     });
-    tree.render({ fileTreeContainer: host });
-    syncTreeHeight(tree);
-    const unsubscribe = tree.subscribe(() => syncTreeHeight(tree!));
+    tree = currentTree;
+    currentTree.render({ fileTreeContainer: host });
+    treeHeight = getTreeHeight(currentTree);
+    const unsubscribe = currentTree.subscribe(() => { treeHeight = getTreeHeight(currentTree); });
 
     return () => {
       dismissContextMenu(contextMenuOwner);
       unsubscribe();
-      tree?.cleanUp();
+      currentTree.cleanUp();
       tree = null;
     };
   });
@@ -268,7 +226,6 @@
     currentTree.resetPaths(branchPaths, {
       initialExpandedPaths: expandedPaths,
     });
-    syncTreeHeight(currentTree);
     syncSelection(currentTree, selectedBranchPaths);
 
     lastTreeSignature = signature;
@@ -285,10 +242,6 @@
     syncSelection(currentTree, selectionPaths);
   });
 
-  function syncTreeHeight(currentTree: FileTree) {
-    treeHeight = Math.max(1, currentTree.getVisibleCount()) * currentTree.getItemHeight();
-  }
-
   function handleSelectionChange(selectedPaths: readonly string[]) {
     if (syncingSelection) {
       return;
@@ -299,18 +252,17 @@
       return;
     }
 
-    const ref = branchByPath.get(selectedPath) ?? branchByPath.get(selectedPath.replace(/\/$/, ""));
+    const ref = branchByPath.get(normalizePath(selectedPath));
     if (ref) {
       onSelectRef?.(ref);
     }
   }
 
   function syncSelection(currentTree: FileTree, selectionPaths: ReadonlySet<string>) {
-    const selectedPaths = [...selectionPaths];
     const currentSelectedPaths = currentTree.getSelectedPaths();
 
     if (
-      currentSelectedPaths.length === selectedPaths.length &&
+      currentSelectedPaths.length === selectionPaths.size &&
       currentSelectedPaths.every((path) => selectionPaths.has(path))
     ) {
       return;
@@ -322,7 +274,7 @@
         currentTree.getItem(currentSelectedPath)?.deselect();
       }
 
-      for (const selectedPath of selectedPaths) {
+      for (const selectedPath of selectionPaths) {
         currentTree.getItem(selectedPath)?.select();
       }
     } finally {
@@ -343,7 +295,7 @@
       };
     }
 
-    const affectedRefs = refsForPath(path, row.kind === "directory");
+    const affectedRefs = toggleableRefs(path, row.kind === "directory");
     if (!affectedRefs.length) {
       return null;
     }
@@ -356,6 +308,7 @@
   }
 
   function handleDecorationPointerDown(event: PointerEvent) {
+    if (event.button !== 0) return;
     const path = event.composedPath();
     if (!isDecorationEvent(path)) {
       return;
@@ -369,7 +322,7 @@
     }
 
     const itemPath = normalizePath(item.getAttribute("data-item-path") ?? "");
-    const affectedRefs = refsForPath(itemPath, item.getAttribute("data-item-type") === "folder");
+    const affectedRefs = toggleableRefs(itemPath, item.getAttribute("data-item-type") === "folder");
     if (!affectedRefs.length) {
       return;
     }
@@ -389,14 +342,8 @@
       return;
     }
 
-    const item = eventPath.find(
-      (value) => value instanceof Element && value.getAttribute("data-type") === "item",
-    );
-    if (
-      event.button !== 0 ||
-      !(item instanceof Element) ||
-      item.getAttribute("data-item-type") !== "file"
-    ) {
+    const item = treeFileRow(eventPath);
+    if (event.button !== 0 || !item) {
       return;
     }
 
@@ -420,20 +367,14 @@
       return;
     }
 
-    const item = eventPath.find(
-      (value) => value instanceof Element && value.getAttribute("data-type") === "item",
-    );
-    if (
-      event.button !== 0 ||
-      !(item instanceof Element) ||
-      item.getAttribute("data-item-type") !== "file"
-    ) {
+    const item = treeFileRow(eventPath);
+    if (event.button !== 0 || !item) {
       return;
     }
 
     const itemPath = normalizePath(item.getAttribute("data-item-path") ?? "");
     const ref = branchByPath.get(itemPath);
-    if (!ref || ref.shortName === currentBranch || checkedOutBranches.has(ref.shortName)) {
+    if (!ref || ref.shortName === currentBranch || worktrees.some((entry) => entry.branch === ref.shortName)) {
       return;
     }
 
@@ -442,14 +383,7 @@
     onSwitchBranch?.(ref.shortName);
   }
 
-  function contextMenuRow(event: Event) {
-    return event.composedPath().find((value): value is HTMLElement =>
-      value instanceof HTMLElement && value.getAttribute("data-type") === "item" && value.getAttribute("data-item-type") === "file",
-    );
-  }
-
   function openBranchContextMenu(row: HTMLElement, position: { x: number; y: number }) {
-    if (refType !== "localBranch" && !onIntegrateBranch && !onCreateLocalBranch) return;
     const branch = branchByPath.get(normalizePath(row.getAttribute("data-item-path") ?? ""));
     if (!branch) return;
     const key = contextKey;
@@ -457,7 +391,7 @@
     const menu = showContextMenu(branchMenuItems(branch, {
       canRename: canRenameBranch,
       canDelete: canDeleteBranch,
-      checkedOut: currentBranch === branch.shortName || checkedOutBranches.has(branch.shortName),
+      checkedOut: currentBranch === branch.shortName || Boolean(worktree),
       worktree,
       canRemoveWorktree,
       canIntegrate,
@@ -468,14 +402,7 @@
       canCreateWorktree,
       canSwitchBranch: canSwitchBranch && Boolean(onSwitchBranch),
     }), position, contextMenuOwner, worktree?.isMain === false ? { width: 320 } : undefined);
-    // Keep the menu target visible through refreshes and virtualized row replacements.
-    const treePath = row.dataset.itemPath ?? "";
-    const highlight = document.createElement("style");
-    highlight.textContent = `[data-type="item"][data-item-path="${CSS.escape(treePath)}"] {
-      background-color: var(--trees-bg-muted);
-      --truncate-marker-background-overlay-color: var(--trees-bg-muted);
-    }`;
-    host?.shadowRoot?.appendChild(highlight);
+    const highlight = highlightMenuRow(host, row.dataset.itemPath ?? "");
 
     void menu.then((selected) => {
       highlight.remove();
@@ -494,7 +421,7 @@
   }
 
   function handleContextMenu(event: MouseEvent) {
-    const row = contextMenuRow(event);
+    const row = treeFileRow(event.composedPath());
     if (!row || (refType !== "localBranch" && !onIntegrateBranch && !onCreateLocalBranch)) return;
     event.preventDefault();
     openBranchContextMenu(row, { x: event.clientX, y: event.clientY });
@@ -502,7 +429,7 @@
 
   function handleContextMenuKey(event: KeyboardEvent) {
     if (event.key !== "ContextMenu" && event.key !== "Apps" && !(event.shiftKey && event.key === "F10")) return;
-    const row = contextMenuRow(event) ?? host?.querySelector<HTMLElement>('[data-item-focused="true"][data-item-type="file"]');
+    const row = treeKeyboardRow(event, host);
     if (!row || (refType !== "localBranch" && !onIntegrateBranch && !onCreateLocalBranch)) return;
     event.preventDefault();
     event.stopPropagation();
@@ -510,38 +437,19 @@
     openBranchContextMenu(row, { x: rect.left, y: rect.bottom });
   }
 
-  function isDecorationEvent(path: EventTarget[]) {
-    return path.some(
-      (value) => value instanceof Element && value.getAttribute("data-item-section") === "decoration",
-    );
-  }
-
-  function refsForPath(path: string, isDirectory: boolean) {
-    if (!path) {
-      return [];
+  function toggleableRefs(path: string, isDirectory: boolean) {
+    if (!isDirectory) {
+      const ref = branchByPath.get(path);
+      return ref && !isCurrentBranchRef(ref, currentBranch) ? [ref] : [];
     }
 
-    return branchRefs.filter((ref) => ref.shortName === path || (isDirectory && ref.shortName.startsWith(`${path}/`)));
+    return branchRefs.filter((ref) =>
+      ref.shortName.startsWith(`${path}/`) && !isCurrentBranchRef(ref, currentBranch),
+    );
   }
 
   function isRefVisible(ref: CommitRef) {
     return visibleRefKeys.has(graphRefKey(ref)) || isCurrentBranchRef(ref, currentBranch);
-  }
-
-  function normalizePath(path: string) {
-    return path.replace(/\/$/, "");
-  }
-
-  function getExpandedPaths(currentTree: FileTree) {
-    const visibleCount = currentTree.getVisibleCount();
-    if (!visibleCount) {
-      return [];
-    }
-
-    return currentTree
-      .getVisibleRows(0, visibleCount - 1)
-      .filter((row) => row.kind === "directory" && row.isExpanded)
-      .map((row) => row.path);
   }
 
   function normalizeRefs(currentRefs: CommitRef[], type: Props["refType"]) {

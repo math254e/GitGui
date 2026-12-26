@@ -193,7 +193,7 @@
             oninput={(event) => onInitialBranchChange(event.currentTarget.value)}
           />
 
-          <span class="text-right text-sm text-[var(--app-theme-text-secondary)]">Initialize with LFS</span>
+          <label class="text-right text-sm text-[var(--app-theme-text-secondary)]" for="create-repository-lfs">Initialize with LFS</label>
           <label class="flex h-8 items-center gap-2 text-sm text-[var(--app-theme-text-secondary)]" for="create-repository-lfs">
             <input
               id="create-repository-lfs"

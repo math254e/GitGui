@@ -3,26 +3,23 @@
   import { sameRepository, scopedRepositoryKey } from "@gitgui/client-runtime/workspace";
   import {
     RepositoryRouteController,
+    resolveClosedScopedRepositoryTarget,
     type RepositoryRouteAdapter,
     type RepositoryRouteState,
   } from "$lib/workspace/repository-routing";
   import { scopedRepositoryPath, type RepositoryRouteRequest } from "$lib/workspace/routes";
   import RepositoryPage from "./RepositoryPage.svelte";
 
-  let { request, adapter, navigate, ownsCloseNavigation = true }: {
+  let { request, adapter, navigate }: {
     request: RepositoryRouteRequest | null;
     adapter: RepositoryRouteAdapter;
     navigate: (path: string, options: { replaceState: boolean }) => void;
-    /** The transition store already navigates after close. Integrated routes own replacement. */
-    ownsCloseNavigation?: boolean;
   } = $props();
   let state = $state<RepositoryRouteState>({ kind: "loading" });
   const controller = new RepositoryRouteController(
     { activate: (target, options) => adapter.activate(target, options) },
     (next) => { state = next; },
-    (target) => {
-      if (ownsCloseNavigation) navigate(target ? scopedRepositoryPath(target.environmentId, target.repositoryId) : "/", { replaceState: true });
-    },
+    (target) => navigate(resolveClosedScopedRepositoryTarget(target), { replaceState: true }),
   );
   const snapshot = $derived(adapter.snapshot);
   $effect(() => {

@@ -8,11 +8,6 @@ import { stashFilesCache } from "$lib/workspace/stash-files-cache";
 
 const stash: StashInfo = { selector: "stash@{0}", hash: "a".repeat(40), message: "Saved", baseHash: "b".repeat(40), indexHash: null, branch: "main", timestamp: 1 };
 const file: CommitFile = { path: "src/one", status: "M", originalPath: null };
-function deferred<T>() {
-  let resolve!: (value: T) => void, reject!: (error: Error) => void;
-  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
-  return { promise, resolve, reject };
-}
 function client() {
   return { serverWelcome: { capabilities: ["git.stash.files"] }, getStashFiles: vi.fn<GitGuiClient["getStashFiles"]>() };
 }
@@ -27,8 +22,19 @@ function setup(mock: ReturnType<typeof client>, entry = stash, repositoryId = "r
 function tree(target: HTMLElement) { return [...target.querySelectorAll("div")].find((node) => node.shadowRoot)!; }
 
 describe("fast stash details", () => {
+  it("cancels the outstanding read on unmount and discards a late success", async () => {
+    const mock = client(), pending = Promise.withResolvers<GitStashFilesResult>();
+    mock.getStashFiles.mockReturnValue(pending.promise);
+    setup(mock);
+    const signal = mock.getStashFiles.mock.calls[0][1]!;
+    await unmount(component!); component = undefined;
+    expect(signal.aborted).toBe(true);
+    pending.resolve({ stash, files: [file] }); await tick();
+    expect(stashFilesCache(mock as unknown as GitGuiClient).get("repo", stash.hash)).toBeUndefined();
+  });
+
   it("retries an interrupted read after the environment session changes", async () => {
-    const mock = client(), old = deferred<GitStashFilesResult>();
+    const mock = client(), old = Promise.withResolvers<GitStashFilesResult>();
     mock.getStashFiles.mockReturnValueOnce(old.promise).mockResolvedValueOnce({ stash, files: [file] });
     const target = setup(mock);
     const previousSignal = mock.getStashFiles.mock.calls[0][1]!;
@@ -39,7 +45,7 @@ describe("fast stash details", () => {
     expect(target.textContent).not.toContain("old session disconnected");
   });
   it("shows cached files immediately, verifies the current selector and preserves the tree on equal results", async () => {
-    const mock = client(), pending = deferred<GitStashFilesResult>();
+    const mock = client(), pending = Promise.withResolvers<GitStashFilesResult>();
     stashFilesCache(mock as unknown as GitGuiClient).put("repo", stash.hash, [file]);
     mock.getStashFiles.mockReturnValue(pending.promise);
     const target = setup(mock);
@@ -61,7 +67,7 @@ describe("fast stash details", () => {
     const target = setup(mock);
     await vi.waitFor(() => expect(target.textContent).toContain("1 saved file"));
     const originalTree = tree(target);
-    const pending = deferred<GitStashFilesResult>(); mock.getStashFiles.mockReturnValueOnce(pending.promise);
+    const pending = Promise.withResolvers<GitStashFilesResult>(); mock.getStashFiles.mockReturnValueOnce(pending.promise);
     const shifted = { ...stash, selector: "stash@{1}" };
     component!.update({ stash: shifted }); flushSync();
     expect(tree(target)).toBe(originalTree);
@@ -89,7 +95,7 @@ describe("fast stash details", () => {
   });
 
   it("ignores superseded responses before they can populate any cache", async () => {
-    const mock = client(), old = deferred<GitStashFilesResult>(), next = deferred<GitStashFilesResult>();
+    const mock = client(), old = Promise.withResolvers<GitStashFilesResult>(), next = Promise.withResolvers<GitStashFilesResult>();
     mock.getStashFiles.mockReturnValueOnce(old.promise).mockReturnValueOnce(next.promise);
     const target = setup(mock);
     const other = { ...stash, hash: "c".repeat(40) };
@@ -111,7 +117,7 @@ describe("fast stash details", () => {
     mock.getStashFiles.mockReturnValueOnce(new Promise(() => {}));
     component!.update({ stash: other }); flushSync();
     expect(target.textContent).toContain("Loading saved files");
-    const verification = deferred<GitStashFilesResult>(); mock.getStashFiles.mockReturnValueOnce(verification.promise);
+    const verification = Promise.withResolvers<GitStashFilesResult>(); mock.getStashFiles.mockReturnValueOnce(verification.promise);
     component!.update({ stash }); flushSync();
     expect(target.textContent).toContain("1 saved file");
     verification.reject(new Error("Saved object unavailable"));

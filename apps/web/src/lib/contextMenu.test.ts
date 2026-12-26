@@ -20,13 +20,15 @@ function invoker() {
 }
 const activeLabel = () => document.activeElement?.textContent;
 
+function simulateTallMenu() {
+  vi.stubGlobal("innerHeight", 400);
+  vi.stubGlobal("innerWidth", 800);
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, 0, 240, 800));
+}
+
 describe("context menu keyboard ownership", () => {
   it("lays out a tall menu in columns without scrolling and keeps every item keyboard accessible", async () => {
-    vi.stubGlobal("innerHeight", 400);
-    vi.stubGlobal("innerWidth", 800);
-    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
-      return { x: 0, y: 0, left: 0, top: 0, right: 240, bottom: 800, width: 240, height: 800, toJSON: () => ({}) };
-    });
+    simulateTallMenu();
     const result = showContextMenu(Array.from({ length: 20 }, (_, index) => ({ id: `item-${index}`, label: `Item ${index}` })));
     const menu = document.querySelector<HTMLElement>('[role="menu"]')!;
     const inner = menu.firstElementChild as HTMLElement;
@@ -36,6 +38,72 @@ describe("context menu keyboard ownership", () => {
     expect(menu.querySelectorAll("button")).toHaveLength(20);
     key("End"); expect(activeLabel()).toBe("Item 19");
     key("Enter"); await expect(result).resolves.toBe("item-19");
+  });
+
+  it("keeps oversized menus readable and lets keyboard focus reveal the last action", async () => {
+    simulateTallMenu();
+    const result = showContextMenu(Array.from({ length: 615 }, (_, index) => ({
+      id: `item-${index}`, label: `Rename branch-${index}`, separatorBefore: index % 120 === 0,
+      icon: index === 0 ? "pencil" : undefined,
+    })));
+    const inner = document.querySelector<HTMLElement>('[role="menu"] > div')!;
+    const buttons = inner.querySelectorAll("button");
+    expect(buttons).toHaveLength(615);
+    expect(inner.style.overflowY).toBe("auto");
+    expect(parseFloat(inner.style.maxHeight)).toBeLessThanOrEqual(384);
+    expect(parseFloat(buttons[0].style.height)).toBeGreaterThanOrEqual(24);
+    expect(buttons[0].style.fontSize).toBe("14px");
+    expect(buttons[0].querySelector("svg")?.style.width).toBe("16px");
+    const last = buttons[buttons.length - 1];
+    const focus = vi.spyOn(last, "focus");
+    key("End");
+    expect(document.activeElement).toBe(last);
+    expect(focus).not.toHaveBeenCalledWith({ preventScroll: true });
+    key("Enter");
+    await expect(result).resolves.toBe("item-614");
+  });
+
+  it("highlights only the focused action after moving away from a stationary pointer", async () => {
+    const result = showContextMenu([{ id: "one", label: "One" }, { id: "two", label: "Two" }]);
+    const [first, second] = document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]');
+    first.dispatchEvent(new MouseEvent("mouseenter"));
+    const highlight = first.style.backgroundColor;
+    expect(highlight).not.toBe(second.style.backgroundColor);
+    key("ArrowDown");
+    expect(first.style.backgroundColor).toBe("transparent");
+    expect(second.style.backgroundColor).toBe(highlight);
+    key("Enter");
+    await expect(result).resolves.toBe("two");
+  });
+
+  it("retains a new owner's menu opened synchronously by focus restoration", async () => {
+    const trigger = invoker();
+    const oldOwner = {}, newOwner = {};
+    const first = showContextMenu([{ id: "first", label: "First" }], undefined, oldOwner);
+    let replacement: Promise<string | null> | undefined;
+    trigger.addEventListener("focus", () => {
+      replacement = showContextMenu([{ id: "second", label: "Second" }], undefined, newOwner);
+    }, { once: true });
+    dismissContextMenu(oldOwner);
+    await expect(first).resolves.toBeNull();
+    dismissContextMenu(oldOwner);
+    expect(isContextMenuOpen()).toBe(true);
+    expect(activeLabel()).toBe("Second");
+    dismissContextMenu(newOwner);
+    await expect(replacement).resolves.toBeNull();
+    expect(isContextMenuOpen()).toBe(false);
+  });
+
+  it.each(["pointerdown", "contextmenu"])("guards the first frame and submenu descendants for %s", async (type) => {
+    const result = showContextMenu([{ id: "more", label: "More", children: [{ id: "child", label: "Child" }] }]);
+    key("ArrowRight");
+    const dispatch = (target: EventTarget) => target.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true }));
+    expect(dispatch(document.body)).toBe(true);
+    frames.splice(0).forEach((callback) => callback(0));
+    expect(dispatch(document.querySelector('[data-level="1"] button span')!)).toBe(true);
+    expect(isContextMenuOpen()).toBe(true);
+    expect(dispatch(document.body)).toBe(false);
+    await expect(result).resolves.toBeNull();
   });
 
   it("dismisses the menu when the viewport changes", async () => {

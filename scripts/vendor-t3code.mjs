@@ -74,6 +74,10 @@ const applyReplacements = (source, replacements) => {
 
 const results = [];
 for (const entry of manifest.files) {
+  if (entry.mode !== "verbatim" && entry.mode !== "adapted") {
+    results.push({ ...entry, status: "invalid-mode" });
+    continue;
+  }
   const upstreamPath = join(upstreamRoot, entry.upstream);
   const targetPath = join(repositoryRoot, entry.target);
   if (!existsSync(upstreamPath)) {
@@ -94,7 +98,7 @@ for (const entry of manifest.files) {
     rawUpstream,
     entry.replacements,
   );
-  const vendored = await readFile(targetPath, "utf8");
+  const vendored = (await readFile(targetPath, "utf8")).replaceAll("\r\n", "\n");
   const header = vendored.slice(0, vendored.indexOf("*/") + 2);
   if (!header.startsWith("/**\n * Vendored from T3 Code") ||
       !header.includes(entry.upstream) || !header.includes(manifest.upstream.commit)) {

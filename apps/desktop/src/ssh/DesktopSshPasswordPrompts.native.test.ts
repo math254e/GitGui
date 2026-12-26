@@ -52,10 +52,14 @@ describe("SSH password modal sender boundary", () => {
     expect(window.destroyed).toBe(true); expect(native.ipc.listenerCount("desktop:secret-prompt:response")).toBe(0);
     expect(f.parent.listenerCount("closed")).toBe(0);
   });
-  it("cancels and destroys the modal when its parent closes", async () => {
+  it.each(["parent", "modal"])("cancels and releases both listeners when the %s closes", async (source) => {
     const f = await fixture(); const result = expect(Effect.runPromise(f.prompts.request("Password"))).rejects.toMatchObject({ category: "authentication" });
-    await vi.waitFor(() => expect(native.windows).toHaveLength(1)); f.parent.emit("closed");
+    await vi.waitFor(() => expect(native.windows).toHaveLength(1));
+    if (source === "parent") f.parent.emit("closed");
+    else native.windows[0].destroy();
     await result; expect(native.windows[0].destroyed).toBe(true);
+    expect(f.parent.listenerCount("closed")).toBe(0);
+    expect(native.windows[0].listenerCount("closed")).toBe(0);
     expect(native.ipc.listenerCount("desktop:secret-prompt:response")).toBe(0);
   });
   it("destroys a partially created presentation when Electron throws", async () => {

@@ -1,26 +1,26 @@
 //! Production action APIs against the installed Git in isolated repositories.
 use gitgui_core::git::{
-    command::git_command,
     stash::{StashError, StashTarget, STASH_ENCODING_HEADER},
     stash_actions::{
         apply_stash, branch_from_stash, drop_stash, pop_stash, StashActionFailure,
-        StashMutationOutcome as Outcome, StashRestoreOutcome as Restore, StashState as State,
+        StashMutationOutcome as Outcome, StashMutationReceipt as Receipt,
+        StashRestoreOutcome as Restore, StashState as State,
     },
 };
-use std::{
-    fs,
-    io::Write,
-    path::Path,
-    process::{Output, Stdio},
-};
-use tempfile::TempDir;
+use std::fs;
 
-struct Repo(TempDir);
+#[path = "support/stash_git.rs"]
+mod stash_git;
+use stash_git::Repo;
 
 impl Repo {
     fn new() -> Self {
         let repo = Self(tempfile::tempdir().unwrap());
         repo.git(&["init", "-q"]);
+        // The production calls also see the user's global core.hooksPath.
+        let hooks = repo.0.path().join(".git/hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        repo.git(&["config", "core.hooksPath", hooks.to_str().unwrap()]);
         repo.git(&["config", "user.name", "Stash action fixture"]);
         repo.git(&["config", "user.email", "stash-action@example.invalid"]);
         repo.git(&["config", "core.autocrlf", "false"]);
@@ -35,46 +35,8 @@ impl Repo {
     fn root(&self) -> &str {
         self.0.path().to_str().unwrap()
     }
-    fn write(&self, path: &str, value: &str) {
-        fs::write(self.0.path().join(path), value).unwrap();
-    }
     fn read(&self, path: &str) -> String {
         fs::read_to_string(self.0.path().join(path)).unwrap()
-    }
-
-    fn output(&self, args: &[&str], input: Option<&[u8]>, index: Option<&Path>) -> Output {
-        let mut command = git_command();
-        command
-            .current_dir(self.0.path())
-            .args(args)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", self.0.path().join("no-global-config"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if let Some(index) = index {
-            command.env("GIT_INDEX_FILE", index);
-        }
-        let mut child = command.spawn().unwrap();
-        if let Some(input) = input {
-            child.stdin.take().unwrap().write_all(input).unwrap();
-        }
-        drop(child.stdin.take());
-        child.wait_with_output().unwrap()
-    }
-
-    fn git_input(&self, args: &[&str], input: Option<&[u8]>, index: Option<&Path>) -> String {
-        let output = self.output(args, input, index);
-        assert!(
-            output.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout).unwrap().trim_end().into()
-    }
-
-    fn git(&self, args: &[&str]) -> String {
-        self.git_input(args, None, None)
     }
 
     fn target(&self, number: usize) -> StashTarget {
@@ -102,49 +64,34 @@ impl Repo {
         }
     }
 
-    fn commit_object(&self, tree: &str, parents: &[&str], header: Option<&str>) -> String {
-        let mut raw = format!("tree {tree}\n");
-        for parent in parents {
-            raw.push_str(&format!("parent {parent}\n"));
-        }
-        raw.push_str("author Fixture <fixture@example.invalid> 1700000000 +0000\ncommitter Fixture <fixture@example.invalid> 1700000000 +0000\n");
-        if let Some(header) = header {
-            raw.push_str(header);
-            raw.push('\n');
-        }
-        raw.push_str("\nfixture\n");
-        self.git_input(
-            &["hash-object", "-w", "-t", "commit", "--stdin"],
-            Some(raw.as_bytes()),
-            None,
-        )
+    #[track_caller]
+    fn assert_ref_absent(&self, reference: &str) {
+        let output = self.output(&["show-ref", "--verify", "--quiet", reference], None, None);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{reference}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
-    fn tree(&self, original: &str, changes: &[(&str, Option<(&str, &str)>)]) -> String {
-        let directory = tempfile::tempdir().unwrap();
-        let index = directory.path().join("index");
-        self.git_input(&["read-tree", original], None, Some(&index));
-        for (path, entry) in changes {
-            if let Some((mode, value)) = entry {
-                let blob = self.git_input(
-                    &["hash-object", "-w", "--stdin"],
-                    Some(value.as_bytes()),
-                    None,
-                );
-                self.git_input(
-                    &["update-index", "--add", "--cacheinfo", mode, &blob, path],
-                    None,
-                    Some(&index),
-                );
-            } else {
-                self.git_input(
-                    &["update-index", "--force-remove", "--", path],
-                    None,
-                    Some(&index),
-                );
-            }
-        }
-        self.git_input(&["write-tree"], None, Some(&index))
+    #[track_caller]
+    fn assert_restored_after_move(
+        &self,
+        result: &Receipt,
+        latest: &StashTarget,
+        older: &StashTarget,
+    ) {
+        assert_eq!(result.outcome, Outcome::Partial, "{result:?}");
+        assert_eq!(result.restore, Restore::Succeeded);
+        assert_eq!(
+            result.error,
+            Some(StashActionFailure::TargetChangedBeforeRemoval)
+        );
+        assert_eq!(result.stash_state, State::Retained);
+        assert_eq!(self.target(1).expected_oid, latest.expected_oid);
+        assert_eq!(self.target(2).expected_oid, older.expected_oid);
+        assert_eq!(self.read("selected.txt"), "older\n");
     }
 
     // Independent durable fixture, not a call to the selected-push worker.
@@ -164,18 +111,18 @@ impl Repo {
     ) -> StashTarget {
         let original = self.git(&["rev-parse", "HEAD"]);
         let baseline_tree = self.tree(&original, changes);
-        let baseline = self.commit_object(&baseline_tree, &[&original], None);
-        let index = self.commit_object(&baseline_tree, &[&baseline], None);
+        let baseline = self.commit(&baseline_tree, &[&original], None, "fixture");
+        let index = self.commit(&baseline_tree, &[&baseline], None, "fixture");
         let worktree = self.tree(&baseline, saved);
         let mut parents = vec![baseline.as_str(), index.as_str()];
         let untracked_commit;
         if !untracked.is_empty() {
             let empty = self.git_input(&["mktree"], Some(b""), None);
             let tree = self.tree(&empty, untracked);
-            untracked_commit = self.commit_object(&tree, &[], None);
+            untracked_commit = self.commit(&tree, &[], None, "fixture");
             parents.push(&untracked_commit);
         }
-        let stash = self.commit_object(&worktree, &parents, Some(STASH_ENCODING_HEADER));
+        let stash = self.commit(&worktree, &parents, Some(STASH_ENCODING_HEADER), "fixture");
         self.git(&["stash", "store", "-m", "custom", &stash]);
         self.target(0)
     }
@@ -270,18 +217,13 @@ fn stale_targets_invalid_selectors_and_reflog_movement_are_pre_mutation_errors()
 
 #[test]
 fn apply_and_pop_report_real_conflicts_and_keep_stash() {
-    for pop in [false, true] {
+    for action in [apply_stash, pop_stash] {
         let repo = Repo::new();
         let target = repo.stash("selected.txt", "saved\n");
         repo.write("selected.txt", "committed destination\n");
         repo.git(&["add", "selected.txt"]);
         repo.git(&["commit", "-qm", "destination"]);
-        let result = if pop {
-            pop_stash(repo.root(), &target)
-        } else {
-            apply_stash(repo.root(), &target)
-        }
-        .unwrap();
+        let result = action(repo.root(), &target).unwrap();
         assert_eq!(result.outcome, Outcome::Conflicts);
         assert_eq!(result.restore, Restore::Conflicts);
         assert_eq!(result.stash_state, State::Retained);
@@ -301,17 +243,12 @@ fn apply_and_pop_report_real_conflicts_and_keep_stash() {
 
 #[test]
 fn untracked_collision_is_partial_not_a_conflict_and_never_removes_stash() {
-    for pop in [false, true] {
+    for action in [apply_stash, pop_stash] {
         let repo = Repo::new();
         repo.write("selected.txt", "tracked saved\n");
         let target = repo.stash("new.txt", "saved untracked\n");
         repo.write("new.txt", "destination untracked\n");
-        let result = if pop {
-            pop_stash(repo.root(), &target)
-        } else {
-            apply_stash(repo.root(), &target)
-        }
-        .unwrap();
+        let result = action(repo.root(), &target).unwrap();
         assert_eq!(result.outcome, Outcome::Partial);
         assert_eq!(result.restore, Restore::Failed);
         assert_eq!(result.stash_state, State::Retained);
@@ -369,7 +306,7 @@ fn native_branch_starts_at_original_restores_index_and_removes_only_reviewed_ent
     repo.write("selected.txt", "staged\n");
     repo.git(&["add", "selected.txt"]);
     repo.write("new.txt", "native saved untracked\n");
-    let older = repo.stash("selected.txt", "worktree\n");
+    repo.stash("selected.txt", "worktree\n");
     let newer = repo.stash("other.txt", "newer\n");
     repo.git(&["commit", "--allow-empty", "-qm", "later HEAD"]);
     let result = branch_from_stash(repo.root(), &repo.target(1), "restore-native").unwrap();
@@ -381,10 +318,10 @@ fn native_branch_starts_at_original_restores_index_and_removes_only_reviewed_ent
     assert_eq!(repo.git(&["show", ":selected.txt"]), "staged");
     assert_eq!(repo.read("selected.txt"), "worktree\n");
     assert_eq!(repo.read("new.txt"), "native saved untracked\n");
-    assert_eq!(repo.target(0).expected_oid, newer.expected_oid);
-    assert!(!repo
-        .git(&["stash", "list", "--format=%H"])
-        .contains(&older.expected_oid));
+    assert_eq!(
+        repo.git(&["stash", "list", "--format=%gD %H"]),
+        format!("refs/{} {}", newer.selector, newer.expected_oid)
+    );
 }
 
 #[test]
@@ -441,10 +378,7 @@ fn custom_branch_preflight_rejects_unrelated_selected_index_or_worktree_changes(
             branch_from_stash(repo.root(), &target, "unsafe"),
             Err(StashError::Invalid(_))
         ));
-        assert!(!repo
-            .output(&["show-ref", "--verify", "refs/heads/unsafe"], None, None)
-            .status
-            .success());
+        repo.assert_ref_absent("refs/heads/unsafe");
         assert_eq!(repo.git(&["write-tree"]), index);
         assert_eq!(repo.read("selected.txt"), worktree);
         assert_eq!(repo.target(0).expected_oid, target.expected_oid);
@@ -486,14 +420,7 @@ fn invalid_existing_and_unsafe_switch_destinations_do_not_create_branch() {
         branch_from_stash(repo.root(), &target, "unsafe-switch"),
         Err(StashError::Invalid(_))
     ));
-    assert!(!repo
-        .output(
-            &["show-ref", "--verify", "refs/heads/unsafe-switch"],
-            None,
-            None
-        )
-        .status
-        .success());
+    repo.assert_ref_absent("refs/heads/unsafe-switch");
     assert_eq!(repo.read("other.txt"), "dirty destination\n");
 }
 
@@ -568,17 +495,8 @@ fn external_reflog_movement_after_branch_switch_never_drops_replacement() {
         &format!("git stash store -m externally-moved {}", older.expected_oid),
     );
     let result = branch_from_stash(repo.root(), &target, "moved").unwrap();
-    assert_eq!(result.outcome, Outcome::Partial);
-    assert_eq!(result.restore, Restore::Succeeded);
-    assert_eq!(
-        result.error,
-        Some(StashActionFailure::TargetChangedBeforeRemoval)
-    );
-    assert_eq!(result.stash_state, State::Retained);
+    repo.assert_restored_after_move(&result, &latest, &older);
     assert!(result.branch.unwrap().switched);
-    assert_eq!(repo.target(1).expected_oid, latest.expected_oid);
-    assert_eq!(repo.target(2).expected_oid, older.expected_oid);
-    assert_eq!(repo.read("selected.txt"), "older\n");
 }
 
 #[test]
@@ -637,10 +555,9 @@ fn custom_context_additions_deletions_and_literal_odd_paths_restore_at_original_
     let target = repo.custom(&[("selected.txt", None)], &[]);
     let result = branch_from_stash(repo.root(), &target, "deleted-context").unwrap();
     assert_eq!(result.outcome, Outcome::Success, "{result:?}");
-    assert!(!repo
-        .output(&["show", ":selected.txt"], None, None)
-        .status
-        .success());
+    assert!(repo
+        .git(&["ls-files", "--stage", "--", "selected.txt"])
+        .is_empty());
     assert!(!repo.0.path().join("selected.txt").exists());
 }
 
@@ -697,15 +614,7 @@ fn pop_rechecks_selector_after_external_reflog_movement_during_restore() {
         ),
     ]);
     let result = pop_stash(repo.root(), &target).unwrap();
-    assert_eq!(result.outcome, Outcome::Partial, "{result:?}");
-    assert_eq!(result.restore, Restore::Succeeded);
-    assert_eq!(
-        result.error,
-        Some(StashActionFailure::TargetChangedBeforeRemoval)
-    );
-    assert_eq!(repo.target(1).expected_oid, latest.expected_oid);
-    assert_eq!(repo.target(2).expected_oid, older.expected_oid);
-    assert_eq!(repo.read("selected.txt"), "older\n");
+    repo.assert_restored_after_move(&result, &latest, &older);
 }
 
 #[test]
@@ -753,12 +662,17 @@ fn context_seeding_failure_after_one_path_keeps_completed_context_and_foreign_ed
 fn worktree_claim_between_creation_and_switch_is_respected() {
     let repo = Repo::new();
     let other = tempfile::tempdir().unwrap();
-    let linked = other.path().join("linked");
-    let linked_git_path = linked.to_str().unwrap().replace('\\', "/");
+    let linked = other.path().join("fixture's linked worktree");
+    repo.git(&["config", "fixture.linkedWorktree", linked.to_str().unwrap()]);
     let target = repo.stash("selected.txt", "saved\n");
-    repo.hook("reference-transaction", &format!(
-        "if test \"$1\" = committed && test ! -f .git/claimed-once; then\n  touch .git/claimed-once\n  git worktree add --quiet '{}' claimed\nfi\nexit 0", linked_git_path
-    ));
+    repo.hook(
+        "reference-transaction",
+        r#"if test "$1" = committed && test ! -f .git/claimed-once; then
+  touch .git/claimed-once
+  git worktree add --quiet "$(git config --local --get fixture.linkedWorktree)" claimed
+fi
+exit 0"#,
+    );
     let result = branch_from_stash(repo.root(), &target, "claimed").unwrap();
     assert_eq!(result.outcome, Outcome::Partial, "{result:?}");
     assert_eq!(result.restore, Restore::NotAttempted);
@@ -823,10 +737,9 @@ fn custom_baseline_deletion_then_saved_untracked_replacement_restores_without_tr
     assert_eq!(result.outcome, Outcome::Success, "{result:?}");
     assert_eq!(result.stash_state, State::Removed);
     assert_eq!(repo.git(&["rev-parse", "HEAD"]), original);
-    assert!(!repo
-        .output(&["show", ":selected.txt"], None, None)
-        .status
-        .success());
+    assert!(repo
+        .git(&["ls-files", "--stage", "--", "selected.txt"])
+        .is_empty());
     assert_eq!(repo.read("selected.txt"), "saved untracked replacement\n");
     assert_eq!(
         repo.git(&["diff", "--cached", "--name-status"]),
@@ -853,13 +766,21 @@ fn custom_binary_context_is_seeded_and_restored_by_git_without_text_conversion()
 #[test]
 fn diff_display_configuration_cannot_corrupt_context_patch() {
     let repo = Repo::new();
-    let target = repo.inverse();
+    let original = "before\nA\nafter\n";
+    let baseline = "before\nB\nafter\n";
+    repo.write("selected.txt", original);
+    repo.git(&["add", "selected.txt"]);
+    repo.git(&["commit", "-qm", "add context around selected line"]);
+    let target = repo.custom(
+        &[("selected.txt", Some(("100644", baseline)))],
+        &[("selected.txt", Some(("100644", original)))],
+    );
     repo.git(&["config", "color.ui", "always"]);
     repo.git(&["config", "diff.context", "0"]);
     let result = branch_from_stash(repo.root(), &target, "display-config").unwrap();
     assert_eq!(result.outcome, Outcome::Success, "{result:?}");
-    assert_eq!(repo.git(&["show", ":selected.txt"]), "B");
-    assert_eq!(repo.read("selected.txt"), "A\n");
+    assert_eq!(repo.git(&["show", ":selected.txt"]), baseline.trim_end());
+    assert_eq!(repo.read("selected.txt"), original);
 }
 
 #[test]
@@ -934,20 +855,27 @@ fn symbolic_branch_refs_including_dangling_are_rejected_without_mutation() {
 
 #[test]
 fn concurrent_branch_ref_creation_is_preserved_including_dangling_symbolic_ref() {
-    for symbolic in [false, true] {
+    for source in [Some("HEAD"), Some("refs/stash"), None] {
         let repo = Repo::new();
         let target = repo.inverse();
         let head = repo.git(&["symbolic-ref", "HEAD"]);
+        let competing_oid = source.map(|name| repo.git(&["rev-parse", name]));
+        let create = match source {
+            Some(name) => format!("git update-ref refs/heads/requested {name}"),
+            None => "git symbolic-ref refs/heads/requested refs/heads/other-unborn".into(),
+        };
         // Clean filters run during context preflight, after branch validation.
         repo.write(".git/info/attributes", "selected.txt filter=create-ref\n");
-        repo.git(&["config", "filter.create-ref.clean", if symbolic {
-            "if test ! -f .git/ref-created; then touch .git/ref-created; git symbolic-ref refs/heads/requested refs/heads/other-unborn; fi; cat"
-        } else {
-            "if test ! -f .git/ref-created; then touch .git/ref-created; git update-ref refs/heads/requested HEAD; fi; cat"
-        }]);
+        repo.git(&[
+            "config",
+            "filter.create-ref.clean",
+            &format!(
+                "if test ! -f .git/ref-created; then touch .git/ref-created; {create}; fi; cat"
+            ),
+        ]);
         let result = branch_from_stash(repo.root(), &target, "requested").unwrap();
         assert!(repo.0.path().join(".git/ref-created").exists());
-        assert_eq!(result.outcome, Outcome::Partial, "{symbolic}: {result:?}");
+        assert_eq!(result.outcome, Outcome::Partial, "{source:?}: {result:?}");
         assert_eq!(result.error, Some(StashActionFailure::BranchCreationFailed));
         assert_eq!(result.restore, Restore::NotAttempted);
         assert_eq!(result.stash_state, State::Retained);
@@ -957,24 +885,14 @@ fn concurrent_branch_ref_creation_is_preserved_including_dangling_symbolic_ref()
             .path()
             .join(".git/refs/heads/requested.lock")
             .exists());
-        if symbolic {
+        if let Some(oid) = competing_oid {
+            assert_eq!(repo.git(&["rev-parse", "refs/heads/requested"]), oid);
+        } else {
             assert_eq!(
                 repo.git(&["symbolic-ref", "refs/heads/requested"]),
                 "refs/heads/other-unborn"
             );
-            assert!(!repo
-                .output(
-                    &["show-ref", "--verify", "refs/heads/other-unborn"],
-                    None,
-                    None
-                )
-                .status
-                .success());
-        } else {
-            assert_eq!(
-                repo.git(&["rev-parse", "requested"]),
-                repo.git(&["rev-parse", "HEAD"])
-            );
+            repo.assert_ref_absent("refs/heads/other-unborn");
         }
         assert_eq!(repo.git(&["symbolic-ref", "HEAD"]), head);
         assert_eq!(repo.read("selected.txt"), "A\n");
@@ -1043,14 +961,7 @@ fn advanced_head_context_preflight_still_rejects_staged_unstaged_and_mode_edits(
         assert_eq!(repo.git(&["rev-parse", "HEAD"]), head);
         assert_eq!(repo.git(&["write-tree"]), index);
         assert_eq!(repo.read("selected.txt"), contents);
-        assert!(!repo
-            .output(
-                &["show-ref", "--verify", "refs/heads/dirty-advanced"],
-                None,
-                None
-            )
-            .status
-            .success());
+        repo.assert_ref_absent("refs/heads/dirty-advanced");
         assert_eq!(repo.target(0).expected_oid, target.expected_oid);
     }
 }

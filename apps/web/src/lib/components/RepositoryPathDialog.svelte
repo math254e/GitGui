@@ -1,6 +1,6 @@
 <script lang="ts">
   import { FolderOpen, X } from "@lucide/svelte";
-  import { tick } from "svelte";
+  import { dismissModalOnBackdrop, syncModalDialog } from "./modal-dialog";
 
   type Props = {
     open: boolean;
@@ -33,25 +33,11 @@
   let pathInput = $state<HTMLInputElement | null>(null);
   let dialog: HTMLDialogElement;
 
-  $effect(() => {
-    if (open && dialog && !dialog.open) {
-      dialog.showModal();
-      void tick().then(() => pathInput?.focus());
-    } else if (!open && dialog?.open) {
-      dialog.close();
-    }
-  });
+  $effect(() => syncModalDialog(dialog, open, () => pathInput?.focus()));
 
   function cancel() {
     if (!loading || allowCancelWhileLoading) {
       onCancel();
-    }
-  }
-
-  function handleBackdropClick(event: MouseEvent) {
-    const bounds = dialog.getBoundingClientRect();
-    if (event.target === dialog && (event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom)) {
-      cancel();
     }
   }
 
@@ -65,7 +51,7 @@
   bind:this={dialog}
   class="m-auto w-[calc(100%_-_2rem)] max-w-xl overflow-hidden rounded-lg border border-[var(--app-theme-border)] bg-[var(--app-theme-surface-overlay)] p-0 text-[var(--app-theme-text)] shadow-[var(--app-theme-dialog-shadow)] backdrop:bg-[var(--app-theme-overlay)] backdrop:backdrop-blur-[1px]"
   aria-labelledby="repository-path-title"
-  onclick={handleBackdropClick}
+  onclick={(event) => dismissModalOnBackdrop(event, cancel)}
   oncancel={(event) => { event.preventDefault(); cancel(); }}
 >
   <header class="flex items-center justify-between border-b border-[var(--app-theme-border-subtle)] px-5 py-4">

@@ -1,32 +1,27 @@
 use super::*;
-use crate::git::command::{test_metrics, GitCommand};
+use crate::git::{
+    command::{test_metrics, GitCommand},
+    stash::STASH_ENCODING_HEADER,
+};
 use tempfile::TempDir;
 
-struct Repo(TempDir);
+mod stash_objects;
+
+const SUBJECT: &str = "On main: fast fixture";
+
+struct Repo {
+    dir: TempDir,
+}
+
 impl Repo {
     fn new(format: &str) -> Self {
-        let repo = Self(tempfile::tempdir().unwrap());
+        let repo = Self {
+            dir: tempfile::tempdir().unwrap(),
+        };
         repo.git(&["init", "-q", &format!("--object-format={format}")]);
         repo
     }
-    fn root(&self) -> &str {
-        self.0.path().to_str().unwrap()
-    }
-    fn git(&self, args: &[&str]) -> String {
-        GitCommand::run(args, Some(self.0.path()))
-            .unwrap()
-            .trim()
-            .into()
-    }
-    fn input(&self, args: &[&str], bytes: &[u8]) -> String {
-        GitCommand::run_with_stdin(args, Some(self.0.path()), bytes)
-            .unwrap()
-            .trim()
-            .into()
-    }
-    fn blob(&self, bytes: &[u8]) -> String {
-        self.input(&["hash-object", "-w", "--stdin"], bytes)
-    }
+
     fn tree(&self, entries: &[(&str, &str, &str)]) -> String {
         let records = entries
             .iter()
@@ -39,45 +34,26 @@ impl Repo {
             .collect::<String>();
         self.input(&["mktree", "-z", "--missing"], records.as_bytes())
     }
-    fn commit(&self, tree: &str, parents: &[&str], encoding: bool) -> String {
-        let mut raw = format!("tree {tree}\n");
-        for parent in parents {
-            raw.push_str(&format!("parent {parent}\n"));
-        }
-        raw.push_str("author Test <test@example.invalid> 1234567890 +0000\ncommitter Test <test@example.invalid> 1234567890 +0000\n");
-        if encoding {
-            raw.push_str(super::super::stash::STASH_ENCODING_HEADER);
-            raw.push('\n');
-        }
-        raw.push_str("\nsaved\n");
-        self.input(
-            &["hash-object", "-w", "-t", "commit", "--stdin"],
-            raw.as_bytes(),
-        )
-    }
-    fn store(&self, oid: &str) -> StashTarget {
-        self.git(&[
-            "update-ref",
-            "--create-reflog",
-            "-m",
-            "On main: fast fixture",
-            "refs/stash",
-            oid,
-        ]);
-        StashTarget {
-            selector: "stash@{0}".into(),
-            expected_oid: oid.into(),
-        }
-    }
+
     fn native(&self, before: &str, after: &str, untracked: Option<&str>) -> String {
-        let h = self.commit(before, &[], false);
-        let i = self.commit(before, &[&h], false);
+        let h = self.commit(before, &[], None, "saved");
+        let i = self.commit(before, &[&h], None, "saved");
         let mut parents = vec![h.as_str(), i.as_str()];
-        let u = untracked.map(|tree| self.commit(tree, &[], false));
+        let u = untracked.map(|tree| self.commit(tree, &[], None, "saved"));
         if let Some(u) = &u {
             parents.push(u);
         }
-        self.commit(after, &parents, false)
+        self.commit(after, &parents, None, "saved")
+    }
+
+    fn inverse(&self) -> (String, String, String, String) {
+        let a_tree = self.tree(&[("file", "100644", &self.blob(b"A\n"))]);
+        let b_tree = self.tree(&[("file", "100644", &self.blob(b"B\n"))]);
+        let h = self.commit(&a_tree, &[], None, "saved");
+        let p = self.commit(&b_tree, &[&h], None, "saved");
+        let i = self.commit(&b_tree, &[&p], None, "saved");
+        let w = self.commit(&a_tree, &[&p, &i], Some(STASH_ENCODING_HEADER), "saved");
+        (a_tree, b_tree, h, w)
     }
 }
 
@@ -105,7 +81,7 @@ fn native_raw_records_preserve_rename_deletion_type_binary_untracked_and_metadat
     ]);
     let u = repo.tree(&[("new\tline\n.txt", "100644", &after)]);
     let oid = repo.native(&base, &saved, Some(&u));
-    let target = repo.store(&oid);
+    let target = repo.store(&oid, SUBJECT);
     test_metrics::take();
     let plan = StashReadPlan::load_oid(repo.root(), &oid).unwrap();
     assert_eq!(test_metrics::take().0, 4);
@@ -163,15 +139,8 @@ fn native_raw_records_preserve_rename_deletion_type_binary_untracked_and_metadat
 #[test]
 fn custom_inverse_uses_synthetic_baseline_and_original_head_for_metadata() {
     let repo = Repo::new("sha256");
-    let a = repo.blob(b"A\n");
-    let b = repo.blob(b"B\n");
-    let a_tree = repo.tree(&[("file", "100644", &a)]);
-    let b_tree = repo.tree(&[("file", "100644", &b)]);
-    let h = repo.commit(&a_tree, &[], false);
-    let p = repo.commit(&b_tree, &[&h], false);
-    let i = repo.commit(&b_tree, &[&p], false);
-    let w = repo.commit(&a_tree, &[&p, &i], true);
-    let target = repo.store(&w);
+    let (_, _, h, w) = repo.inverse();
+    let target = repo.store(&w, SUBJECT);
     test_metrics::take();
     let plan = StashReadPlan::load_oid(repo.root(), &w).unwrap();
     assert_eq!(test_metrics::take().0, 4);
@@ -203,14 +172,7 @@ fn foreground_cost_is_independent_of_unchanged_files_and_blobs_are_not_audited()
         let saved = repo.tree(&entries);
         let oid = repo.native(&base, &saved, None);
         if count > 0 {
-            std::fs::remove_file(
-                repo.0
-                    .path()
-                    .join(".git/objects")
-                    .join(&unchanged[..2])
-                    .join(&unchanged[2..]),
-            )
-            .unwrap();
+            std::fs::remove_file(repo.loose_object_path(&unchanged)).unwrap();
         }
         test_metrics::take();
         let plan = StashReadPlan::load_oid(repo.root(), &oid).unwrap();
@@ -239,9 +201,14 @@ fn malformed_records_and_literal_noncommit_stashes_are_rejected() {
     }
     let repo = Repo::new("sha1");
     let tree = repo.tree(&[]);
-    let commit = repo.commit(&tree, &[], false);
+    let commit = repo.commit(&tree, &[], None, "saved");
     assert!(StashReadPlan::load_oid(repo.root(), &commit).is_err());
-    let tag = repo.input(&["hash-object", "-w", "-t", "tag", "--stdin"], format!("object {commit}\ntype commit\ntag saved\ntagger Test <test@example.invalid> 1234567890 +0000\n\ntag\n").as_bytes());
+    let valid = repo.native(&tree, &tree, None);
+    StashReadPlan::load_oid(repo.root(), &valid).unwrap();
+    let tag = repo.input(
+        &["hash-object", "-w", "-t", "tag", "--stdin"],
+        format!("object {valid}\ntype commit\ntag saved\ntagger Test <test@example.invalid> 1234567890 +0000\n\ntag\n").as_bytes(),
+    );
     assert!(StashReadPlan::load_oid(repo.root(), &tag).is_err());
 }
 
@@ -263,28 +230,14 @@ fn saved_gitlinks_do_not_read_external_commit_objects() {
 fn display_metadata_batches_native_and_custom_entries_without_reading_saved_trees() {
     let repo = Repo::new("sha1");
     assert!(list_stashes_for_display(repo.root()).unwrap().is_empty());
-    let a = repo.blob(b"A\n");
-    let b = repo.blob(b"B\n");
-    let a_tree = repo.tree(&[("file", "100644", &a)]);
-    let b_tree = repo.tree(&[("file", "100644", &b)]);
+    let (a_tree, b_tree, h, custom) = repo.inverse();
     let native = repo.native(&a_tree, &b_tree, None);
-    repo.store(&native);
-    let h = repo.commit(&a_tree, &[], false);
-    let p = repo.commit(&b_tree, &[&h], false);
-    let i = repo.commit(&b_tree, &[&p], false);
-    let custom = repo.commit(&a_tree, &[&p, &i], true);
-    repo.store(&custom);
-    let invalid = repo.commit(&a_tree, &[&h], false);
-    repo.store(&invalid);
+    repo.store(&native, SUBJECT);
+    repo.store(&custom, SUBJECT);
+    let invalid = repo.commit(&a_tree, &[&h], None, "saved");
+    repo.store(&invalid, SUBJECT);
     // Missing saved trees are deliberately left to background verification.
-    std::fs::remove_file(
-        repo.0
-            .path()
-            .join(".git/objects")
-            .join(&a_tree[..2])
-            .join(&a_tree[2..]),
-    )
-    .unwrap();
+    std::fs::remove_file(repo.loose_object_path(&a_tree)).unwrap();
     test_metrics::take();
     let entries = list_stashes_for_display(repo.root()).unwrap();
     assert_eq!(test_metrics::take().0, 4);
@@ -302,11 +255,18 @@ fn stale_reindexed_metadata_is_rejected_and_display_omits_wrong_parent_types() {
     let blob = repo.blob(b"content\n");
     let tree = repo.tree(&[("file", "100644", &blob)]);
     let oid = repo.native(&tree, &tree, None);
-    let target = repo.store(&oid);
+    let target = repo.store(&oid, SUBJECT);
     let plan = StashReadPlan::load_oid(repo.root(), &oid).unwrap();
-    let h = repo.commit(&tree, &[], false);
-    let bad = repo.commit(&tree, &[&h, &blob], false);
-    repo.store(&bad);
+    let h = repo.git(&["rev-parse", &format!("{oid}^1")]);
+    // Keep the valid index commit bytes intact, including the final newline.
+    let index = GitCommand::run(
+        &["cat-file", "commit", &format!("{oid}^2")],
+        Some(repo.dir.path()),
+    )
+    .unwrap();
+    let wrong_type = repo.blob(index.as_bytes());
+    let bad = repo.commit(&tree, &[&h, &wrong_type], None, "saved");
+    repo.store(&bad, SUBJECT);
     assert!(matches!(
         plan.info(repo.root(), &target),
         Err(StashError::TargetChanged)
@@ -314,6 +274,7 @@ fn stale_reindexed_metadata_is_rejected_and_display_omits_wrong_parent_types() {
     assert!(StashReadPlan::load_oid(repo.root(), &bad).is_err());
     let listed = list_stashes_for_display(repo.root()).unwrap();
     assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0.hash, oid);
     assert_eq!(listed[0].0.selector, "stash@{1}");
 }
 
@@ -322,22 +283,22 @@ fn display_isolates_oversized_commit_and_wrong_type_parent_from_healthy_entries(
     let repo = Repo::new("sha1");
     let blob = repo.blob(b"content\n");
     let tree = repo.tree(&[("file", "100644", &blob)]);
-    let h = repo.commit(&tree, &[], false);
-    let i = repo.commit(&tree, &[&h], false);
+    let h = repo.commit(&tree, &[], None, "saved");
+    let i = repo.commit(&tree, &[&h], None, "saved");
     repo.git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
     repo.git(&["update-ref", "refs/heads/main", &h]);
     let healthy = repo.native(&tree, &tree, None);
-    repo.store(&healthy);
+    repo.store(&healthy, SUBJECT);
     let mut oversized = format!("tree {tree}\nparent {h}\nparent {i}\nauthor Test <test@example.invalid> 1234567890 +0000\ncommitter Test <test@example.invalid> 1234567890 +0000\n\n").into_bytes();
     oversized.resize(4 * COMMIT_LIMIT, b'x');
     let oversized = repo.input(
         &["hash-object", "-w", "-t", "commit", "--stdin"],
         &oversized,
     );
-    repo.store(&oversized);
+    repo.store(&oversized, SUBJECT);
     let wrong_type = repo.blob(&vec![b'x'; 2 * COMMIT_LIMIT]);
-    let wrong_parent = repo.commit(&tree, &[&h, &wrong_type], false);
-    repo.store(&wrong_parent);
+    let wrong_parent = repo.commit(&tree, &[&h, &wrong_type], None, "saved");
+    repo.store(&wrong_parent, SUBJECT);
     let listed = list_stashes_for_display(repo.root()).unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].0.hash, healthy);

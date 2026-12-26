@@ -36,18 +36,18 @@
   }
 </script>
 
-{#if environments.length}
-  <section class:pb-2={sectionOpen} class="flex shrink-0 flex-col border-b border-[var(--app-theme-sidebar-border-subtle)]" aria-label="Repository environments">
-    <button type="button" aria-expanded={sectionOpen} onclick={() => { sectionOpen = !sectionOpen; }}
-      class="sidebar-section-toggle group">
-      <FileTreeChevron expanded={sectionOpen} /><span>Locations</span>{" "}<span class="sidebar-section-count">{environments.length}</span>
-    </button>
-    {#if sectionOpen}
+<section class:pb-2={sectionOpen} class="flex shrink-0 flex-col border-b border-[var(--app-theme-sidebar-border-subtle)]" aria-label="Repository environments">
+  <button type="button" aria-expanded={sectionOpen} onclick={() => { sectionOpen = !sectionOpen; }}
+    class="sidebar-section-toggle group">
+    <FileTreeChevron expanded={sectionOpen} /><span>Locations</span>{" "}<span class="sidebar-section-count">{environments.length}</span>
+  </button>
+  {#if sectionOpen}
     {#each environments as environment (environment.environmentId)}
       {#if environment.locations.length === 1}
         {@const location = environment.locations[0]}
+        {@const status = environment.status === "connected" ? "" : connectionStatusLabel(environment.status)}
         <button type="button" title={displayHostPath(location.path)} aria-current={location.current ? "true" : undefined}
-          aria-label={`${environment.local ? "Local" : environment.label}, ${displayHostPath(location.path)}${location.missing ? ", missing" : ""}${environment.status !== "connected" ? `, ${environment.status}` : ""}`}
+          aria-label={`${environment.local ? "Local" : environment.label}, ${displayHostPath(location.path)}${location.missing ? ", missing" : ""}${status ? `, ${status}` : ""}`}
           class={`rounded-sm flex min-h-8 w-full min-w-0 items-center gap-2 px-2 text-left text-sm focus-visible:outline-2 focus-visible:outline-[var(--app-theme-focus)] ${location.current ? "bg-[var(--app-theme-sidebar-row-active)] text-[var(--app-theme-accent-surface-foreground)]" : "text-[var(--app-theme-sidebar-foreground)] hover:bg-[var(--app-theme-sidebar-row-hover)]"}`}
           onclick={() => onSwitch(location.target, { tabId: sourceTabId, target: { ...current } })} oncontextmenu={(event) => contextMenu(event, location)} onkeydown={(event) => keyboardMenu(event, location)}>
           {#if environment.local}<Monitor aria-hidden="true" size={14} class="shrink-0 text-[var(--app-theme-sidebar-muted-foreground)]" />{:else}<Server aria-hidden="true" size={14} class="shrink-0 text-[var(--app-theme-sidebar-muted-foreground)]" />{/if}
@@ -58,10 +58,10 @@
               <span class="block truncate text-[13px] font-medium">{environment.label}</span>
               <span class="block truncate font-mono text-[11px] text-[var(--app-theme-sidebar-muted-foreground)]">{displayHostPath(location.path)}</span>
             {/if}
-            {#if location.missing || environment.status !== "connected"}
+            {#if location.missing || status}
               <span class="flex flex-wrap gap-x-2 text-[11px] leading-4">
                 {#if location.missing}<span class="text-[var(--app-theme-error-foreground)]">Missing</span>{/if}
-                {#if environment.status !== "connected"}<span class="text-[var(--app-theme-warning-foreground)]">{connectionStatusLabel(environment.status)}</span>{/if}
+                {#if status}<span class="text-[var(--app-theme-warning-foreground)]">{status}</span>{/if}
               </span>
             {/if}
           </span>
@@ -88,6 +88,5 @@
           </div>
       {/if}
     {/each}
-    {/if}
-  </section>
-{/if}
+  {/if}
+</section>

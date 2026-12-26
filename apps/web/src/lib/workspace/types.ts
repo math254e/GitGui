@@ -1,5 +1,12 @@
-import type { CommitFile, CommitInfo, CommitRef, RepositorySnapshot, StashInfo } from "$lib/types/repository";
-import type { GitStashTarget } from "@gitgui/contracts";
+import type {
+  CommitFile,
+  CommitInfo,
+  GitIntegrationAction,
+  GitStashBefore,
+  GitStashTarget,
+  RepositorySnapshot,
+  StashInfo,
+} from "@gitgui/contracts";
 import type { WorkingTreeDiffSource } from "$lib/components/WorkingTreePanel.svelte";
 import type { GitGuiClient } from "@gitgui/client-runtime";
 import type { ClientWorkspace } from "$lib/client-runtime";
@@ -35,7 +42,6 @@ export type WorkspaceRepo = {
   selectedChangeSource: WorkingTreeDiffSource | null;
 };
 
-/** A repository the server catalog offers but that is not open in a tab. */
 export type RepositoryListItem = {
   repositoryId: string;
   root: string;
@@ -45,20 +51,18 @@ export type RepositoryListItem = {
 
 /** A graph the server produced for a reduced set of refs. */
 export type FilteredGraphView = {
-  repositoryId: string;
   key: string;
-  refs: CommitRef[];
   commits: RepositorySnapshot["commits"];
   graph: RepositorySnapshot["graph"];
   sourceGraph: RepositorySnapshot["graph"];
 };
 
 export type GitActionKind =
+  | "resolveConflict"
   | "stage"
   | "unstage"
   | "commit"
   | "amend"
-  | "discard"
   | "fetch"
   | "pull"
   | "push"
@@ -72,17 +76,18 @@ export type GitActionKind =
   | "replaceFetchedTags"
   | "renameBranch"
   | "deleteBranch"
+  | "restoreBranch"
   | "removeWorktree"
-  | "stash"
-  | "stashPop";
+  | "stash";
 
 export type GitActionRequest = {
   kind: GitActionKind;
   label: string;
-  action: (repositoryId: string, client: GitGuiClient) => Promise<unknown>;
+  /** A change of checkout leaves the stash saved. Integration and pull restore it. */
+  protect?: { operation: "switch" | GitIntegrationAction | "pull"; target: string };
+  action: (repositoryId: string, client: GitGuiClient, stashBefore?: GitStashBefore) => Promise<unknown>;
   affectedPaths?: string[];
   successMessage?: string;
-  notifySuccess?: boolean;
   onApplied?: (result?: unknown) => void | Promise<void>;
   /** Present a custom result after refresh completes and pending status clears. */
   onSucceeded?: (result: unknown) => void;

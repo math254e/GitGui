@@ -4,27 +4,36 @@ const layoutStorageKey = "gitgui.workspaceLayout.v1";
 const branchGraphVisibilityStoragePrefix = "gitgui.branchGraphVisibility.v1";
 
 export function readLayoutPreferences(): LayoutStorage {
-  const stored = localStorage.getItem(layoutStorageKey);
-  if (!stored) return {};
-
   try {
-    const parsed = JSON.parse(stored) as LayoutStorage;
-    return typeof parsed === "object" && parsed !== null ? parsed : {};
+    const stored = localStorage.getItem(layoutStorageKey);
+    if (!stored) return {};
+    try {
+      const parsed = JSON.parse(stored) as LayoutStorage;
+      return typeof parsed === "object" && parsed !== null ? parsed : {};
+    } catch {
+      localStorage.removeItem(layoutStorageKey);
+      return {};
+    }
   } catch {
-    localStorage.removeItem(layoutStorageKey);
+    // Both reading the preference and removing a corrupt value can be denied.
     return {};
   }
 }
 
 export function persistLayoutPreferences(value: LayoutStorage): void {
-  localStorage.setItem(layoutStorageKey, JSON.stringify(value));
+  try {
+    localStorage.setItem(layoutStorageKey, JSON.stringify(value));
+  } catch {
+    // Resizing still works when the browser cannot save the layout.
+  }
 }
 
 function branchVisibilityStorageKey(key: string): string {
   return `${branchGraphVisibilityStoragePrefix}:${encodeURIComponent(key)}`;
 }
 
-export function readHiddenGraphRefKeys(key: string): Set<string> {
+export function readHiddenGraphRefKeys(key: string | null): Set<string> {
+  if (!key) return new Set();
   try {
     const stored = localStorage.getItem(branchVisibilityStorageKey(key));
     if (!stored) {

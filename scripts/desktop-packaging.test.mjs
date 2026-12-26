@@ -121,7 +121,20 @@ test("accepts real electron-builder external and embedded blockmaps and combined
   await fixture(directory);
   assert.deepEqual(await validate(directory), [win, `${win}.blockmap`, "latest.yml"]);
   await fixture(directory, "linux");
-  assert.equal((await validate(directory, "all")).length, 5);
+  assert.deepEqual(await validate(directory, "all"), [win, `${win}.blockmap`, "latest.yml", linux, "latest-linux.yml"]);
+}));
+
+test("the combined publication directory rejects all extra files, including builder output", () => temporary(async (directory) => {
+  await fixture(directory);
+  await writeFile(join(directory, "builder-debug.yml"), "debug");
+  await validate(directory);
+  await fixture(directory, "linux");
+  for (const name of ["builder-debug.yml", "builder-effective-config.yaml", "unlisted.txt"]) {
+    const path = join(directory, name);
+    await writeFile(path, "unpublished");
+    await assert.rejects(validate(directory, "all"), /Unexpected release asset/);
+    await rm(path);
+  }
 }));
 
 test("rejects metadata version, size, digest, remote URL, and traversal mismatches", () => temporary(async (directory) => {

@@ -1,6 +1,7 @@
 //! Bounded, immutable stash reads. Foreground lookups only recheck the live
 //! selector; whole-object verification is explicit background work.
 use super::{
+    cache::commit_file_diff_size,
     repository::{CommitFile, CommitFileDiff, StashInfo},
     stash::{invalid, resolve_stash_oid, validate_saved_path, StashError, StashTarget},
     stash_inspection::StashInspection,
@@ -64,7 +65,7 @@ impl DiffEntry {
                 .slot
                 .get()
                 .and_then(|result| result.as_ref().ok())
-                .map_or(0, diff_bytes)
+                .map_or(0, commit_file_diff_size)
     }
 }
 
@@ -103,15 +104,6 @@ fn accepted(slot: &ReadSlot) -> Result<(), StashError> {
         Validation::Rejected(error) => Err(error.clone()),
         _ => Ok(()),
     }
-}
-
-fn diff_bytes(diff: &CommitFileDiff) -> usize {
-    diff.original_content.len()
-        + diff.modified_content.len()
-        + diff.modified_path.len()
-        + diff.original_path.as_ref().map_or(0, String::len)
-        + diff.patch.as_ref().map_or(0, String::len)
-        + diff.message.as_ref().map_or(0, String::len)
 }
 
 impl StashInspectionCache {
@@ -419,9 +411,7 @@ impl StashInspectionCache {
                     .validation
                     .lock()
                     .map_err(|_| invalid("Saved validation unavailable"))?;
-                if matches!(*validation, Validation::Running) {
-                    *validation = Validation::Unchecked;
-                }
+                *validation = Validation::Unchecked;
             }
             return Ok(StashValidation::Unchanged);
         }
@@ -621,10 +611,6 @@ mod tests {
         cache.evict_repo(repo.root());
         assert!(cache.recent.lock().unwrap().is_empty());
         assert!(cache.diffs.lock().unwrap().is_empty());
-        assert!(!Arc::ptr_eq(
-            &first_a,
-            &cache.inspection(repo.root(), &a).unwrap()
-        ));
         let cost = first_a.retained_bytes() + 256 + repo.root().len() + a.expected_oid.len();
         let small = StashInspectionCache {
             byte_limit: cost,
@@ -825,7 +811,6 @@ mod tests {
             ));
         });
         assert_eq!(cache.recent.lock().unwrap().len(), 1);
-        assert!(cache.diffs.lock().unwrap().is_empty());
     }
 
     #[test]

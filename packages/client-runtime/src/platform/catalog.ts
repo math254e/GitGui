@@ -5,7 +5,7 @@
  * platform layer. GitGui keeps the same service split, but the record shape
  * is GitGui's own, and the desktop shell persists the record verbatim.
  */
-import { EnvironmentId } from "@gitgui/contracts/environment";
+import type { EnvironmentId } from "@gitgui/contracts/environment";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -14,7 +14,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import type { ConnectionCredential, ConnectionProfile, ConnectionRegistration } from "../connection/catalog.ts";
 import { ConnectionBlockedError } from "../connection/model.ts";
-import type { ConnectionTarget, PersistedConnectionTarget } from "../connection/model.ts";
+import type { PersistedConnectionTarget } from "../connection/model.ts";
 import { ConnectionCredentialStore } from "../connection/credentialStore.ts";
 import { ConnectionProfileStore } from "../connection/profileStore.ts";
 import {
@@ -53,48 +53,64 @@ export const parseCatalog = (value: unknown): Catalog => {
   return decoded._tag === "Some" ? decoded.value : emptyCatalog;
 };
 
-type PersistenceOperation =
-  | "list-targets"
-  | "list-disabled-targets"
-  | "register-connection"
-  | "set-connection-routes"
-  | "remove-connection"
-  | "set-connection-enabled"
-  | "clear-environment";
+type PersistenceOperation = ConnectionPersistenceError["operation"];
 
-const failure = (operation: PersistenceOperation, cause: unknown) =>
+// A parser or IPC rejection can include fragments of a credential or catalog.
+// Only retain ordinary storage diagnostics, never the rejected value or cause.
+const storageMessage = (cause: unknown, credential?: ConnectionCredential): string => {
+  if (cause instanceof Error) {
+    if (cause.name === "QuotaExceededError") return "Connection storage is full.";
+    if (!(cause instanceof SyntaxError) && /^[a-z][a-z .;-]{0,255}$/i.test(cause.message) &&
+        !(credential?.token && cause.message.includes(credential.token)) &&
+        !/\b(?:authorization|bearer|password|secret|token)\b/i.test(cause.message)) {
+      return cause.message;
+    }
+  }
+  return "Could not access connection storage.";
+};
+
+const failure = (operation: PersistenceOperation, credential?: ConnectionCredential) => (cause: unknown) =>
   new ConnectionPersistenceError({
     operation,
-    message: cause instanceof Error ? cause.message : String(cause),
+    message: storageMessage(cause, credential),
   });
 
 /** The credential and profile stores report a blocked connection, like T3 Code. */
-const blocked = (cause: unknown) =>
+const blocked = (cause: unknown, credential?: ConnectionCredential) =>
   new ConnectionBlockedError({
     reason: "configuration",
-    detail: cause instanceof Error ? cause.message : String(cause),
+    detail: storageMessage(cause, credential),
   });
 
 // All catalog writers share a lock: separate environment leases can update
 // the same document concurrently, including profiles learned by a supervisor.
 const catalogLocks = new WeakMap<EnvironmentCatalogBackend, Semaphore.Semaphore>();
-const updateCatalog = (
+const writeTransaction = <E>(
   backend: EnvironmentCatalogBackend,
-  update: (catalog: Catalog) => Catalog,
-  persist: (catalog: Catalog) => Promise<void> = (catalog) => backend.write(catalog),
+  persist: () => Promise<void>,
+  onError: (cause: unknown) => E,
 ) => {
   let lock = catalogLocks.get(backend);
   if (lock === undefined) {
     lock = Semaphore.makeUnsafe(1);
     catalogLocks.set(backend, lock);
   }
-  return lock.withPermit(Effect.tryPromise(() => backend.read()).pipe(
-    Effect.flatMap((catalog) => Effect.tryPromise(() => persist(update(catalog)))),
-  ));
+  // Waiting for a permit is interruptible. Once started, backend promises
+  // cannot be cancelled, so hold the permit through commit or rollback.
+  return lock.withPermit(Effect.uninterruptible(Effect.tryPromise({ try: persist, catch: onError })));
 };
 
+const updateCatalog = <E>(
+  backend: EnvironmentCatalogBackend,
+  onError: (cause: unknown) => E,
+  update: (catalog: Catalog) => Catalog,
+  persist: (catalog: Catalog) => Promise<void> = (catalog) => backend.write(catalog),
+) => writeTransaction(backend, async () => persist(update(await backend.read())), onError);
+
 const storedProfiles = (environment: PersistedEnvironmentRecord): ReadonlyArray<ConnectionProfile> =>
-  environment.profiles ?? [environment.registration.profile];
+  environment.profiles === undefined || (!environment.routes.length && !environment.profiles.length)
+    ? [environment.registration.profile]
+    : environment.profiles;
 
 const retainProfiles = (profiles: ReadonlyArray<ConnectionProfile>, routes: ReadonlyArray<PersistedConnectionTarget>) =>
   profiles.filter((profile) => routes.some((route) =>
@@ -102,41 +118,42 @@ const retainProfiles = (profiles: ReadonlyArray<ConnectionProfile>, routes: Read
 
 export const makeTargetStore = (backend: EnvironmentCatalogBackend) =>
   Effect.gen(function* () {
-    const read = Effect.tryPromise({
+    const read = (operation: PersistenceOperation) => Effect.tryPromise({
       try: () => backend.read(),
-      catch: (cause) => failure("list-targets", cause),
+      catch: failure(operation),
     });
-    const list = read.pipe(
+    const list = read("list-targets").pipe(
       Effect.map((catalog) =>
         catalog.environments.flatMap((environment) =>
           // Early records may have an empty route list but a saved registration.
           // Its presence must still block removal recovery and hydrate the entry.
-          (environment.routes.length ? environment.routes : [environment.registration.target])
-            .map((route) => route as ConnectionTarget),
+          environment.routes.length ? environment.routes : [environment.registration.target],
         ),
       ),
     );
-    const listDisabled = read.pipe(
+    const listDisabled = read("list-disabled-targets").pipe(
       Effect.map((catalog) =>
         catalog.environments
           .filter((environment) => !environment.enabled)
-          .map((environment) => environment.environmentId as EnvironmentId),
+          .map((environment) => environment.environmentId),
       ),
     );
-    return ConnectionTargetStore.of({ list, listDisabled });
+    const listCredentialSources = read("list-targets").pipe(
+      Effect.map((catalog) => new Map(catalog.environments.map((environment) =>
+        [environment.environmentId, environment.registration.target.connectionId],
+      ))),
+    );
+    return ConnectionTargetStore.of({ list, listDisabled, listCredentialSources });
   });
 
 export const makeRegistrationStore = (backend: EnvironmentCatalogBackend) =>
   Effect.gen(function* () {
-    const write = (update: (catalog: Catalog) => Catalog) =>
-      updateCatalog(backend, update).pipe(Effect.mapError((cause) => failure("register-connection", cause)));
-
     const register = (
       registration: ConnectionRegistration,
       routes: ReadonlyArray<PersistedConnectionTarget>,
       options?: { readonly enabled: boolean },
     ) =>
-      updateCatalog(backend, (catalog) => {
+      updateCatalog(backend, failure("register-connection", registration.credential), (catalog) => {
         const environmentId = registration.target.environmentId;
         const previous = catalog.environments.find((environment) => environment.environmentId === environmentId);
         const profiles = (previous === undefined ? [] : storedProfiles(previous))
@@ -176,13 +193,13 @@ export const makeRegistrationStore = (backend: EnvironmentCatalogBackend) =>
           else await backend.writeCredential(environmentId, previous);
           throw error;
         }
-      }).pipe(Effect.mapError((cause) => failure("register-connection", cause)));
+      });
 
     const setRoutes = (
       environmentId: EnvironmentId,
       routes: ReadonlyArray<PersistedConnectionTarget>,
     ) =>
-      write((catalog) => ({
+      updateCatalog(backend, failure("set-connection-routes"), (catalog) => ({
         ...catalog,
         environments: catalog.environments.map((environment) =>
           environment.environmentId === environmentId
@@ -192,7 +209,7 @@ export const makeRegistrationStore = (backend: EnvironmentCatalogBackend) =>
       }));
 
     const remove = (environmentId: EnvironmentId) =>
-      updateCatalog(backend, (catalog) => {
+      updateCatalog(backend, failure("remove-connection"), (catalog) => {
         const { selectedEnvironmentId, ...rest } = catalog;
         return {
           ...rest,
@@ -207,10 +224,10 @@ export const makeRegistrationStore = (backend: EnvironmentCatalogBackend) =>
         // be installed between them and then deleted by the old removal.
         await backend.write(catalog);
         await backend.removeCredential(environmentId);
-      }).pipe(Effect.mapError((cause) => failure("remove-connection", cause)));
+      });
 
     const setEnabled = (environmentId: EnvironmentId, enabled: boolean) =>
-      write((catalog) => ({
+      updateCatalog(backend, failure("set-connection-enabled"), (catalog) => ({
         ...catalog,
         environments: catalog.environments.map((environment) =>
           environment.environmentId === environmentId ? { ...environment, enabled } : environment,
@@ -228,15 +245,9 @@ export const makeCredentialStore = (backend: EnvironmentCatalogBackend) =>
         catch: blocked,
       }).pipe(Effect.map((credential) => (credential === undefined ? Option.none() : Option.some(credential))));
     const put = (environmentId: string, credential: ConnectionCredential) =>
-      Effect.tryPromise({
-        try: () => backend.writeCredential(environmentId, credential),
-        catch: blocked,
-      });
+      writeTransaction(backend, () => backend.writeCredential(environmentId, credential), (cause) => blocked(cause, credential));
     const remove = (environmentId: string) =>
-      Effect.tryPromise({
-        try: () => backend.removeCredential(environmentId),
-        catch: blocked,
-      });
+      writeTransaction(backend, () => backend.removeCredential(environmentId), blocked);
     return ConnectionCredentialStore.of({ get, put, remove });
   });
 
@@ -248,7 +259,7 @@ export const makeProfileStore = (backend: EnvironmentCatalogBackend) =>
         Effect.map((catalog) => Option.fromUndefinedOr(catalog.environments
           .flatMap(storedProfiles).find((profile) => profile.connectionId === connectionId))),
       );
-    const put = (profile: ConnectionProfile) => updateCatalog(backend, (catalog) => ({
+    const put = (profile: ConnectionProfile) => updateCatalog(backend, blocked, (catalog) => ({
       ...catalog,
       environments: catalog.environments.map((environment) => environment.environmentId === profile.environmentId
         ? { ...environment, profiles: [
@@ -256,14 +267,14 @@ export const makeProfileStore = (backend: EnvironmentCatalogBackend) =>
             profile,
           ] }
         : environment),
-    })).pipe(Effect.mapError(blocked));
-    const remove = (connectionId: string) => updateCatalog(backend, (catalog) => ({
+    }));
+    const remove = (connectionId: string) => updateCatalog(backend, blocked, (catalog) => ({
       ...catalog,
       environments: catalog.environments.map((environment) => ({
         ...environment,
         profiles: storedProfiles(environment).filter((profile) => profile.connectionId !== connectionId),
       })),
-    })).pipe(Effect.mapError(blocked));
+    }));
     return ConnectionProfileStore.of({ get, put, remove });
   });
 

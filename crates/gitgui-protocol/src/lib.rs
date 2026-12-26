@@ -95,6 +95,8 @@ pub const METHOD_GIT_STAGE: &str = "git.stage";
 pub const METHOD_GIT_UNSTAGE: &str = "git.unstage";
 /// Canonical method for creating a commit from staged changes.
 pub const METHOD_GIT_COMMIT: &str = "git.commit";
+pub const METHOD_GIT_CONFLICT_REVIEW: &str = "git.conflict.review";
+pub const METHOD_GIT_CONFLICT_RESOLVE: &str = "git.conflict.resolve";
 pub const METHOD_GIT_HUNK_PREVIEW: &str = "git.hunk_preview";
 pub const METHOD_GIT_APPLY_HUNKS: &str = "git.apply_hunks";
 pub const METHOD_GIT_DISCARD_PREVIEW: &str = "git.discard_preview";
@@ -113,6 +115,10 @@ pub const METHOD_GIT_INTEGRATION_INSPECT: &str = "git.integration.inspect";
 pub const METHOD_GIT_INTEGRATION_REVIEW: &str = "git.integration.review";
 pub const METHOD_GIT_INTEGRATION_START: &str = "git.integration.start";
 pub const METHOD_GIT_INTEGRATION_RECOVER: &str = "git.integration.recover";
+/// Integration actions include single-commit cherry-pick and revert.
+pub const CAPABILITY_GIT_COMMIT_ACTIONS: &str = "git.integration.commit_actions";
+/// Checkout, integration and worktree actions can protect local edits.
+pub const CAPABILITY_GIT_STASH_BEFORE: &str = "git.stash_before";
 /// Integration review accepts a full commit ID as a rebase target.
 pub const CAPABILITY_GIT_INTEGRATION_COMMIT_TARGET: &str = "git.integration.commit_target";
 pub const METHOD_GIT_REWRITE_PUSH_REVIEW: &str = "git.rewrite_push.review";
@@ -137,6 +143,7 @@ pub const METHOD_GIT_COMMIT_CHECKOUT: &str = "git.commit.checkout";
 pub const METHOD_GIT_BRANCH_RENAME: &str = "git.branch.rename";
 /// Canonical method for deleting a reviewed local branch.
 pub const METHOD_GIT_BRANCH_DELETE: &str = "git.branch.delete";
+pub const METHOD_GIT_BRANCH_RESTORE: &str = "git.branch.restore";
 pub const METHOD_GIT_WORKTREE_REMOVE: &str = "git.worktree.remove";
 pub const METHOD_GIT_WORKTREE_CREATE: &str = "git.worktree.create";
 /// Canonical method for creating a stash.
@@ -190,6 +197,8 @@ pub const WS_METHOD_NAMES: &[&str] = &[
     METHOD_GIT_STAGE,
     METHOD_GIT_UNSTAGE,
     METHOD_GIT_COMMIT,
+    METHOD_GIT_CONFLICT_REVIEW,
+    METHOD_GIT_CONFLICT_RESOLVE,
     METHOD_GIT_HUNK_PREVIEW,
     METHOD_GIT_APPLY_HUNKS,
     METHOD_GIT_DISCARD_PREVIEW,
@@ -219,6 +228,7 @@ pub const WS_METHOD_NAMES: &[&str] = &[
     METHOD_GIT_COMMIT_CHECKOUT,
     METHOD_GIT_BRANCH_RENAME,
     METHOD_GIT_BRANCH_DELETE,
+    METHOD_GIT_BRANCH_RESTORE,
     METHOD_GIT_WORKTREE_REMOVE,
     METHOD_GIT_WORKTREE_CREATE,
     METHOD_GIT_STASH_PUSH,
@@ -301,6 +311,8 @@ pub const CAPABILITY_GIT_PREFETCH_COMMIT_DIFFS: &str = "git.prefetch_commit_diff
 pub const CAPABILITY_GIT_STAGE: &str = "git.stage";
 /// Capability advertised when Git unstaging is available.
 pub const CAPABILITY_GIT_UNSTAGE: &str = "git.unstage";
+/// An explicit commit request can also stage all changes.
+pub const CAPABILITY_GIT_COMMIT_STAGE_ALL: &str = "git.commit.stage_all";
 /// Capability advertised when Git commits are available.
 pub const CAPABILITY_GIT_COMMIT: &str = "git.commit";
 pub const CAPABILITY_GIT_HUNKS: &str = "git.hunks";
@@ -533,16 +545,7 @@ impl WelcomeMessage {
         protocol_version: u32,
         capabilities: Vec<String>,
     ) -> Self {
-        let server_id = server_id.into();
-        Self {
-            message_type: "welcome".to_string(),
-            payload: WelcomePayload {
-                server_id: server_id.clone(),
-                environment_id: server_id,
-                protocol_version,
-                capabilities,
-            },
-        }
+        Self::for_environment(server_id, protocol_version, capabilities)
     }
 
     /// Builds a welcome message with canonical backend environment identity.
@@ -990,6 +993,8 @@ pub struct GitStatusResult {
 pub enum GitIntegrationKind {
     Merge,
     Rebase,
+    CherryPick,
+    Revert,
     Unknown,
 }
 
@@ -1005,7 +1010,7 @@ pub struct GitIntegrationState {
 pub struct GitIntegrationReview {
     pub current_ref: String,
     pub head_oid: String,
-    /// Literal branch ref or full commit object ID for rebase.
+    /// Literal branch ref or full commit object ID for a commit action.
     pub target_ref: String,
     pub target_oid: String,
 }
@@ -1015,6 +1020,8 @@ pub struct GitIntegrationReview {
 pub enum GitIntegrationAction {
     Merge,
     Rebase,
+    CherryPick,
+    Revert,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
@@ -1029,7 +1036,7 @@ pub enum GitIntegrationRecovery {
 #[serde(rename_all = "camelCase")]
 pub struct GitIntegrationReviewParams {
     pub repository_id: String,
-    /// Literal branch ref or full commit object ID for rebase.
+    /// Literal branch ref or full commit object ID for a commit action.
     pub target_ref: String,
 }
 
@@ -1039,6 +1046,9 @@ pub struct GitIntegrationStartParams {
     pub repository_id: String,
     pub review: GitIntegrationReview,
     pub action: GitIntegrationAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub auto_stash: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
@@ -1062,6 +1072,9 @@ pub struct GitIntegrationFailure {
 pub struct GitIntegrationOutcome {
     pub state: Option<GitIntegrationState>,
     pub failure: Option<GitIntegrationFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub stash_issue: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
@@ -1116,6 +1129,10 @@ pub struct GitUnstageResult {
 pub struct GitCommitParams {
     /// Stable ID from the host's configured repository catalog.
     pub repository_id: String,
+    /// Explicit shortcut, only when the index has no staged changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub stage_all: Option<bool>,
     /// The commit title or summary line.
     pub summary: String,
     /// Optional commit description following the summary line.
@@ -1141,6 +1158,50 @@ pub struct GitHunk {
     pub id: u32,
     pub header: String,
     pub patch: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GitConflictReviewParams {
+    pub repository_id: String,
+    pub file_path: String,
+}
+
+/// Stage 1 is the base, stage 2 is ours and stage 3 is theirs.
+/// Binary files omit text and report the available stages separately.
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitConflictReview {
+    pub revision: String,
+    pub base: Option<String>,
+    pub ours: Option<String>,
+    pub theirs: Option<String>,
+    pub worktree: Option<String>,
+    pub binary: bool,
+    pub has_ours: bool,
+    pub has_theirs: bool,
+    pub marker_size: usize,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum GitConflictChoice {
+    Edited,
+    Ours,
+    Theirs,
+    Delete,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GitConflictResolveParams {
+    pub repository_id: String,
+    pub file_path: String,
+    pub revision: String,
+    pub choice: GitConflictChoice,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub content: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
@@ -1232,6 +1293,33 @@ pub struct GitRepositoryParams {
     pub repository_id: String,
 }
 
+/// Save changes only in the checkout the user reviewed. A null branch denotes detached HEAD.
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GitStashBefore {
+    pub expected_head: String,
+    pub expected_branch: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitPullParams {
+    pub repository_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub stash_before: Option<GitStashBefore>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommitCheckoutParams {
+    pub repository_id: String,
+    pub commit_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub stash_before: Option<GitStashBefore>,
+}
+
 /// A specific local branch and its tip when the action was selected.
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -1261,6 +1349,10 @@ pub struct GitFetchResult {
 pub struct GitPullResult {
     pub repository: RepositorySummary,
     pub snapshot: RepositorySnapshot,
+    /// Pull completed, but restoring the temporary stash requires attention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub stash_issue: Option<String>,
 }
 
 /// Result of pushing the current configured branch.
@@ -1272,6 +1364,10 @@ pub struct GitPushResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub tag_error: Option<String>,
+    /// Local branch rejected because the configured upstream has new commits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub rejected_upstream: Option<String>,
 }
 
 /// Parameters for listing local branches.
@@ -1312,6 +1408,9 @@ pub struct GitBranchCreateParams {
     /// Whether to switch to the new branch after creating it.
     #[serde(default)]
     pub checkout: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub stash_before: Option<GitStashBefore>,
 }
 
 /// Result of creating a local branch.
@@ -1361,6 +1460,9 @@ pub struct GitTagTargetParams {
     pub repository_id: String,
     pub name: String,
     pub expected_object_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub stash_before: Option<GitStashBefore>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
@@ -1405,6 +1507,9 @@ pub struct GitBranchSwitchParams {
     /// Attempt to carry local changes across the branch switch.
     #[serde(default)]
     pub merge: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub stash_before: Option<GitStashBefore>,
 }
 
 /// Result of switching branches.
@@ -1437,6 +1542,23 @@ pub struct GitBranchDeleteParams {
     pub force: bool,
 }
 
+/// A saved tip and the worktrees currently pointing at its missing name.
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeletedBranch {
+    pub name: String,
+    pub target: String,
+    pub deleted_at_ms: u64,
+    pub worktree_paths: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GitBranchRestoreParams {
+    pub repository_id: String,
+    pub recovery: DeletedBranch,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GitWorktreeCreateParams {
@@ -1461,6 +1583,10 @@ pub struct GitWorktreeRemoveParams {
     /// Permits unmerged branch deletion, never forced worktree removal.
     #[serde(default)]
     pub force_branch_deletion: bool,
+    /// Save staged, unstaged and untracked changes before non-forced removal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub stash_before: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
@@ -1489,6 +1615,9 @@ pub struct GitStashPushParams {
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct GitStashPushResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub no_changes: Option<bool>,
     pub repository: RepositorySummary,
     pub snapshot: RepositorySnapshot,
 }
@@ -1821,6 +1950,10 @@ pub struct RepositorySnapshot {
     pub stashes: Vec<StashInfo>,
     /// Git worktrees attached to this repository.
     pub worktrees: Vec<WorktreeInfo>,
+    /// Unexpired GitGui deletions with no current branch of the same name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub deleted_branches: Option<Vec<DeletedBranch>>,
 }
 
 /// Commit metadata included in a repository snapshot.
@@ -1916,6 +2049,10 @@ pub struct CommitRef {
     pub name: String,
     pub short_name: String,
     pub target: String,
+    /// Full upstream ref for a local tracking branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub upstream: Option<String>,
     /// Literal tag object ID before peeling. Omitted for branches and older servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

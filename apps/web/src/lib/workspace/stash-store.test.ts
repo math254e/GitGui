@@ -4,11 +4,13 @@ import { flushSync, mount, tick, unmount } from "svelte";
 // @ts-expect-error Svelte's compiler runtime has no public module declarations.
 import { effect_root, flush } from "svelte/internal/client";
 import { GitGuiClientError, GitGuiRpcError, type GitGuiClient } from "@gitgui/client-runtime";
-import type { GitStashMutationResult, RepositorySnapshot, StashInfo } from "@gitgui/contracts";
+import type { GitStashMutationResult, StashInfo } from "@gitgui/contracts";
 import type { ClientWorkspaceState } from "../client-runtime";
 import type { WebApplicationRuntime, WebApplicationRuntimeState } from "../connection/runtime";
 import { WorkspaceStore } from "./workspace-store.svelte";
+import { snapshot as repositorySnapshot, workspaceState } from "./workspace.test-support";
 import { stashMethods } from "./stash-operations";
+import { stashReceiptFixtures } from "./stash-receipts.test-support";
 import StashInspectionLifecycle from "../components/__tests__/StashInspectionLifecycle.svelte";
 
 const notifications = vi.hoisted(() => ({ success: vi.fn(), warning: vi.fn(), info: vi.fn(), error: vi.fn() }));
@@ -22,14 +24,11 @@ vi.mock("$lib/diff/renderer", () => ({ acquireDiffRenderer: () => ({ ready: Prom
 const stash: StashInfo = { selector: "stash@{0}", hash: "a".repeat(40), message: "Latest", baseHash: "b".repeat(40), indexHash: null, branch: "main", timestamp: 1 };
 const older: StashInfo = { ...stash, selector: "stash@{1}", hash: "c".repeat(40), message: "Older" };
 const file = { path: "one", status: "M", originalPath: null };
-const snapshot = (): RepositorySnapshot => ({
-  status: { currentBranch: "main", headOid: "head", changedFiles: [] }, stashes: [stash, older],
-  commits: [{ hash: "head", parents: [], message: "head", author: "Me", timestamp: 1 }], refs: [], worktrees: [], graph: { commits: [], edges: [] },
-} as unknown as RepositorySnapshot);
-const state = (environmentId = "env-a"): ClientWorkspaceState => ({
-  environmentId, activeRepositoryId: "repo", openRepositoryIds: ["repo"], recentRepositories: [], fileContentRevisions: {}, restoring: false, opening: false, refreshing: false,
-  repositories: { repo: { repository: { id: "repo", root: "/repo", title: "Repo", isWorktree: false } as never, snapshot: snapshot(), loading: false, refreshing: false } },
+const snapshot = () => repositorySnapshot("repo", {
+  stashes: [stash, older],
+  commits: [{ hash: "head", parents: [], message: "head", author: "Me", timestamp: 1 }],
 });
+const state = (environmentId = "env-a") => workspaceState(environmentId, "repo", snapshot());
 
 type StoreInternals = {
   connectionEnvironmentId: string;
@@ -37,7 +36,7 @@ type StoreInternals = {
   applyApplicationRuntimeState(state: WebApplicationRuntimeState): void;
 };
 const cleanups: Array<() => void> = [];
-function setup(capabilities: string[] = Object.values(stashMethods), externalTabs = false) {
+function setup(capabilities: string[] = Object.values(stashMethods)) {
   const client = {
     serverWelcome: { environment_id: "env-a", capabilities },
     getAmendInfo: vi.fn(async () => ({})),
@@ -51,27 +50,26 @@ function setup(capabilities: string[] = Object.values(stashMethods), externalTab
     prefetchCommitFiles: vi.fn(async () => {}),
   };
   const runtimeState = { client, workspace, registry: { selectedEnvironmentId: "env-a", entries: [] }, catalogs: {}, environmentWorkspaces: {}, repositoryGroups: [], loading: false, error: "", connection: null, workspaceState: workspace.state };
-  const runtime = { isDesktop: false, tabOwnership: externalTabs ? "external" : "legacy", get state() { return runtimeState; },
-    getEnvironmentWorkspace: (environmentId: string) => environmentId === "env-a" ? { client, workspace } : null };
+  const service = { client, workspace };
+  const getEnvironmentWorkspace = vi.fn((id: string) => id === "env-a" ? service : null);
+  const runtime = { isDesktop: false, tabOwnership: "external", get state() { return runtimeState; }, getEnvironmentWorkspace };
   let store!: WorkspaceStore;
   cleanups.push(effect_root(() => { store = new WorkspaceStore(runtime as unknown as WebApplicationRuntime); }));
   store.client = client as unknown as GitGuiClient;
   store.workspace = workspace as never;
-  if (externalTabs) {
-    store.environmentEntries = [{ registration: { environmentId: "env-a", displayName: "A", target: { kind: "bearer" } }, connection: { phase: "connected" } }] as unknown as typeof store.environmentEntries;
-    store.environmentViews = { "env-a": { sessionScopes: ["repository:read", "repository:operate"] } } as unknown as typeof store.environmentViews;
-  }
+  store.applicationTabs = { tabs: [{ tabId: "tab", target: { environmentId: "env-a", repositoryId: "repo" } }], activeTabId: "tab" };
+  store.environmentEntries = [{ registration: { environmentId: "env-a", displayName: "A", target: { kind: "bearer" } }, connection: { phase: "connected" } }] as unknown as typeof store.environmentEntries;
+  store.environmentViews = { "env-a": { sessionScopes: ["repository:read", "repository:operate"], welcome: client.serverWelcome, generation: 1 } } as unknown as typeof store.environmentViews;
   const internals = store as unknown as StoreInternals;
   internals.connectionEnvironmentId = "env-a";
   internals.applyWorkspaceState(workspace.state);
   flush();
-  return { store, internals, client, workspace, runtimeState };
+  return { store, internals, client, workspace, runtimeState, getEnvironmentWorkspace };
 }
 
 beforeEach(() => { vi.resetAllMocks(); });
 afterEach(() => { cleanups.splice(0).forEach((cleanup) => cleanup()); });
-const diagnostic = { code: "stash_incomplete", message: "The stash was retained." };
-const mutation = (overrides: Partial<GitStashMutationResult> = {}): GitStashMutationResult => ({ repositoryId: "repo", target: { selector: stash.selector, expectedOid: stash.hash }, outcome: "success", stashState: "removed", restore: "succeeded", branch: null, error: overrides.outcome && overrides.outcome !== "success" ? diagnostic : null, ...overrides });
+const { mutation, mutationCases, selectedCases } = stashReceiptFixtures(stash);
 
 describe("stash workspace actions", () => {
   it.each([false, true])("reports the toolbar stash result with remaining changes = %s", async (hasRemainingChanges) => {
@@ -101,7 +99,7 @@ describe("stash workspace actions", () => {
   });
 
   it("uses the displayed environment for stash mutation, conflict selection and refresh despite a different global selection", async () => {
-    const { store, client, workspace, runtimeState } = setup(Object.values(stashMethods), true);
+    const { store, client, workspace, runtimeState } = setup();
     const other = { ...workspace, state: state("env-b"), refreshRepository: vi.fn() };
     runtimeState.registry.selectedEnvironmentId = "env-b";
     runtimeState.client = { ...client, serverWelcome: { ...client.serverWelcome, environment_id: "env-b" }, stashPopTarget: vi.fn() };
@@ -177,13 +175,14 @@ describe("stash workspace actions", () => {
   });
 
   it("keeps malformed-receipt recovery bound to its original workspace, with read-only retry", async () => {
-    const { store, client, workspace, runtimeState } = setup();
+    const { store, client, workspace, runtimeState, getEnvironmentWorkspace } = setup();
     let finish!: (value: unknown) => void;
     client.stashPopTarget.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
     workspace.refreshRepository.mockRejectedValue(new Error("Refresh unavailable"));
     store.popStash(); store.submitStashReview("");
     const other = { ...workspace, refreshRepository: vi.fn(async () => state("env-b")) };
     runtimeState.registry.selectedEnvironmentId = "env-b"; runtimeState.workspace = other;
+    getEnvironmentWorkspace.mockReturnValueOnce(null);
     finish({});
     await vi.waitFor(() => expect(notifications.warning).toHaveBeenCalled());
     expect(notifications.warning.mock.calls[0][0]).toBe("Stash completion is unknown; refresh failed");
@@ -212,10 +211,7 @@ describe("stash workspace actions", () => {
     expect(workspace.refreshRepository).toHaveBeenCalledExactlyOnceWith("repo");
   });
 
-  it.each([
-    ["success", stash, null, "success"], ["noChanges", null, null, "info"],
-    ["partial", stash, diagnostic, "warning"], ["partial", null, diagnostic, "warning"],
-  ] as const)("keeps selected %s receipts after refresh failure", async (outcome, saved, error, tone) => {
+  it.each(selectedCases)("keeps selected %s receipts after refresh failure", async (outcome, saved, error, tone, title) => {
     const { store, client, workspace } = setup();
     store.selectStash(older); store.selectFile(file);
     // Compatible extra fields must not turn a selected receipt into removal.
@@ -223,46 +219,29 @@ describe("stash workspace actions", () => {
     workspace.refreshRepository.mockRejectedValue(new Error("Refresh unavailable"));
     store.openSelectedStash("staged", [{ path: file.path, originalPath: null } as never]); store.submitStashReview("");
     await vi.waitFor(() => expect(notifications[tone]).toHaveBeenCalled());
-    expect(notifications[tone].mock.calls[0][0]).not.toContain("unknown");
+    expect(notifications[tone].mock.calls[0][0]).toBe(`${title}; refresh failed`);
     expect(store.gitActionPending).toBe(false);
     expect(store.selectedStash?.selector).toBe(older.selector); expect(store.selectedFile?.path).toBe(file.path);
     expect(workspace.refreshRepository).toHaveBeenCalledTimes(1); expect(client.stashPushSelected).toHaveBeenCalledTimes(1);
   });
 
-  it.each([
-    ["apply", mutation({ stashState: "retained" }), "Stash applied"],
-    ["pop", mutation(), "Stash popped"],
-    ["drop", mutation({ restore: "notAttempted" }), "Stash deleted"],
-    ["apply", mutation({ outcome: "conflicts", restore: "conflicts", stashState: "retained" }), "Stash restored with conflicts"],
-    ["pop", mutation({ outcome: "conflicts", restore: "conflicts", stashState: "retained" }), "Stash restored with conflicts"],
-    ["apply", mutation({ outcome: "partial", restore: "failed", stashState: "retained" }), "Stash operation incomplete"],
-    ["pop", mutation({ outcome: "partial", restore: "failed", stashState: "retained" }), "Stash operation incomplete"],
-    ["pop", mutation({ outcome: "partial", stashState: "retained" }), "Stash operation incomplete"],
-    ["drop", mutation({ outcome: "partial", restore: "notAttempted", stashState: "retained" }), "Stash operation incomplete"],
-    ["branch", mutation({ branch: { name: "rescue", switched: true } }), "Branch created from stash"],
-    ["branch", mutation({ outcome: "partial", stashState: "retained", restore: "notAttempted" }), "Stash operation incomplete"],
-    ["branch", mutation({ outcome: "partial", stashState: "retained", restore: "notAttempted", branch: { name: "rescue", switched: false } }), "Stash operation incomplete"],
-    ["branch", mutation({ outcome: "branchCreatedRestoreFailed", stashState: "retained", restore: "failed", branch: { name: "rescue", switched: true } }), "Branch created; restoration incomplete"],
-    ["branch", mutation({ outcome: "branchCreatedRestoreFailed", stashState: "retained", restore: "conflicts", branch: { name: "rescue", switched: true } }), "Branch created; restoration incomplete"],
-    ["branch", mutation({ outcome: "partial", stashState: "retained", branch: { name: "rescue", switched: true } }), "Stash operation incomplete"],
-  ] as const)("preserves valid %s progress across a failed refresh: %s", async (action, receipt, title) => {
+  it.each(mutationCases)("preserves valid %s progress across a failed refresh: %j", async (action, receipt, tone, title) => {
     const { store, client, workspace } = setup();
     store.selectStash(older); store.selectFile(file);
     const method = action === "apply" ? client.stashApply : action === "pop" ? client.stashPopTarget : action === "drop" ? client.stashDrop : client.stashBranch;
     method.mockResolvedValue(receipt);
+    const selectionAtRefresh = vi.fn();
     workspace.refreshRepository.mockImplementation(async () => {
-      if (receipt.stashState === "removed") {
-        expect(store.selectedStash).toBeNull(); expect(store.selectedFile).toBeNull();
-      } else {
-        expect(store.selectedStash?.selector).toBe(older.selector); expect(store.selectedFile?.path).toBe(file.path);
-      }
+      selectionAtRefresh(store.selectedStash && store.selectedStash.selector, store.selectedFile && store.selectedFile.path);
       throw new Error("Refresh unavailable");
     });
-    const notification = receipt.outcome === "success" ? notifications.success : notifications.warning;
+    const notification = notifications[tone];
     notification.mockImplementation(() => { expect(store.gitActionPending).toBe(false); });
     store.openStashAction(action, stash);
     if (action !== "apply") store.submitStashReview("rescue");
     await vi.waitFor(() => expect(notification).toHaveBeenCalledTimes(1));
+    if (receipt.stashState === "removed") expect(selectionAtRefresh).toHaveBeenCalledExactlyOnceWith(null, null);
+    else expect(selectionAtRefresh).toHaveBeenCalledExactlyOnceWith(older.selector, file.path);
     expect(notification.mock.calls[0][0]).toBe(`${title}; refresh failed`);
     expect(notification.mock.calls[0][1].description).toContain(receipt.stashState === "removed" ? "was removed" : "is retained");
     expect(workspace.refreshRepository).toHaveBeenCalledTimes(1); expect(method).toHaveBeenCalledTimes(1);
@@ -341,10 +320,10 @@ describe("stash workspace actions", () => {
   });
 
   it("uses the current session of the captured environment after session replacement", async () => {
-    const { store, client, runtimeState } = setup();
+    const { store, client } = setup();
     store.openStashAction("drop", stash);
     const replacement = { ...client, stashDrop: vi.fn(async () => mutation({ restore: "notAttempted" })) };
-    runtimeState.client = replacement;
+    store.client = replacement as unknown as GitGuiClient;
     store.submitStashReview("");
     await vi.waitFor(() => expect(store.gitActionPending).toBe(false));
     expect(replacement.stashDrop).toHaveBeenCalledTimes(1);
@@ -352,10 +331,10 @@ describe("stash workspace actions", () => {
   });
 
   it.each(["repository", "environment", "reindex", "replacement", "destination"])("refuses a review after %s changes", (change) => {
-    const { store, client, runtimeState } = setup();
+    const { store, client, internals } = setup();
     store.openStashAction("pop", stash);
     if (change === "repository") store.activeRepositoryId = "another";
-    if (change === "environment") runtimeState.registry.selectedEnvironmentId = "env-b";
+    if (change === "environment") internals.applyWorkspaceState(state("env-b"));
     if (change === "reindex") store.openRepos[0].snapshot!.stashes = [{ ...stash, selector: "stash@{2}" }];
     if (change === "replacement") store.openRepos[0].snapshot!.stashes = [{ ...stash, hash: older.hash }];
     if (change === "destination") store.openRepos[0].snapshot!.status.currentBranch = "other";
@@ -383,12 +362,12 @@ describe("stash workspace actions", () => {
   });
 
   it.each(["repository", "environment"])("does not move another active %s on late conflicts", async (change) => {
-    const { store, client, runtimeState, workspace } = setup();
+    const { store, client, internals, workspace } = setup();
     let complete!: (result: GitStashMutationResult) => void;
     client.stashApply.mockImplementation(() => new Promise((resolve) => { complete = resolve; }));
     store.openStashAction("apply", stash);
     if (change === "repository") store.activeRepositoryId = "other";
-    else runtimeState.registry.selectedEnvironmentId = "env-b";
+    else internals.applyWorkspaceState(state("env-b"));
     complete(mutation({ outcome: "conflicts", restore: "conflicts", stashState: "retained" }));
     await vi.waitFor(() => expect(store.gitActionPending).toBe(false));
     expect(store.changesSelected).toBe(false);
@@ -397,17 +376,17 @@ describe("stash workspace actions", () => {
   });
 
   it("rebinds refresh-only retry after reconnect and refuses to refresh another environment", async () => {
-    const { store, client, runtimeState, workspace } = setup();
+    const { store, client, workspace, getEnvironmentWorkspace } = setup();
     client.stashApply.mockResolvedValue(mutation({ stashState: "retained" }));
     workspace.refreshRepository.mockRejectedValue(new Error("Connection lost during refresh"));
     store.openStashAction("apply", stash);
     await vi.waitFor(() => expect(notifications.success).toHaveBeenCalled());
     const retry = notifications.success.mock.calls[0][1].action.onClick;
     const replacement = { ...workspace, refreshRepository: vi.fn(async () => workspace.state) };
-    runtimeState.workspace = replacement;
+    getEnvironmentWorkspace.mockReturnValueOnce({ client, workspace: replacement });
     retry();
     await vi.waitFor(() => expect(replacement.refreshRepository).toHaveBeenCalledTimes(1));
-    runtimeState.registry.selectedEnvironmentId = "env-b";
+    getEnvironmentWorkspace.mockReturnValueOnce(null);
     retry();
     await vi.waitFor(() => expect(notifications.error).toHaveBeenCalled());
     expect(replacement.refreshRepository).toHaveBeenCalledTimes(1);
@@ -436,11 +415,10 @@ describe("stash workspace actions", () => {
 
   it("still makes the initial selection when a newly opened tab finishes loading", () => {
     const { store, internals } = setup();
-    store.openRepos = [];
-    const loading = state(); loading.repositories.repo.snapshot = undefined;
+    const loading = state("new-host"); loading.repositories.repo.snapshot = undefined;
     internals.applyWorkspaceState(loading);
     expect(store.selectedGraphItem).toBeNull();
-    internals.applyWorkspaceState(state());
+    internals.applyWorkspaceState(state("new-host"));
     expect(store.selectedCommit?.hash).toBe("head");
   });
 
@@ -461,14 +439,15 @@ describe("stash workspace actions", () => {
     const { store, client, workspace, internals } = setup();
     store.selectStash(older); store.selectFile(file);
     client.stashPopTarget.mockResolvedValue(mutation());
+    let clearedAtRefresh = false;
     workspace.refreshRepository.mockImplementation(async () => {
-      expect(store.selectedGraphItem).toBeNull();
-      expect(store.selectedFile).toBeNull();
+      clearedAtRefresh = store.selectedGraphItem === null && store.selectedFile === null;
       throw new Error("Refresh unavailable");
     });
     store.popStash(); store.submitStashReview("");
     await vi.waitFor(() => expect(notifications.success).toHaveBeenCalled());
     expect(notifications.success.mock.calls[0][0]).toBe("Stash popped; refresh failed");
+    expect(clearedAtRefresh).toBe(true);
     expect(store.selectedGraphItem).toBeNull(); expect(store.selectedFile).toBeNull();
     internals.applyWorkspaceState(workspace.state);
     expect(store.selectedGraphItem).toBeNull();
@@ -630,6 +609,10 @@ describe("stash workspace actions", () => {
     workspace.refreshRepository.mockRejectedValue(new Error("Refresh unavailable"));
     store.popStash(); store.submitStashReview("");
     runtimeState.registry.selectedEnvironmentId = "env-b";
+    const original = store.environmentEntries[0];
+    store.environmentEntries = [{ ...original, registration: { ...original.registration, environmentId: "env-b" } }];
+    store.environmentViews = { "env-b": store.environmentViews["env-a"] };
+    internals.connectionEnvironmentId = "env-b";
     internals.applyWorkspaceState(state("env-b"));
     store.selectStash(older); store.selectFile(file);
     complete(mutation());
@@ -638,9 +621,10 @@ describe("stash workspace actions", () => {
     expect(store.selectedFile?.path).toBe(file.path);
   });
 
-  it("invalidates review and stash details as soon as the runtime selects another environment", () => {
+  it("invalidates review and stash details as soon as the displayed environment changes", () => {
     const { store, internals, runtimeState } = setup();
     store.selectStash(stash); store.selectFile(file); store.openStashAction("drop", stash);
+    store.applicationTabs = { tabs: [{ tabId: "tab", target: { environmentId: "env-b", repositoryId: "repo" } }], activeTabId: "tab" };
     internals.applyApplicationRuntimeState({ ...runtimeState, registry: { entries: [], selectedEnvironmentId: "env-b" }, client: null, workspace: null, workspaceState: null } as WebApplicationRuntimeState);
     expect(store.stashReview).toBeNull(); expect(store.selectedStash).toBeNull(); expect(store.selectedFile).toBeNull();
   });

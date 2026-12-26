@@ -17,22 +17,25 @@ enum Lane {
 }
 
 fn lane(request: &RequestEnvelope) -> Lane {
+    let ordered = || {
+        Lane::Ordered(
+            request
+                .params
+                .get("repositoryId")
+                .and_then(|id| id.as_str())
+                .unwrap_or("catalog")
+                .to_owned(),
+        )
+    };
     match request.method.as_str() {
         "server.get_info" | "server.get_status" => Lane::Control,
         "git.prefetch_commit_files" | "git.prefetch_commit_diffs" => Lane::Prefetch,
         method => match super::required_scope_for_method(method) {
-            Some(SCOPE_REPOSITORY_OPERATE | SCOPE_REPOSITORY_MANAGE) => Lane::Ordered(
-                request
-                    .params
-                    .get("repositoryId")
-                    .and_then(|id| id.as_str())
-                    .unwrap_or("catalog")
-                    .to_owned(),
-            ),
+            Some(SCOPE_REPOSITORY_OPERATE | SCOPE_REPOSITORY_MANAGE) => ordered(),
             // These previews deliberately share the mutation lock in dispatch.
             _ if matches!(
                 method,
-                "git.hunk_preview" | "git.discard_preview" | "git.amend_info"
+                "git.conflict.review" | "git.hunk_preview" | "git.discard_preview" | "git.amend_info"
             ) || (method == "git.working_tree_file_diff"
                 && request
                     .params
@@ -40,14 +43,7 @@ fn lane(request: &RequestEnvelope) -> Lane {
                     .and_then(|value| value.as_bool())
                     == Some(true)) =>
             {
-                Lane::Ordered(
-                    request
-                        .params
-                        .get("repositoryId")
-                        .and_then(|id| id.as_str())
-                        .unwrap_or("catalog")
-                        .to_owned(),
-                )
+                ordered()
             }
             _ => Lane::Read,
         },
@@ -89,7 +85,15 @@ impl RequestQueue {
         {
             return Err(gitgui_protocol::error_codes::SERVER_BUSY);
         }
-        if self.pending.len() + self.running.len() >= MAX_PENDING {
+        // A foreground probe must still get through a full repository queue.
+        // Otherwise a busy server looks disconnected and loses queued work.
+        let count = self.pending.len() + self.running.len();
+        if count >= MAX_PENDING
+            || (count == MAX_PENDING - 1
+                && lane(&request) != Lane::Control
+                && !self.running.values().any(|r| r.lane == Lane::Control)
+                && !self.pending.iter().any(|r| lane(r) == Lane::Control))
+        {
             return Err(gitgui_protocol::error_codes::SERVER_BUSY);
         }
         self.pending.push_back(request);
@@ -180,7 +184,7 @@ mod tests {
                 );
             }
         }
-        for method in ["git.hunk_preview", "git.discard_preview", "git.amend_info"] {
+        for method in ["git.conflict.review", "git.hunk_preview", "git.discard_preview", "git.amend_info"] {
             assert_eq!(
                 lane(&request("id", method, "repo")),
                 Lane::Ordered("repo".into()),
@@ -243,6 +247,30 @@ mod tests {
         assert_eq!(q.next().unwrap().id, "selected");
         assert!(q.finish("selected"));
         assert!(!q.cancel("missing"));
+    }
+
+    #[test]
+    fn a_full_repository_queue_always_admits_a_probe() {
+        let mut q = RequestQueue::default();
+        for n in 0..MAX_PENDING - 1 {
+            q.push(request(&n.to_string(), "git.status", "a")).unwrap();
+        }
+        assert_eq!(
+            q.push(request("extra", "git.status", "a")),
+            Err("server_busy")
+        );
+        q.push(request("probe", "server.get_status", "a")).unwrap();
+        for _ in 0..MAX_READS {
+            q.next().unwrap();
+        }
+        assert_eq!(q.next().unwrap().id, "probe");
+        assert_eq!(
+            q.push(request("over", "git.status", "a")),
+            Err("server_busy")
+        );
+        assert!(q.finish("probe"));
+        q.push(request("again", "server.get_status", "a")).unwrap();
+        assert_eq!(q.next().unwrap().id, "again");
     }
 
     #[test]

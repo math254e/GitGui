@@ -8,8 +8,9 @@
  * - GitGui has no DPoP and no relay, so the DPoP and relay cases are gone.
  * - The compatibility check compares the GitGui protocol version instead of the
  *   orchestration protocol version.
+ * - Provide the resolver directly with empty stores and a test authorizer.
+ *   Share the saved bearer route with the registry suite.
  */
-import { EnvironmentId } from "@gitgui/contracts/environment";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -18,28 +19,16 @@ import * as Option from "effect/Option";
 import * as ConnectionResolver from "./resolver.ts";
 import * as ClientCapabilities from "../platform/capabilities.ts";
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
-import {
-  BearerConnectionCredential,
-  BearerConnectionProfile,
-  type ConnectionCatalogEntry,
-  type ConnectionCredential,
-  type ConnectionProfile,
-} from "./catalog.ts";
+import type { ConnectionCatalogEntry, ConnectionProfile } from "./catalog.ts";
+import { BEARER_PROFILE, BEARER_TARGET, ENDPOINT, ENVIRONMENT_ID } from "./bearer.test-fixture.ts";
 import * as ConnectionCredentialStore from "./credentialStore.ts";
 import {
-  BearerConnectionTarget,
   ConnectionTransientError,
   PrimaryConnectionTarget,
   type ConnectionTarget,
 } from "./model.ts";
 import * as ConnectionProfileStore from "./profileStore.ts";
 import { layerRemoteHttpClient } from "../rpc/http.ts";
-
-const ENVIRONMENT_ID = EnvironmentId.make("environment-1");
-const ENDPOINT = {
-  httpBaseUrl: "https://environment.example.test",
-  wsBaseUrl: "wss://environment.example.test",
-};
 
 function catalogEntry(
   target: ConnectionTarget,
@@ -61,29 +50,21 @@ const descriptorBody = (protocolVersion: number, environmentId: string) => ({
   endpoints: [],
 });
 
-const makeDependencies = Effect.fn("TestConnectionResolver.makeDependencies")((options?: {
-  readonly profiles?: ReadonlyArray<ConnectionProfile>;
-  readonly credentials?: ReadonlyArray<readonly [string, ConnectionCredential]>;
+const makeResolver = Effect.fn("TestConnectionResolver.makeResolver")((options?: {
   readonly authorizeBearer?: RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization["Service"]["authorizeBearer"];
   readonly primaryBearerToken?: string;
   readonly protocolVersion?: number;
   readonly environmentId?: string;
 }) => {
-  const profiles = new Map(
-    (options?.profiles ?? []).map((profile) => [profile.connectionId, profile]),
-  );
-  const credentials = new Map(options?.credentials ?? []);
-
   const profileStore = ConnectionProfileStore.ConnectionProfileStore.of({
-    get: (connectionId) => Effect.succeed(Option.fromNullishOr(profiles.get(connectionId))),
-    put: (profile) => Effect.sync(() => void profiles.set(profile.connectionId, profile)),
-    remove: (connectionId) => Effect.sync(() => void profiles.delete(connectionId)),
+    get: () => Effect.succeed(Option.none()),
+    put: () => Effect.void,
+    remove: () => Effect.void,
   });
   const credentialStore = ConnectionCredentialStore.ConnectionCredentialStore.of({
-    get: (connectionId) => Effect.succeed(Option.fromNullishOr(credentials.get(connectionId))),
-    put: (connectionId, credential) =>
-      Effect.sync(() => void credentials.set(connectionId, credential)),
-    remove: (connectionId) => Effect.sync(() => void credentials.delete(connectionId)),
+    get: () => Effect.succeed(Option.none()),
+    put: () => Effect.void,
+    remove: () => Effect.void,
   });
   const remote = RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization.of({
     authorizeBearer:
@@ -112,10 +93,7 @@ const makeDependencies = Effect.fn("TestConnectionResolver.makeDependencies")((o
           descriptorBody(options?.protocolVersion ?? 2, options?.environmentId ?? ENVIRONMENT_ID),
         ),
       )) satisfies typeof fetch),
-    Layer.succeed(
-      ConnectionProfileStore.ConnectionProfileStore,
-      profileStore,
-    ),
+    Layer.succeed(ConnectionProfileStore.ConnectionProfileStore, profileStore),
     Layer.succeed(ConnectionCredentialStore.ConnectionCredentialStore, credentialStore),
     Layer.succeed(
       ClientCapabilities.PrimaryEnvironmentAuth,
@@ -123,52 +101,27 @@ const makeDependencies = Effect.fn("TestConnectionResolver.makeDependencies")((o
         bearerToken: Effect.succeed(Option.fromNullishOr(options?.primaryBearerToken)),
       }),
     ),
-    Layer.succeed(
-      ClientCapabilities.ClientPresentation,
-      ClientCapabilities.ClientPresentation.of({
-        metadata: { appVersion: "0.0.0-test", deviceType: "desktop", surface: "web" },
-      }),
-    ),
     Layer.succeed(RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization, remote),
     Layer.succeed(ClientCapabilities.SshEnvironmentGateway, ssh),
   );
 
-  return Effect.succeed(ConnectionResolver.layer.pipe(Layer.provide(layerDependencies)));
+  return Effect.provide(
+    ConnectionResolver.ConnectionResolver,
+    ConnectionResolver.layer.pipe(Layer.provide(layerDependencies)),
+  );
 });
 
 const PRIMARY_TARGET = new PrimaryConnectionTarget({
   environmentId: ENVIRONMENT_ID,
   label: "Primary environment",
-  httpBaseUrl: ENDPOINT.httpBaseUrl,
-  wsBaseUrl: ENDPOINT.wsBaseUrl,
-});
-
-const BEARER_TARGET = new BearerConnectionTarget({
-  environmentId: ENVIRONMENT_ID,
-  label: "Bearer environment",
-  connectionId: "bearer:lan",
-});
-
-const BEARER_PROFILE = new BearerConnectionProfile({
-  connectionId: BEARER_TARGET.connectionId,
-  environmentId: ENVIRONMENT_ID,
-  label: "Bearer environment",
-  httpBaseUrl: ENDPOINT.httpBaseUrl,
-  wsBaseUrl: ENDPOINT.wsBaseUrl,
+  ...ENDPOINT,
 });
 
 describe("ConnectionResolver", () => {
   it.effect("prepares a primary environment with its bearer session", () =>
     Effect.gen(function* () {
-      const layer = yield* makeDependencies({ primaryBearerToken: "primary-bearer" });
-      const resolver = yield* Effect.provide(
-        ConnectionResolver.ConnectionResolver,
-        layer,
-      );
-
-      const prepared = yield* resolver.prepare(
-        catalogEntry(PRIMARY_TARGET),
-      );
+      const resolver = yield* makeResolver({ primaryBearerToken: "primary-bearer" });
+      const prepared = yield* resolver.prepare(catalogEntry(PRIMARY_TARGET));
       expect(prepared.environmentId).toBe(ENVIRONMENT_ID);
       expect(prepared.httpAuthorization).toEqual({
         _tag: "Bearer",
@@ -179,11 +132,7 @@ describe("ConnectionResolver", () => {
 
   it.effect("blocks a primary environment without a credential", () =>
     Effect.gen(function* () {
-      const layer = yield* makeDependencies({});
-      const resolver = yield* Effect.provide(
-        ConnectionResolver.ConnectionResolver,
-        layer,
-      );
+      const resolver = yield* makeResolver();
 
       const error = yield* resolver
         .prepare(catalogEntry(PRIMARY_TARGET))
@@ -195,27 +144,20 @@ describe("ConnectionResolver", () => {
 
   it.effect("blocks a bearer environment whose credential is missing", () =>
     Effect.gen(function* () {
-      const layer = yield* makeDependencies({ profiles: [BEARER_PROFILE] });
-      const resolver = yield* Effect.provide(
-        ConnectionResolver.ConnectionResolver,
-        layer,
-      );
+      const resolver = yield* makeResolver();
 
       const error = yield* resolver
         .prepare(catalogEntry(BEARER_TARGET, Option.some(BEARER_PROFILE)))
         .pipe(Effect.flip);
       expect(error._tag).toBe("ConnectionBlockedError");
       expect(error.reason).toBe("authentication");
+      expect(error.detail).toContain(BEARER_TARGET.connectionId);
     }),
   );
 
   it.effect("blocks a bearer environment whose profile is missing", () =>
     Effect.gen(function* () {
-      const layer = yield* makeDependencies({});
-      const resolver = yield* Effect.provide(
-        ConnectionResolver.ConnectionResolver,
-        layer,
-      );
+      const resolver = yield* makeResolver();
 
       const error = yield* resolver
         .prepare(catalogEntry(BEARER_TARGET))
@@ -227,14 +169,10 @@ describe("ConnectionResolver", () => {
 
   it.effect("blocks an environment whose protocol version is incompatible", () =>
     Effect.gen(function* () {
-      const layer = yield* makeDependencies({
+      const resolver = yield* makeResolver({
         primaryBearerToken: "primary-bearer",
         protocolVersion: 99,
       });
-      const resolver = yield* Effect.provide(
-        ConnectionResolver.ConnectionResolver,
-        layer,
-      );
 
       const error = yield* resolver
         .prepare(catalogEntry(PRIMARY_TARGET))
@@ -246,14 +184,10 @@ describe("ConnectionResolver", () => {
 
   it.effect("blocks an environment that answers with a different identity", () =>
     Effect.gen(function* () {
-      const layer = yield* makeDependencies({
+      const resolver = yield* makeResolver({
         primaryBearerToken: "primary-bearer",
         environmentId: "another-environment",
       });
-      const resolver = yield* Effect.provide(
-        ConnectionResolver.ConnectionResolver,
-        layer,
-      );
 
       const error = yield* resolver
         .prepare(catalogEntry(PRIMARY_TARGET))
@@ -265,7 +199,7 @@ describe("ConnectionResolver", () => {
 
   it.effect("keeps a transient authorization failure retryable", () =>
     Effect.gen(function* () {
-      const layer = yield* makeDependencies({
+      const resolver = yield* makeResolver({
         primaryBearerToken: "primary-bearer",
         authorizeBearer: () =>
           Effect.fail(
@@ -275,10 +209,6 @@ describe("ConnectionResolver", () => {
             }),
           ),
       });
-      const resolver = yield* Effect.provide(
-        ConnectionResolver.ConnectionResolver,
-        layer,
-      );
 
       const error = yield* resolver
         .prepare(catalogEntry(PRIMARY_TARGET))

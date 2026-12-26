@@ -1,12 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { GitGuiClient } from "@gitgui/client-runtime";
 import type { OrderedEventEnvelope, RepositorySnapshot, RepositorySummary } from "@gitgui/contracts";
-import { ClientWorkspace } from "./workspace";
+import { ClientWorkspace, fileContentRevision } from "./workspace";
 import { InMemoryWorkspaceMetadataAdapter } from "./metadata";
 
 afterEach(() => vi.useRealTimers());
 
-async function fixture(environmentId = "one", watching = true, missing = false) {
+function setup(tabOwnership: "legacy" | "external", environmentId = "one", watching = true, missing = false) {
   vi.useFakeTimers();
   const repository: RepositorySummary = { id: "repo-one", name: "One", path: "/one", root: "/one", isWorktree: false, ...(missing ? { missing: true } : {}) };
   const snapshot: RepositorySnapshot = {
@@ -21,23 +21,377 @@ async function fixture(environmentId = "one", watching = true, missing = false) 
     on: vi.fn((_name, listener) => { event = listener; return () => { event = undefined; }; }),
     onSequenceGap: vi.fn((listener) => { gap = listener; return () => { gap = undefined; }; }),
     listRepositories: vi.fn(async () => [repository]),
-    refreshRepositories: vi.fn(async (_ids?: string[]) => ({ repositories: [{ repositoryId: repository.id, repository, snapshot }] })),
-    getGitStatus: vi.fn(async () => ({ repository, status: { ...snapshot.status } })),
+    refreshRepositories: vi.fn(async (_ids?: string[], _signal?: AbortSignal) => ({ repositories: [{ repositoryId: repository.id, repository, snapshot }] })),
+    getGitStatus: vi.fn(async (_id?: string, _signal?: AbortSignal) => ({ repository, status: { ...snapshot.status } })),
+    prefetchCommitFiles: vi.fn(async (_id: string, _hashes: string[], _signal: AbortSignal) => {}),
   };
   const metadata = new InMemoryWorkspaceMetadataAdapter([{ identity: { environmentId }, metadata: {
-    schemaVersion: 1, openRepositoryIds: [repository.id], activeRepositoryId: repository.id, recentRepositories: [],
+    schemaVersion: 1, openRepositoryIds: [repository.id], activeRepositoryId: repository.id,
+    recentRepositories: [{ repositoryId: repository.id, order: 0, lastOpenedAt: 1 }],
   } }]);
-  const workspace = new ClientWorkspace({ client: client as unknown as GitGuiClient, identity: { environmentId }, metadataAdapter: metadata });
-  workspace.startUpdates();
-  await workspace.restore();
-  if (missing) expect(client.refreshRepositories).not.toHaveBeenCalled();
-  client.refreshRepositories.mockClear();
-  return { workspace, client, snapshot, emit(kind: "status" | "snapshot", repositoryId = repository.id, paths?: string[]) {
+  const workspace = new ClientWorkspace({ client: client as unknown as GitGuiClient, identity: { environmentId }, metadataAdapter: metadata, tabOwnership });
+  return { workspace, client, snapshot, repository, metadata, emit(kind: "status" | "snapshot", repositoryId = repository.id, paths?: string[]) {
     event?.({ type: "event", sequence: 1, event: "repository.changed", payload: { repositoryId, kind, ...(paths ? { paths } : {}) } });
   }, gap: () => gap?.() };
 }
 
+async function fixture(environmentId = "one", watching = true, missing = false) {
+  const f = setup("legacy", environmentId, watching, missing);
+  f.workspace.startUpdates();
+  await f.workspace.restore();
+  if (missing) expect(f.client.refreshRepositories).not.toHaveBeenCalled();
+  f.client.refreshRepositories.mockClear();
+  return f;
+}
+
+describe("repository targets", () => {
+  it("preserves active reads, queued paths and discard checkpoints across reordering", async () => {
+    const { workspace, repository, snapshot, client, emit } = setup("external");
+    const second = { ...repository, id: "repo-two" };
+    const prepared = [{ repository, snapshot }, { repository: second, snapshot }];
+    expect(workspace.setRepositoryTargets([repository.id, second.id], repository.id, prepared)).toBe(true);
+    workspace.startUpdates();
+    const read = Promise.withResolvers<Awaited<ReturnType<typeof client.refreshRepositories>>>();
+    client.refreshRepositories.mockReturnValueOnce(read.promise);
+    const refreshing = workspace.refreshRepository(repository.id);
+    await vi.advanceTimersByTimeAsync(0);
+    const signal = client.refreshRepositories.mock.calls[0][1]!;
+    emit("status", second.id, ["first"]);
+    const checkpoint = workspace.beginDiscard(second.id);
+    expect(workspace.setRepositoryTargets([second.id, repository.id], second.id)).toBe(false);
+    expect(signal.aborted).toBe(false);
+    expect(workspace.state.openRepositoryIds).toEqual([second.id, repository.id]);
+    expect(workspace.state.activeRepositoryId).toBe(second.id);
+    expect(workspace.state.repositories[repository.id].refreshing).toBe(true);
+    emit("status", second.id, ["next"]);
+    client.getGitStatus.mockResolvedValueOnce({ repository: second, status: snapshot.status });
+    read.resolve({ repositories: [{ repositoryId: repository.id, repository, snapshot }] });
+    await refreshing;
+    await vi.advanceTimersByTimeAsync(100);
+    expect(client.getGitStatus).not.toHaveBeenCalled();
+    workspace.reconcileDiscard(checkpoint, ["discarded"], []);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(client.getGitStatus).toHaveBeenCalledExactlyOnceWith(second.id, signal);
+    expect(workspace.state.fileContentRevisions[second.id]).toEqual({ first: 1, next: 1, discarded: 1 });
+    expect(client.refreshRepositories).toHaveBeenCalledOnce();
+    expect(client.listRepositories).not.toHaveBeenCalled();
+    expect(workspace.setRepositoryTargets([second.id])).toBe(true);
+    expect(signal.aborted).toBe(true);
+    expect(workspace.state.repositories[repository.id]).toBeUndefined();
+    workspace.dispose();
+  });
+
+  it("keeps the prepared snapshot but no live service or private receipt fields on refresh failure", async () => {
+    const { workspace, repository, snapshot, client } = setup("external");
+    const receipt = { repository, snapshot, environmentId: "one", generation: 1, service: { workspace } };
+    workspace.setRepositoryTargets([repository.id], repository.id, [receipt]);
+    client.refreshRepositories.mockRejectedValueOnce(new Error("offline"));
+    const state = await workspace.hydrate();
+    expect(state.repositories[repository.id]).toEqual({
+      repository, snapshot, error: { message: "offline" }, refreshing: false, loading: false,
+    });
+    expect(state.repositories[repository.id].snapshot).toBe(snapshot);
+    expect(() => JSON.stringify(state)).not.toThrow();
+    workspace.dispose();
+  });
+
+  it("isolates a wrong nested ID in a batch and applies valid replies for the other checkouts", async () => {
+    const { workspace, repository, snapshot, client } = setup("external");
+    const second = { ...repository, id: "repo-two" };
+    const latest = { ...snapshot, status: { ...snapshot.status, currentBranch: "second" } };
+    workspace.setRepositoryTargets([repository.id, second.id], repository.id, [{ repository, snapshot }]);
+    client.listRepositories.mockResolvedValueOnce([repository, second]);
+    client.refreshRepositories.mockResolvedValueOnce({ repositories: [
+      { repositoryId: repository.id, repository: second, snapshot: latest },
+      { repositoryId: second.id, repository: second, snapshot: latest },
+    ] });
+    const state = await workspace.hydrate();
+    expect(state.repositories[repository.id]).toMatchObject({
+      repository, refreshing: false, error: { code: "invalid_refresh_result" },
+    });
+    expect(state.repositories[repository.id].snapshot).toBe(snapshot);
+    expect(state.repositories[second.id].snapshot).toBe(latest);
+    expect(state.repositories[second.id].error).toBeUndefined();
+    workspace.dispose();
+  });
+
+  it("serializes hydration and the invalidating watcher read without a third refresh", async () => {
+    const { workspace, client, repository, snapshot, emit } = setup("external");
+    workspace.setRepositoryTargets([repository.id]);
+    workspace.startUpdates();
+    const first = Promise.withResolvers<Awaited<ReturnType<typeof client.refreshRepositories>>>();
+    const second = Promise.withResolvers<Awaited<ReturnType<typeof client.refreshRepositories>>>();
+    client.refreshRepositories.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const hydration = workspace.hydrate();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(client.refreshRepositories).toHaveBeenCalledOnce();
+    emit("snapshot", repository.id, ["changed"]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(client.refreshRepositories).toHaveBeenCalledOnce();
+    first.resolve({ repositories: [{ repositoryId: repository.id, repository, snapshot }] });
+    await hydration;
+    await vi.advanceTimersByTimeAsync(100);
+    expect(client.refreshRepositories).toHaveBeenCalledTimes(2);
+    expect(workspace.state.refreshing).toBe(true);
+    expect(workspace.state.repositories[repository.id]).toMatchObject({ refreshing: true, loading: true });
+    expect(workspace.state.repositories[repository.id].snapshot).toBeUndefined();
+    const latest = { ...snapshot, status: { ...snapshot.status, currentBranch: "latest" } };
+    second.resolve({ repositories: [{ repositoryId: repository.id, repository, snapshot: latest }] });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(client.refreshRepositories).toHaveBeenCalledTimes(2);
+    expect(workspace.state.refreshing).toBe(false);
+    expect(workspace.state.repositories[repository.id]).toMatchObject({ refreshing: false, loading: false, snapshot: latest });
+    expect(workspace.state.fileContentRevisions[repository.id]).toEqual({ changed: 1 });
+    workspace.dispose();
+  });
+
+  it("drops closed request tokens and ignores late hydration after reopening the same ID", async () => {
+    const { workspace, client, repository, snapshot, emit } = setup("external");
+    workspace.setRepositoryTargets([repository.id]);
+    workspace.startUpdates();
+    const old = Promise.withResolvers<Awaited<ReturnType<typeof client.refreshRepositories>>>();
+    client.refreshRepositories.mockReturnValueOnce(old.promise);
+    const hydration = workspace.hydrate();
+    await vi.advanceTimersByTimeAsync(0);
+    const oldSignal = client.refreshRepositories.mock.calls[0][1]!;
+    emit("snapshot", repository.id, ["old"]);
+    const queued = workspace.hydrate();
+    workspace.setRepositoryTargets([]);
+    expect(oldSignal.aborted).toBe(true);
+    expect(workspace["requestGenerations"].size).toBe(0);
+    workspace.invalidateFileContent(repository.id, ["closed"]);
+    expect(workspace.state.fileContentRevisions[repository.id]).toBeUndefined();
+    workspace.setRepositoryTargets([repository.id]);
+    workspace.startUpdates();
+    await workspace.hydrate();
+    old.resolve({ repositories: [{ repositoryId: repository.id, repository, snapshot: { ...snapshot } }] });
+    await Promise.all([hydration, queued]);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(client.listRepositories).toHaveBeenCalledTimes(2);
+    expect(client.refreshRepositories).toHaveBeenCalledTimes(2);
+    expect(workspace.state.repositories[repository.id].snapshot).toBe(snapshot);
+    expect(workspace.state.fileContentRevisions[repository.id]).toEqual({});
+    workspace.dispose();
+  });
+
+  it.each(["legacy", "external"] as const)("restores object-property IDs in %s mode without inherited entries", async (mode) => {
+    const { workspace, client, metadata, repository, snapshot } = setup(mode);
+    const ids = ["constructor", "__proto__", "toString"];
+    const catalog = ids.map((id) => ({ ...repository, id, name: id + " cached" }));
+    await metadata.save({ environmentId: workspace.environmentId }, {
+      schemaVersion: 1, openRepositoryIds: ids, activeRepositoryId: ids[1], recentRepositories: [],
+    });
+    await workspace.restorePlaceholders(catalog);
+    if (mode === "external") workspace.setRepositoryTargets(ids, ids[1]);
+    expect(ids.map((id) => workspace.state.repositories[id].repository)).toEqual(catalog);
+    client.listRepositories.mockResolvedValueOnce(catalog);
+    client.refreshRepositories.mockResolvedValueOnce({ repositories: catalog.map((repository) => ({
+      repositoryId: repository.id, repository, snapshot,
+    })) });
+    if (mode === "external") await workspace.hydrate();
+    else await workspace.restore();
+    expect(client.refreshRepositories).toHaveBeenCalledExactlyOnceWith(ids, expect.any(AbortSignal));
+    for (const id of ids) {
+      expect(Object.hasOwn(workspace.state.repositories, id)).toBe(true);
+      expect(workspace.state.repositories[id].snapshot).toBe(snapshot);
+      expect(fileContentRevision(workspace.state, id, "__proto__")).toBe(0);
+      workspace.invalidateFileContent(id, ["__proto__"]);
+      expect(fileContentRevision(workspace.state, id, "__proto__")).toBe(1);
+    }
+    if (mode === "external") workspace.setRepositoryTargets([]);
+    else for (const id of ids) await workspace.closeRepository(id);
+    for (const id of ids) {
+      expect(workspace.state.repositories[id]).toBeUndefined();
+      expect(fileContentRevision(workspace.state, id, "__proto__")).toBe(0);
+    }
+    workspace.dispose();
+  });
+});
+
 describe("repository invalidations", () => {
+  it("keeps the requested checkout on a mismatched status or mutation reply and only reads the requested ID", async () => {
+    const { workspace, repository, client, snapshot } = await fixture();
+    const wrong = { ...repository, id: "wrong" };
+    const unexpected = { ...snapshot, status: { ...snapshot.status, ahead: 3 } };
+    client.getGitStatus.mockResolvedValueOnce({ repository: wrong, status: unexpected.status });
+    await workspace.refreshRepositoryStatus(repository.id);
+    expect(workspace.state.repositories[repository.id].error?.code).toBe("invalid_refresh_result");
+    expect(workspace.state.repositories[repository.id].repository).toEqual(repository);
+    expect(workspace.state.repositories[repository.id].snapshot).toBe(snapshot);
+    expect(client.refreshRepositories).not.toHaveBeenCalled();
+    client.refreshRepositories.mockRejectedValueOnce(new Error("offline"));
+    await workspace.applyMutationSnapshot(repository.id, wrong, unexpected);
+    expect(client.refreshRepositories).toHaveBeenCalledExactlyOnceWith([repository.id], expect.any(AbortSignal));
+    expect(workspace.state.repositories[repository.id].error?.message).toBe("offline");
+    expect(workspace.state.repositories[repository.id].repository).toEqual(repository);
+    expect(workspace.state.repositories[repository.id].snapshot).toBe(snapshot);
+    Object.assign(client, { getRepositorySnapshot: async () => ({ repository: wrong, snapshot: unexpected }) });
+    await expect(workspace.openKnownRepository("new")).rejects.toThrow("different repository");
+    expect(workspace.state.openRepositoryIds).toEqual([repository.id]);
+    workspace.dispose();
+  });
+
+  it.each(["success", "failure"])("settles a queued discard callback with an explicit status %s", async (outcome) => {
+    const { workspace, repository, client, emit } = await fixture();
+    const onError = vi.fn();
+    workspace.queueRepositoryStatusRefresh(repository.id, onError);
+    emit("status", repository.id, ["edited"]);
+    if (outcome === "failure") client.getGitStatus.mockRejectedValueOnce(new Error("explicit"));
+    await workspace.refreshRepositoryStatus(repository.id);
+    expect(workspace.state.fileContentRevisions[repository.id]).toEqual({ edited: 1 });
+    if (outcome === "failure") expect(onError).toHaveBeenCalledExactlyOnceWith({ message: "explicit", code: undefined });
+    else expect(onError).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(client.getGitStatus).toHaveBeenCalledOnce();
+    client.getGitStatus.mockRejectedValueOnce(new Error("unrelated"));
+    emit("status");
+    await vi.advanceTimersByTimeAsync(100);
+    expect(workspace.state.repositories[repository.id].error?.message).toBe("unrelated");
+    expect(onError).toHaveBeenCalledTimes(outcome === "failure" ? 1 : 0);
+    workspace.dispose();
+  });
+
+  it("keeps the discard callback for a new snapshot invalidation during the explicit status read", async () => {
+    const { workspace, repository, client, emit, snapshot } = await fixture();
+    const onError = vi.fn();
+    const read = Promise.withResolvers<Awaited<ReturnType<typeof client.getGitStatus>>>();
+    client.getGitStatus.mockReturnValueOnce(read.promise);
+    workspace.queueRepositoryStatusRefresh(repository.id, onError);
+    const explicit = workspace.refreshRepositoryStatus(repository.id);
+    await vi.advanceTimersByTimeAsync(0);
+    emit("snapshot", repository.id, ["changed"]);
+    read.resolve({ repository, status: snapshot.status });
+    await explicit;
+    expect(onError).not.toHaveBeenCalled();
+    client.refreshRepositories.mockRejectedValueOnce({ code: "unavailable", message: "follow-up" });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(onError).toHaveBeenCalledExactlyOnceWith({ code: "unavailable", message: "follow-up" });
+    expect(workspace.state.fileContentRevisions[repository.id]).toEqual({ changed: 1 });
+    workspace.dispose();
+  });
+
+  it("does not report a cached error for a status read superseded by a discard", async () => {
+    const { workspace, repository, client, snapshot } = await fixture();
+    client.getGitStatus.mockRejectedValueOnce(new Error("previous failure"));
+    await workspace.refreshRepositoryStatus(repository.id);
+    const onError = vi.fn();
+    workspace.queueRepositoryStatusRefresh(repository.id, onError);
+    const read = Promise.withResolvers<Awaited<ReturnType<typeof client.getGitStatus>>>();
+    client.getGitStatus.mockReturnValueOnce(read.promise);
+    const explicit = workspace.refreshRepositoryStatus(repository.id);
+    await vi.advanceTimersByTimeAsync(0);
+    const checkpoint = workspace.beginDiscard(repository.id);
+    read.resolve({ repository, status: snapshot.status });
+    await explicit;
+    workspace.reconcileDiscard(checkpoint, [], []);
+    expect(workspace.state.repositories[repository.id].error?.message).toBe("previous failure");
+    expect(onError).not.toHaveBeenCalled();
+    workspace.dispose();
+  });
+
+  it("does not let a previous session's explicit status settle the next session's callback", async () => {
+    const { workspace, repository, client, snapshot } = await fixture();
+    const old = Promise.withResolvers<Awaited<ReturnType<typeof client.getGitStatus>>>();
+    const current = Promise.withResolvers<Awaited<ReturnType<typeof client.getGitStatus>>>();
+    client.getGitStatus.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+    const oldError = vi.fn();
+    const currentError = vi.fn();
+    workspace.queueRepositoryStatusRefresh(repository.id, oldError);
+    const before = workspace.refreshRepositoryStatus(repository.id);
+    await vi.advanceTimersByTimeAsync(0);
+    workspace.stopUpdates();
+    workspace.startUpdates();
+    workspace.queueRepositoryStatusRefresh(repository.id, currentError);
+    const after = workspace.refreshRepositoryStatus(repository.id);
+    await vi.advanceTimersByTimeAsync(0);
+    old.resolve({ repository, status: snapshot.status });
+    await before;
+    current.reject(new Error("current"));
+    await after;
+    expect(oldError).not.toHaveBeenCalled();
+    expect(currentError).toHaveBeenCalledExactlyOnceWith({ message: "current", code: undefined });
+    workspace.dispose();
+  });
+
+  it("propagates busy and cancelled file prefetches so the same signature can be retried", async () => {
+    const { workspace, client, repository } = await fixture();
+    const prefetch = () => workspace.prefetchCommitFiles(repository.id, ["hash"]);
+    client.prefetchCommitFiles.mockRejectedValueOnce(new Error("busy"));
+    await expect(prefetch()).rejects.toThrow("busy");
+    client.prefetchCommitFiles.mockImplementationOnce((_id, _hashes, signal) =>
+      new Promise<void>((_resolve, reject) => signal.addEventListener("abort", () => reject(new Error("cancelled")))));
+    const pending = prefetch();
+    workspace.stopUpdates();
+    await expect(pending).rejects.toThrow("cancelled");
+    workspace.startUpdates();
+    await prefetch();
+    expect(client.prefetchCommitFiles).toHaveBeenCalledTimes(3);
+    workspace.dispose();
+    await expect(prefetch()).rejects.toThrow("disposed");
+    expect(client.prefetchCommitFiles).toHaveBeenCalledTimes(3);
+  });
+
+  it("refreshes immediately after reconnect and abandons the old batch and queued snapshot", async () => {
+    const f = await fixture();
+    const repository = f.workspace.state.repositories["repo-one"].repository;
+    const second = { ...repository, id: "repo-two", path: "/two", root: "/two" };
+    Object.assign(f.client, { getRepositorySnapshot: async () => ({ repository: second, snapshot: f.snapshot }) });
+    await f.workspace.openKnownRepository(second.id);
+    let finish!: (result: Awaited<ReturnType<typeof f.client.getGitStatus>>) => void;
+    f.client.getGitStatus.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    f.emit("status");
+    f.emit("status", second.id, ["old"]);
+    await vi.advanceTimersByTimeAsync(100);
+    const pending = f.workspace.applyMutationSnapshot(repository.id, repository, {
+      ...f.snapshot, status: { ...f.snapshot.status, currentBranch: "old" },
+    });
+    const refreshes = [
+      f.workspace.refreshRepositoryStatus(repository.id),
+      f.workspace.refreshRepository(repository.id),
+      f.workspace.refreshRepository(second.id),
+    ];
+    f.workspace.stopUpdates();
+    f.workspace.startUpdates();
+    f.emit("status", repository.id, ["new"]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(f.client.getGitStatus).toHaveBeenCalledTimes(2);
+    finish({ repository, status: f.snapshot.status });
+    await Promise.all([pending, ...refreshes]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(f.workspace.state.repositories[repository.id].snapshot?.status.currentBranch).toBe("main");
+    expect(f.workspace.state.fileContentRevisions[repository.id]).toEqual({ new: 1 });
+    expect(f.workspace.state.fileContentRevisions[second.id]).toBeUndefined();
+    expect(f.client.getGitStatus).toHaveBeenCalledTimes(2);
+    expect(f.client.refreshRepositories).not.toHaveBeenCalled();
+    f.workspace.dispose();
+  });
+
+  it("tracks file edits even when the path matches an object property", async () => {
+    const f = await fixture();
+    for (let revision = 1; revision <= 2; revision++) {
+      f.emit("status", "repo-one", ["__proto__", "constructor"]);
+      await vi.advanceTimersByTimeAsync(100);
+      const revisions = f.workspace.state.fileContentRevisions["repo-one"];
+      expect(revisions["__proto__"]).toBe(revision);
+      expect(revisions["constructor"]).toBe(revision);
+    }
+    f.workspace.dispose();
+  });
+
+  it("clears the opening flag when a watcher supersedes an open request", async () => {
+    const f = await fixture();
+    const repository = f.workspace.state.repositories["repo-one"].repository;
+    Object.assign(f.client, { getRepositorySnapshot: async () => {
+      f.emit("status");
+      return { repository, snapshot: f.snapshot };
+    } });
+    await f.workspace.openKnownRepository(repository.id);
+    expect(f.workspace.state.opening).toBe(false);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(f.client.getGitStatus).toHaveBeenCalledOnce();
+    f.workspace.dispose();
+  });
+
   it("opens another worktree in a new tab and rejects its canonical alias", async () => {
     const f = await fixture();
     const first = f.workspace.state.repositories["repo-one"].repository;
@@ -62,6 +416,33 @@ describe("repository invalidations", () => {
     expect(f.workspace.state.openRepositoryIds).toEqual(["repo-one", "repo-two"]);
     expect(f.workspace.state.activeRepositoryId).toBe("repo-two");
     f.workspace.dispose();
+  });
+  it("drops queued changes, discard state and file revisions when a standalone tab is switched away and reopened", async () => {
+    const { workspace, client, repository, snapshot, emit } = await fixture();
+    const second = { ...repository, id: "repo-two", path: "/two", root: "/two" };
+    Object.assign(client, {
+      openRepository: async () => ({ repository: second, snapshot }),
+      getRepositorySnapshot: async () => ({ repository, snapshot }),
+    });
+    const onError = vi.fn();
+    workspace.invalidateFileContent(repository.id, ["old"]);
+    emit("status");
+    workspace.queueRepositoryStatusRefresh(repository.id, onError);
+    const checkpoint = workspace.beginDiscard(repository.id);
+    await workspace.switchRepositoryPath(second.path, repository.id);
+    await workspace.openKnownRepository(repository.id);
+    workspace.reconcileDiscard(checkpoint, ["stale"], []);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(client.getGitStatus).not.toHaveBeenCalled();
+    expect(workspace.repositoryMetadataRevision(repository.id)).toBe(0);
+    expect(workspace.state.fileContentRevisions[repository.id]).toBeUndefined();
+    client.getGitStatus.mockRejectedValueOnce(new Error("new checkout failure"));
+    emit("status", repository.id, ["new"]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(client.getGitStatus).toHaveBeenCalledOnce();
+    expect(onError).not.toHaveBeenCalled();
+    expect(workspace.state.fileContentRevisions[repository.id]).toEqual({ new: 1 });
+    workspace.dispose();
   });
   it("parks a missing open repository until the user explicitly retries it", async () => {
     const f = await fixture("one", true, true);
@@ -215,6 +596,7 @@ describe("repository invalidations", () => {
     const f = await fixture();
     const remove = vi.fn();
     Object.assign(f.client, { removeRepository: remove });
+    expect(f.workspace.state.recentRepositories.map((entry) => entry.repositoryId)).toEqual(["repo-one"]);
     await f.workspace.forgetRepository("repo-one");
     expect(remove).not.toHaveBeenCalled();
     expect(f.workspace.state.openRepositoryIds).toEqual([]);
@@ -247,6 +629,44 @@ describe("repository invalidations", () => {
     f.emit("status", "repo-one", ["src/other.ts"]);
     await vi.advanceTimersByTimeAsync(100);
     expect(f.workspace.state.fileContentRevisions["repo-one"]).toEqual({ "src/open.ts": 1, "src/other.ts": 1 });
+    f.workspace.dispose();
+  });
+
+  it("treats a batch with invalid path hints as a possible metadata change", async () => {
+    const f = await fixture();
+    const previous = f.workspace.repositoryMetadataRevision("repo-one");
+    f.emit("status", "repo-one", ["src/valid.ts", ""]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(f.workspace.repositoryMetadataRevision("repo-one")).toBeGreaterThan(previous);
+    expect(f.workspace.state.fileContentRevisions["repo-one"]).toEqual({});
+    f.workspace.dispose();
+  });
+
+  it("refreshes a still-open diff after unfiltered index events and missed notifications", async () => {
+    const f = await fixture();
+    const revision = () => fileContentRevision(f.workspace.state, "repo-one", "open.txt");
+    const original = revision();
+    f.emit("status", "repo-one", ["open.txt"]);
+    await vi.advanceTimersByTimeAsync(100);
+    const targeted = revision();
+    expect(targeted).toBeGreaterThan(original);
+    f.emit("status", "repo-one", ["other.txt"]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(revision()).toBe(targeted);
+    f.emit("status", "repo-one", ["other.txt"]);
+    f.emit("status");
+    f.emit("status", "repo-one", ["another.txt"]);
+    await f.workspace.refreshRepositoryStatus("repo-one");
+    const afterIndex = revision();
+    expect(afterIndex).toBeGreaterThan(targeted);
+    expect(f.workspace.state.fileContentRevisions["repo-one"]).toEqual({});
+    f.gap();
+    await vi.advanceTimersByTimeAsync(100);
+    const recovered = revision();
+    expect(recovered).toBeGreaterThan(afterIndex);
+    f.emit("status", "repo-one", ["open.txt"]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(revision()).toBeGreaterThan(recovered);
     f.workspace.dispose();
   });
 
@@ -311,6 +731,22 @@ describe("repository invalidations", () => {
     expect(f.client.refreshRepositories).toHaveBeenCalledExactlyOnceWith(["repo-one"], expect.any(AbortSignal));
     expect(f.workspace.state.repositories["repo-one"].snapshot).toBe(f.snapshot);
     f.workspace.dispose();
+  });
+
+  it("cancels the queued verification when a mutation subscriber disconnects the session", async () => {
+    const { workspace, client, repository, snapshot } = await fixture();
+    const applied = { ...snapshot };
+    const unsubscribe = workspace.subscribe((state) => {
+      if (state.repositories[repository.id].snapshot !== applied) return;
+      unsubscribe();
+      workspace.stopUpdates();
+    });
+    await workspace.applyMutationSnapshot(repository.id, repository, applied);
+    workspace.startUpdates();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(client.refreshRepositories).not.toHaveBeenCalled();
+    expect(workspace.state.repositories[repository.id].snapshot).toBe(applied);
+    workspace.dispose();
   });
 
   it("revalidates after a watcher refresh completed before the mutation response", async () => {
@@ -381,6 +817,18 @@ describe("repository invalidations", () => {
     f.workspace.dispose();
   });
 
+  it("does not dispatch or leave busy state when a subscriber disposes the workspace at refresh start", async () => {
+    const { workspace, client, repository } = await fixture();
+    workspace.subscribe((state) => {
+      if (state.repositories[repository.id].refreshing) workspace.dispose();
+    });
+    const result = await workspace.refreshRepository(repository.id);
+    expect(result.refreshing).toBe(false);
+    expect(result.repositories[repository.id].refreshing).toBe(false);
+    expect(client.refreshRepositories).not.toHaveBeenCalled();
+    expect(workspace["requestGenerations"].size).toBe(0);
+  });
+
   it("drops an old session's in-flight status result on disconnect", async () => {
     const f = await fixture();
     let resolve!: (result: Awaited<ReturnType<typeof f.client.getGitStatus>>) => void;
@@ -397,7 +845,7 @@ describe("repository invalidations", () => {
     f.workspace.dispose();
   });
 
-  it("does not recreate removed metadata when a pending load finishes after disposal", async () => {
+  it("does not save metadata when a pending load finishes after disposal", async () => {
     let finishLoad!: (value: null) => void;
     const metadata = {
       load: vi.fn(() => new Promise<null>((resolve) => { finishLoad = resolve; })),
@@ -408,10 +856,43 @@ describe("repository invalidations", () => {
     const pending = workspace.removeRecentRepository("repo");
     await vi.waitFor(() => expect(metadata.load).toHaveBeenCalledOnce());
     workspace.dispose();
-    await metadata.remove();
     finishLoad(null);
     await pending;
     expect(metadata.save).not.toHaveBeenCalled();
+  });
+
+  it("keeps refreshes independent of storage quota and recovers after a queued metadata write rejects", async () => {
+    const { workspace, repository, metadata, snapshot, client } = setup("external");
+    const identity = { environmentId: workspace.environmentId };
+    const original = await metadata.load(identity);
+    await workspace.restorePlaceholders();
+    workspace.setRepositoryTargets([repository.id, "another"], "another");
+    const save = vi.spyOn(metadata, "save").mockRejectedValueOnce(new Error("quota"));
+    const fresh = { ...snapshot, status: { ...snapshot.status, currentBranch: "fresh" } };
+    client.refreshRepositories.mockResolvedValueOnce({ repositories: [{ repositoryId: repository.id, repository, snapshot: fresh }] });
+    const refreshed = await workspace.refreshRepository(repository.id);
+    expect(refreshed.repositories[repository.id].snapshot).toBe(fresh);
+    expect(save).not.toHaveBeenCalled();
+    const first = workspace.removeRecentRepository(repository.id);
+    const retry = workspace.removeRecentRepository(repository.id);
+    await expect(first).rejects.toThrow("quota");
+    await retry;
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(await metadata.load(identity)).toEqual({ ...original, recentRepositories: [] });
+    workspace.dispose();
+  });
+
+  it("shares an outstanding metadata load, retries a failure and caches a successful miss", async () => {
+    const { workspace, metadata } = setup("external");
+    const load = vi.spyOn(metadata, "load").mockRejectedValueOnce(new Error("read failed")).mockResolvedValueOnce(null);
+    const attempts = await Promise.allSettled([workspace.restorePlaceholders(), workspace.restorePlaceholders()]);
+    expect(attempts.map((result) => result.status)).toEqual(["rejected", "rejected"]);
+    expect(load).toHaveBeenCalledOnce();
+    await workspace.restorePlaceholders();
+    await workspace.restorePlaceholders();
+    expect(workspace.state.recentRepositories).toEqual([]);
+    expect(load).toHaveBeenCalledTimes(2);
+    workspace.dispose();
   });
 
   it("keeps the previous polling cadence for servers without watch support", async () => {

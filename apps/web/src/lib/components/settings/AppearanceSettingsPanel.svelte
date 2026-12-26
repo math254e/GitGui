@@ -11,12 +11,9 @@
     installCustomTheme,
     removeCustomTheme,
     themeIdFromName,
-    updateCustomTheme,
   } from "$lib/theme/themePalette";
   import { themeStore } from "$lib/theme/useTheme";
   import type {
-    ThemeAppearance,
-    ThemeColors,
     ThemeDefinition as RuntimeThemeDefinition,
     ThemePreferenceMode,
     ThemeSnapshot,
@@ -25,15 +22,13 @@
   import ThemeDeleteDialog from "$lib/components/settings/ThemeDeleteDialog.svelte";
   import ThemeEditorPanel from "$lib/components/settings/ThemeEditorPanel.svelte";
   import ThemeImportDialog from "$lib/components/settings/ThemeImportDialog.svelte";
-  import type {
-    ThemeDefinition as PreviewThemeDefinition,
-    ThemePalette,
-  } from "$lib/components/settings/theme-types";
+  import type { ThemeDefinition as PreviewThemeDefinition } from "$lib/components/settings/theme-types";
 
+  const themeLengthLimit = 48;
   let themeNotice = $state("");
   let showThemeEditor = $state(false);
   let showThemeImport = $state(false);
-  let editingTheme = $state<RuntimeThemeDefinition | null>(null);
+  let previewActive = false;
   let removeThemeTarget = $state<RuntimeThemeDefinition | null>(null);
   let themeSnapshot = $state<ThemeSnapshot>(themeStore.getSnapshot());
   let customThemes = $state<ReadonlyArray<RuntimeThemeDefinition>>(getCustomThemes());
@@ -45,6 +40,7 @@
 
   onDestroy(() => {
     unsubscribeTheme();
+    if (previewActive) themeStore.refreshTheme();
   });
 
   const allThemes = $derived([...BUILT_IN_THEMES.filter((theme) => !customThemes.some((custom) => custom.id === theme.id)), ...customThemes]);
@@ -54,42 +50,15 @@
     dark: themeSnapshot.themeHalves?.dark ?? themeSnapshot.theme,
   });
 
-  function toPreviewPalette(colors: ThemeColors): ThemePalette {
-    return {
-      canvas: colors.canvas,
-      sidebar: colors.sidebar,
-      sidebarForeground: colors.sidebarForeground,
-      sidebarMutedForeground: colors.sidebarMutedForeground,
-      sidebarBorder: colors.sidebarBorder,
-      sidebarRowHover: colors.sidebarRowHover,
-      sidebarRowSelected: colors.sidebarRowSelected,
-      surface: colors.surface,
-      surfaceRaised: colors.surfaceRaised,
-      surfaceOverlay: colors.surfaceOverlay,
-      text: colors.text,
-      textMuted: colors.textMuted,
-      border: colors.border,
-      accent: colors.accent,
-      accentForeground: colors.accentForeground,
-      accentSurface: colors.accentSurface,
-      messageSurface: colors.messageSurface,
-      messageAction: colors.messageAction,
-    };
-  }
-
   function toPreviewTheme(theme: RuntimeThemeDefinition): PreviewThemeDefinition {
-    const light = getThemeColorsForMode(theme, "light") ?? theme.colors;
-    const dark = getThemeColorsForMode(theme, "dark") ?? theme.colors;
+    const light = getThemeColorsForMode(theme, "light");
+    const dark = getThemeColorsForMode(theme, "dark");
 
     return {
       id: theme.id,
       label: theme.label,
-      colors: {
-        light: toPreviewPalette(light),
-        dark: toPreviewPalette(dark),
-      },
-      collection: theme.collection?.id,
-      managed: theme.managed,
+      colors: { light: light ?? theme.colors, dark: dark ?? theme.colors },
+      singleAppearance: light && dark ? undefined : theme.appearance,
       removable: customThemes.some((customTheme) => customTheme.id === theme.id),
     };
   }
@@ -105,9 +74,20 @@
   function selectTheme(themeId: string, appearance: ThemePreferenceMode) {
     const saved = appearance === "system"
       ? themeStore.setTheme(themeId)
-      : themeStore.setThemeHalf(appearance as ThemeAppearance, themeId);
+      : themeStore.setThemeHalf(appearance, themeId);
 
     themeNotice = saved ? "" : "The theme selection could not be saved.";
+  }
+
+  function installAndSelectTheme(theme: RuntimeThemeDefinition, notice = "") {
+    installCustomTheme(theme);
+    if (themeStore.setTheme(theme.id)) {
+      themeNotice = notice;
+    } else {
+      // The library changed even though selection failed. Also clear any live preview.
+      themeStore.refreshTheme();
+      themeNotice = "The theme was saved, but it could not be selected.";
+    }
   }
 
   function duplicateTheme(themeId: string) {
@@ -115,23 +95,26 @@
     if (!source) return;
 
     const existingIds = new Set(allThemes.map((theme) => theme.id));
-    let copyId = themeIdFromName(`${source.label}-copy`);
-    let suffix = 2;
-    while (existingIds.has(copyId)) {
-      copyId = themeIdFromName(`${source.label}-copy-${suffix}`);
-      suffix += 1;
-    }
+    const slug = themeIdFromName(source.label);
+    let copyId: string;
+    let copyNumber = 0;
+    do {
+      copyNumber += 1;
+      // Truncating after appending the suffix can produce the same ID forever.
+      const suffix = copyNumber === 1 ? "-copy" : `-copy-${copyNumber}`;
+      copyId = slug.slice(0, themeLengthLimit - suffix.length).replace(/-+$/, "") + suffix;
+    } while (existingIds.has(copyId));
+    const labelSuffix = copyNumber === 1 ? " Copy" : ` Copy ${copyNumber}`;
+    const label = source.label.slice(0, themeLengthLimit - labelSuffix.length)
+      .replace(/[\uD800-\uDBFF]$/, "").trimEnd() + labelSuffix;
 
     try {
-      installCustomTheme({
+      installAndSelectTheme({
         ...source,
         id: copyId,
-        label: `${source.label} Copy`,
+        label,
         managed: false,
-      });
-      customThemes = getCustomThemes();
-      themeStore.setTheme(copyId);
-      themeNotice = `${source.label} copied.`;
+      }, `${source.label} copied.`);
     } catch {
       themeNotice = "That theme could not be copied.";
     }
@@ -150,22 +133,17 @@
     removeThemeTarget = null;
 
     try {
-      const baseIsActive = themeSnapshot.theme === target.id;
-      if (baseIsActive) {
-        if (!themeStore.setTheme(DEFAULT_THEME_ID)) {
-          throw new Error("The active theme could not be changed.");
-        }
-      } else {
-        for (const appearance of ["light", "dark"] as const) {
-          if (themeSnapshot.themeHalves?.[appearance] !== target.id) continue;
-          if (!themeStore.setThemeHalf(appearance, null)) {
-            throw new Error("The active theme variant could not be changed.");
-          }
+      if (themeSnapshot.theme === target.id && !themeStore.setTheme(DEFAULT_THEME_ID, { preserveHalves: true })) {
+        throw new Error("The active theme could not be changed.");
+      }
+      for (const appearance of ["light", "dark"] as const) {
+        if (themeSnapshot.themeHalves?.[appearance] !== target.id) continue;
+        if (!themeStore.setThemeHalf(appearance, null)) {
+          throw new Error("The active theme variant could not be changed.");
         }
       }
 
       removeCustomTheme(target.id);
-      customThemes = getCustomThemes();
       themeStore.refreshTheme();
       toast.success(`${target.label} removed`);
     } catch (error) {
@@ -174,7 +152,6 @@
   }
 
   function openThemeEditor() {
-    editingTheme = null;
     showThemeEditor = true;
     themeNotice = "";
   }
@@ -186,20 +163,15 @@
 
   function closeThemeEditor() {
     showThemeEditor = false;
-    editingTheme = null;
+    previewActive = false;
     themeStore.refreshTheme();
   }
 
   function saveTheme(theme: RuntimeThemeDefinition) {
-    const updating = editingTheme !== null;
     showThemeEditor = false;
-    editingTheme = null;
+    previewActive = false;
     try {
-      if (updating) updateCustomTheme(theme);
-      else installCustomTheme(theme);
-      customThemes = getCustomThemes();
-      themeStore.setTheme(theme.id);
-      themeStore.refreshTheme();
+      installAndSelectTheme(theme);
       toast.success(`${theme.label} saved`);
     } catch (error) {
       themeStore.refreshTheme();
@@ -208,11 +180,8 @@
   }
 
   function importTheme(theme: RuntimeThemeDefinition) {
-    showThemeImport = false;
     try {
-      installCustomTheme(theme);
-      customThemes = getCustomThemes();
-      themeStore.setTheme(theme.id);
+      installAndSelectTheme(theme);
       toast.success(`${theme.label} imported`);
     } catch (error) {
       toast.error("Could not import theme", { description: error instanceof Error ? error.message : "That theme could not be imported." });
@@ -220,24 +189,22 @@
   }
 </script>
 
-        <ThemeAppearancePanel
-          themes={previewThemes}
-          selectedThemeId={themeSnapshot.theme}
-          selectedThemeIds={selectedThemeIds}
-          appearanceMode={themeSnapshot.appearanceMode}
-          selectedThemeAppearance={themeSnapshot.appearanceMode}
-          onAppearanceModeChange={setAppearanceMode}
-          onThemeSelect={selectTheme}
-          onCreateTheme={openThemeEditor}
-          onImportTheme={openThemeImport}
-          onDuplicateTheme={duplicateTheme}
-          onRemoveTheme={requestRemoveTheme}
-        />
-        {#if themeNotice}
-          <p class="mx-auto max-w-[1080px] px-5 pb-6 text-sm text-[var(--app-theme-text-muted)] sm:px-8 lg:px-12" aria-live="polite">
-            {themeNotice}
-          </p>
-        {/if}
+<ThemeAppearancePanel
+  themes={previewThemes}
+  {selectedThemeIds}
+  appearanceMode={themeSnapshot.appearanceMode}
+  onAppearanceModeChange={setAppearanceMode}
+  onThemeSelect={selectTheme}
+  onCreateTheme={openThemeEditor}
+  onImportTheme={openThemeImport}
+  onDuplicateTheme={duplicateTheme}
+  onRemoveTheme={requestRemoveTheme}
+/>
+{#if themeNotice}
+  <p class="mx-auto max-w-[1080px] px-5 pb-6 text-sm text-[var(--app-theme-text-muted)] sm:px-8 lg:px-12" aria-live="polite">
+    {themeNotice}
+  </p>
+{/if}
 
 <ThemeImportDialog
   open={showThemeImport}
@@ -247,15 +214,16 @@
 
 <ThemeEditorPanel
   open={showThemeEditor}
-  theme={editingTheme}
   onCancel={closeThemeEditor}
-  onPreview={applyThemeColorPreview}
+  onPreview={(colors, appearance) => {
+    previewActive = true;
+    applyThemeColorPreview(colors, appearance);
+  }}
   onSave={saveTheme}
 />
 
 <ThemeDeleteDialog
-  open={removeThemeTarget !== null}
   theme={removeThemeTarget}
   onCancel={() => (removeThemeTarget = null)}
   onConfirm={confirmRemoveTheme}
-/> 
+/>

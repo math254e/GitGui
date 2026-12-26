@@ -1,6 +1,7 @@
 pub mod git {
     pub mod cache;
     pub mod command;
+    pub mod conflict;
     #[cfg(test)]
     mod file_view_measurement;
     #[cfg(test)]

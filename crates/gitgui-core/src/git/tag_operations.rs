@@ -1,6 +1,6 @@
-use super::command::{git_command, GitCommand, GitError};
-use super::operations::change_tag_refs;
-use super::stash::{invalid, is_oid, read_git};
+use super::command::{error as invalid, git_command, GitCommand, GitError};
+use super::operations::{change_tag_refs, object_id_len, symbolic_head};
+use super::stash::{is_oid, read_git};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -19,6 +19,7 @@ pub struct TagFetchOutcome {
     pub conflicts: Vec<TagFetchConflict>,
 }
 pub struct PushOutcome {
+    pub rejected_upstream: Option<String>,
     pub tag_error: Option<String>,
 }
 pub struct TagDetails {
@@ -53,11 +54,10 @@ impl SyncConfig {
                     .push(value.to_owned());
             }
         }
-        let branch = match git(root, &["symbolic-ref", "--quiet", "HEAD"]) {
-            Ok(value) => value.trim().strip_prefix("refs/heads/").map(str::to_owned),
-            Err(error) if error.status == Some(1) => None,
-            Err(error) => return Err(error),
-        };
+        let branch = symbolic_head(Path::new(root))?
+            .as_deref()
+            .and_then(|reference| reference.strip_prefix("refs/heads/"))
+            .map(str::to_owned);
         let mut config = Self {
             values,
             branch,
@@ -85,39 +85,55 @@ impl SyncConfig {
         let remote = selected
             .or_else(|| names.contains(&"origin").then_some("origin"))
             .or_else(|| (names.len() == 1).then(|| names[0]))
-            .ok_or_else(|| invalid("Configure a default remote before syncing tags"))?;
+            .ok_or_else(|| {
+                invalid(
+                    "Add a remote or choose a default remote for this repository before syncing",
+                )
+            })?;
         if !names.contains(&remote) {
             return Err(invalid("The configured remote is not a named Git remote"));
         }
         config.remote = remote.to_owned();
         Ok(config)
     }
-    fn get(&self, key: &str) -> Option<&str> {
-        self.values.get(key)?.last().map(String::as_str)
+    fn all(&self, key: &str) -> &[String] {
+        self.values.get(key).map(Vec::as_slice).unwrap_or_default()
     }
-    fn specs(&self, kind: &str) -> Vec<String> {
-        self.values
-            .get(&format!("remote.{}.{kind}", self.remote))
-            .cloned()
-            .unwrap_or_default()
+    fn get(&self, key: &str) -> Option<&str> {
+        self.all(key).last().map(String::as_str)
+    }
+    fn specs(&self, kind: &str) -> &[String] {
+        self.all(&format!("remote.{}.{kind}", self.remote))
     }
     fn push_specs(&self) -> Result<(Vec<String>, bool), GitError> {
-        let configured = self.specs("push");
-        if !configured.is_empty() {
-            return Ok((configured, false));
-        }
         let Some(branch) = &self.branch else {
             return Ok((vec![], false));
         };
+        let configured = self.specs("push");
+        if !configured.is_empty() {
+            return Ok((configured.to_vec(), false));
+        }
         let mode = self.get("push.default").unwrap_or("simple");
         let source = format!("refs/heads/{branch}");
-        let upstream = self.get(&format!("branch.{branch}.merge"));
+        let upstreams = self.all(&format!("branch.{branch}.merge"));
         let triangular = self
             .get(&format!("branch.{branch}.remote"))
             .is_some_and(|remote| remote != self.remote);
-        let auto = self
-            .get("push.autosetupremote")
-            .is_some_and(|value| matches!(value, "true" | "yes" | "1"));
+        if !triangular && matches!(mode, "simple" | "upstream" | "tracking") && upstreams.len() > 1
+        {
+            return Err(invalid("The current branch has multiple upstream branches"));
+        }
+        let upstream = upstreams.first().map(String::as_str);
+        // A first Push publishes this branch and establishes tracking. Respect
+        // an explicit opt-out, custom push mappings and triangular workflows.
+        let auto =
+            self.get("push.autosetupremote")
+                .map_or(mode == "simple" && !triangular, |value| {
+                    matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "true" | "yes" | "on" | "1"
+                    )
+                });
         let dest = match mode {
             "matching" => return Ok((vec![":".to_owned()], false)),
             "nothing" => return Ok((vec![], false)),
@@ -139,8 +155,25 @@ impl SyncConfig {
     }
 }
 
+// Ask Git to expand URL rewrites only after a candidate upstream rejection.
+// The URLs may contain credentials, so never return them or Git's diagnostics.
+fn same_push_and_fetch_url(root: &str, remote: &str) -> bool {
+    let path = Path::new(root);
+    let Ok(push) = GitCommand::run_strict(
+        &["remote", "get-url", "--push", "--all", "--", remote],
+        path,
+    ) else {
+        return false;
+    };
+    push.lines().count() == 1
+        && !push.trim().is_empty()
+        && GitCommand::run_strict(&["remote", "get-url", "--all", "--", remote], path)
+            .is_ok_and(|fetch| fetch == push)
+}
+
 fn capture(root: &str, args: &[String]) -> Result<(bool, String), GitError> {
     let output = git_command()
+        .env("LC_ALL", "C")
         .current_dir(root)
         .args(args)
         .output()
@@ -202,7 +235,11 @@ pub fn checkout(root: &str, name: &str, expected: &str) -> Result<(), GitError> 
     if !is_oid(commit.trim()) {
         return Err(invalid("This tag does not point to a commit"));
     }
-    git(root, &["switch", "--detach", commit.trim()]).map(|_| ())
+    git(
+        root,
+        &["switch", "--no-overwrite-ignore", "--detach", commit.trim()],
+    )
+    .map(|_| ())
 }
 
 pub fn push_tag(root: &str, name: &str, expected: &str) -> Result<(), GitError> {
@@ -233,33 +270,83 @@ pub fn push(root: &str) -> Result<PushOutcome, GitError> {
     if set_upstream {
         args.push("--set-upstream".to_owned());
     }
-    args.extend(["--".to_owned(), config.remote]);
+    args.extend(["--".to_owned(), config.remote.clone()]);
     args.extend(specs);
     let (success, output) = capture(root, &args)?;
-    if !success
-        && !output
-            .lines()
-            .any(|line| line.starts_with(['*', '+', ' ', '-']))
-    {
-        return Err(invalid(
-            "Push failed. Check the remote connection and whether remote refs reject your changes.",
-        ));
+    if success {
+        return Ok(PushOutcome {
+            tag_error: None,
+            rejected_upstream: None,
+        });
     }
-    Ok(PushOutcome { tag_error: (!success).then(|| "Some refs were pushed, but other refs were rejected. Existing remote tags were not overwritten.".to_owned()) })
+    // Porcelain gives a tab-separated status for each ref. Offer Pull only
+    // when it would integrate the exact upstream that refused this branch.
+    let rejected_upstream = config
+        .branch
+        .as_ref()
+        .filter(|branch| {
+            let [destination] = config.all(&format!("branch.{branch}.merge")) else {
+                return false;
+            };
+            let [remote] = config.all(&format!("branch.{branch}.remote")) else {
+                return false;
+            };
+            if remote != &config.remote
+                || config.get(&format!("remote.{remote}.pushurl")).is_some()
+                || !config.specs("push").is_empty()
+            {
+                return false;
+            }
+            let refs = format!("refs/heads/{branch}:{destination}");
+            output.lines().any(|line| {
+                let mut fields = line.split('\t');
+                fields.next() == Some("!")
+                    && fields.next() == Some(refs.as_str())
+                    && matches!(
+                        fields.next(),
+                        Some("[rejected] (fetch first)" | "[rejected] (non-fast-forward)")
+                    )
+            }) && same_push_and_fetch_url(root, remote)
+        })
+        .cloned();
+    let partial = output.lines().any(|line| {
+        line.as_bytes().get(1) == Some(&b'\t') && line.starts_with(['*', '+', ' ', '-'])
+    });
+    let warning = match (rejected_upstream.is_some(), partial) {
+        (true, true) => "Some refs were pushed. Pull the upstream changes before pushing this branch again.",
+        (true, false) => "Pull the upstream changes before pushing this branch again.",
+        (false, true) => "Some refs were pushed, but other refs were rejected. Existing remote tags were not overwritten.",
+        (false, false) => return Err(invalid("Push failed. Check the remote connection and whether remote refs reject your changes.")),
+    };
+    Ok(PushOutcome {
+        rejected_upstream,
+        tag_error: Some(warning.to_owned()),
+    })
+}
+
+fn fetch_writes_local_tags(spec: &str) -> bool {
+    let Some((_, destination)) = spec.split_once(':') else {
+        return false;
+    };
+    // A wildcard can consume slashes and complete the namespace, even in
+    // "refs/*ags/v1". Git also accepts the shorthand "tags/v1".
+    ["refs/tags/", "tags/"].iter().any(|namespace| {
+        destination.starts_with(namespace)
+            || destination
+                .split_once('*')
+                .is_some_and(|(prefix, _)| namespace.starts_with(prefix))
+    })
 }
 
 pub fn fetch(root: &str) -> Result<TagFetchOutcome, GitError> {
     let config = SyncConfig::load(root, false)?;
-    let mut specs = config.specs("fetch");
+    let mut specs = config.specs("fetch").to_vec();
     specs.retain(|spec| {
         !spec
             .trim_start_matches(['+', '^'])
             .starts_with("refs/tags/")
     });
-    if specs.iter().any(|spec| {
-        spec.split_once(':')
-            .is_some_and(|(_, dest)| dest.starts_with("refs/tags/") || dest == "refs/*")
-    }) {
+    if specs.iter().any(|spec| fetch_writes_local_tags(spec)) {
         return Err(invalid(
             "Fetch mappings that write local tags require a remote-tracking branch mapping",
         ));
@@ -282,7 +369,7 @@ pub fn fetch(root: &str) -> Result<TagFetchOutcome, GitError> {
     let mut conflicts = Vec::new();
     let mut other_rejection = false;
     for line in output.lines().filter(|line| line.starts_with('!')) {
-        let parts = line.split_whitespace().collect::<Vec<_>>();
+        let parts = line.split_ascii_whitespace().collect::<Vec<_>>();
         if parts.len() == 4
             && parts[3].starts_with("refs/tags/")
             && is_oid(parts[1])
@@ -314,14 +401,16 @@ pub fn apply_fetched_tags(root: &str, conflicts: &[TagFetchConflict]) -> Result<
     if conflicts.is_empty() || conflicts.len() > 16_384 {
         return Err(invalid("Select between 1 and 16384 tags"));
     }
+    // update-ref also accepts abbreviated object names. Check the storage
+    // format once so a 40-digit SHA-256 prefix cannot pass as a SHA-1 ID.
+    let width = object_id_len(root)?;
+    let valid_id = |id: &str| id.len() == width && is_oid(id) && id.bytes().any(|b| b != b'0');
     let mut names = HashSet::new();
     let mut references = Vec::new();
     let mut commands = String::new();
     for conflict in conflicts {
-        if !is_oid(&conflict.local_object_id)
-            || !is_oid(&conflict.remote_object_id)
-            || conflict.local_object_id.bytes().all(|b| b == b'0')
-            || conflict.remote_object_id.bytes().all(|b| b == b'0')
+        if !valid_id(&conflict.local_object_id)
+            || !valid_id(&conflict.remote_object_id)
             || !names.insert(&conflict.name)
         {
             return Err(invalid("Invalid reviewed tag replacement"));
@@ -350,24 +439,26 @@ pub fn details(root: &str, name: &str, expected: &str) -> Result<TagDetails, Git
         ));
     }
     let annotated = fields[2] == "tag";
-    let contents = fields[5].trim();
-    let signature = [
+    let contents = fields[5];
+    let markers = [
         "-----BEGIN PGP SIGNATURE-----",
+        "-----BEGIN PGP MESSAGE-----",
         "-----BEGIN SSH SIGNATURE-----",
         "-----BEGIN SIGNED MESSAGE-----",
-    ]
-    .iter()
-    .filter_map(|marker| contents.find(marker))
-    .min();
+    ];
+    // Git recognizes signature armor only at the beginning of a line.
+    let mut message_len = 0;
+    for line in contents.split_inclusive('\n') {
+        if markers.iter().any(|marker| line.starts_with(marker)) {
+            break;
+        }
+        message_len += line.len();
+    }
     Ok(TagDetails {
         annotated,
-        message: annotated.then(|| {
-            contents[..signature.unwrap_or(contents.len())]
-                .trim()
-                .to_owned()
-        }),
+        message: annotated.then(|| contents[..message_len].trim().to_owned()),
         tagger: (!fields[3].is_empty()).then(|| fields[3].to_owned()),
         timestamp: fields[4].parse().ok(),
-        has_signature: annotated && signature.is_some(),
+        has_signature: annotated && message_len < contents.len(),
     })
 }

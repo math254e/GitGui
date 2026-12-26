@@ -1,5 +1,4 @@
 import type {
-  ProtocolError,
   RepositoryRefreshItem,
   RepositorySnapshot,
   RepositorySummary,
@@ -9,7 +8,7 @@ import { assertRepositoryId, GitGuiClient } from "@gitgui/client-runtime";
 import { CheckoutAlreadyOpenError } from "@gitgui/client-runtime/workspace";
 import {
   createEmptyWorkspaceMetadata,
-  InMemoryWorkspaceMetadataAdapter,
+  isWorkspaceId,
   type WorkspaceMetadata,
   type WorkspaceMetadataAdapter,
   type WorkspaceMetadataIdentity,
@@ -44,16 +43,25 @@ export interface ClientWorkspaceState {
   activeRepositoryId: string | null;
   repositories: Record<string, WorkspaceRepositoryState>;
   fileContentRevisions: Record<string, Record<string, number>>;
+  fileContentEpochs?: Record<string, number>;
   restoring: boolean;
   opening: boolean;
   refreshing: boolean;
   error?: WorkspaceRepositoryError;
 }
 
+/** An unfiltered index/working tree event invalidates even a preview whose
+ * status letters stayed the same. Targeted edits still leave other files alone. */
+export function fileContentRevision(state: ClientWorkspaceState | null, id: string, path: string): number {
+  const revision = state?.fileContentRevisions[id]?.[path];
+  const epoch = state?.fileContentEpochs?.[id];
+  return (typeof epoch === "number" ? epoch : 0) + (typeof revision === "number" ? revision : 0);
+}
+
 export interface ClientWorkspaceOptions {
   client: GitGuiClient;
   identity: WorkspaceMetadataIdentity;
-  metadataAdapter?: WorkspaceMetadataAdapter;
+  metadataAdapter: WorkspaceMetadataAdapter;
   recentLimit?: number;
   /** External mode projects the application coordinator's reads; it never writes tabs. */
   tabOwnership?: "legacy" | "external";
@@ -79,14 +87,15 @@ export class ClientWorkspace {
   private readonly requestGenerations = new Map<string, number>();
   private metadataWrite: Promise<void> = Promise.resolve();
   private metadataLoad?: Promise<WorkspaceMetadata>;
-  private metadataLoaded = false;
   private metadata?: WorkspaceMetadata;
   private stateOperation: Promise<void> = Promise.resolve();
   private lifecycleGeneration = 0;
   private readRequests = new AbortController();
   private nextRequestGeneration = 0;
   private readonly pendingChanges = new Map<string, RepositoryChangeKind>();
-  private readonly pendingStatusPaths = new Map<string, Set<string>>();
+  // null means a broad invalidation and dominates any coalesced path hints.
+  private readonly pendingStatusPaths = new Map<string, Set<string> | null>();
+  private nextContentRevision = 0;
   private readonly discardCheckpoints = new Map<string, DiscardCheckpoint>();
   private readonly statusRefreshErrors = new Map<string, (error: WorkspaceRepositoryError) => void>();
   private readonly metadataRevisions = new Map<string, number>();
@@ -103,7 +112,7 @@ export class ClientWorkspace {
     this.client = options.client;
     this.identity = { ...options.identity };
     this.environmentId = options.identity.environmentId;
-    this.metadataAdapter = options.metadataAdapter ?? new InMemoryWorkspaceMetadataAdapter();
+    this.metadataAdapter = options.metadataAdapter;
     this.recentLimit = options.recentLimit ?? DEFAULT_RECENT_LIMIT;
     this.tabOwnership = options.tabOwnership ?? "legacy";
     if (!Number.isInteger(this.recentLimit) || this.recentLimit <= 0) throw new RangeError("recentLimit must be positive");
@@ -112,8 +121,8 @@ export class ClientWorkspace {
       openRepositoryIds: [],
       recentRepositories: [],
       activeRepositoryId: null,
-      repositories: {},
-      fileContentRevisions: {},
+      repositories: Object.create(null),
+      fileContentRevisions: Object.create(null),
       restoring: false,
       opening: false,
       refreshing: false,
@@ -140,12 +149,14 @@ export class ClientWorkspace {
         const { repositoryId, kind, paths } = payload;
         if (typeof repositoryId === "string" && (kind === "status" || kind === "snapshot")) {
           if (this.disposed || !this._state.openRepositoryIds.includes(repositoryId)) return;
+          const targeted = Array.isArray(paths) && paths.length > 0
+            && paths.every((path): path is string => typeof path === "string" && path.length > 0);
           // Unfiltered status events also cover index and merge/rebase metadata.
           // A targeted worktree edit must not enqueue a passive amend review.
-          if (kind === "status" && (!Array.isArray(paths) || !paths.length)) {
+          if (kind === "status" && !targeted) {
             this.metadataRevisions.set(repositoryId, this.repositoryMetadataRevision(repositoryId) + 1);
           }
-          this.invalidate(repositoryId, kind, Array.isArray(paths) ? paths.filter((path): path is string => typeof path === "string") : []);
+          this.invalidate(repositoryId, kind, targeted ? paths : null);
         }
       }),
       this.client.onSequenceGap(() => this.revalidate()),
@@ -158,14 +169,15 @@ export class ClientWorkspace {
   revalidate(): void {
     if (!this.updateSubscriptions.length) return;
     for (const id of this._state.openRepositoryIds) {
-      if (!this._state.repositories[id]?.repository.missing) this.invalidate(id, "snapshot");
+      if (!this._state.repositories[id]?.repository.missing) this.invalidate(id, "snapshot", null);
     }
   }
 
   dispose(): void {
+    if (this.disposed) return;
     this.disposed = true;
-    this.stopUpdates();
     this.listeners.clear();
+    this.stopUpdates();
   }
 
   stopUpdates(): void {
@@ -177,6 +189,7 @@ export class ClientWorkspace {
     clearTimeout(this.updateTimer);
     this.updateTimer = undefined;
     clearInterval(this.recoveryTimer);
+    this.requestGenerations.clear();
     this.pendingChanges.clear();
     this.pendingStatusPaths.clear();
     this.discardCheckpoints.clear();
@@ -185,27 +198,28 @@ export class ClientWorkspace {
     // Interrupted reads belong to the old session. They must not keep a new
     // generation behind a hung Promise or leave its loading indicators set.
     this.stateOperation = Promise.resolve();
+    this.applyingChanges = false;
     this.updateRepositories(this._state.openRepositoryIds, (repository) => ({ ...repository, loading: false, refreshing: false }));
-    this.update({ opening: false, refreshing: false, restoring: false });
+    this.replace({ opening: false, refreshing: false, restoring: false });
   }
 
   /** Restore local placeholders before any network access, including while offline. */
   async restorePlaceholders(catalog: readonly RepositorySummary[] = []): Promise<void> {
-    this.cachedSummaries = new Map(catalog.map((repository) => [repository.id, repository]));
+    const summaries = new Map(catalog.map((repository) => [repository.id, repository]));
+    this.cachedSummaries = summaries;
     const metadata = await this.loadMetadata();
     if (this.disposed) return;
     const ids = this.tabOwnership === "legacy" ? uniqueValidIds(metadata.openRepositoryIds) : this._state.openRepositoryIds;
-    const summaries = new Map(catalog.map((repository) => [repository.id, repository]));
     this.replace({
       openRepositoryIds: ids,
       activeRepositoryId: this.tabOwnership === "legacy"
         ? (metadata.activeRepositoryId && ids.includes(metadata.activeRepositoryId) ? metadata.activeRepositoryId : ids[0] ?? null)
         : this._state.activeRepositoryId,
       recentRepositories: metadata.recentRepositories.map((recent) => ({ ...recent })),
-      repositories: Object.fromEntries(ids.map((id) => [id, this._state.repositories[id] ?? {
+      repositories: indexById(ids, (id) => this._state.repositories[id] ?? {
         repository: summaries.get(id) ?? { id, name: id, path: "", root: "", isWorktree: false },
         loading: false, refreshing: false,
-      }])),
+      }),
     });
   }
 
@@ -213,114 +227,125 @@ export class ClientWorkspace {
   setRepositoryTargets(repositoryIds: readonly string[], activeRepositoryId: string | null = null, prepared: readonly PreparedWorkspaceRepository[] = []): boolean {
     if (this.tabOwnership !== "external") throw new Error("Repository targets require external tab ownership.");
     if (this.disposed) throw new Error("Workspace is disposed.");
-    const ids = uniqueValidIds([...repositoryIds]);
+    const ids = uniqueValidIds(repositoryIds);
     const activeId = activeRepositoryId && ids.includes(activeRepositoryId) ? activeRepositoryId : null;
-    if (ids.length === this._state.openRepositoryIds.length && ids.every((id, index) => id === this._state.openRepositoryIds[index])) {
-      // Selection changes do not invalidate healthy readers or re-fetch catalogs.
-      if (activeId !== this._state.activeRepositoryId) this.update({ activeRepositoryId: activeId });
+    const current = this._state.openRepositoryIds;
+    if (ids.length === current.length && ids.every((id) => Object.hasOwn(this._state.repositories, id))) {
+      // Reordering or selecting the same readers must preserve in-flight work.
+      if (activeId !== this._state.activeRepositoryId || ids.some((id, index) => id !== current[index])) {
+        this.replace({ openRepositoryIds: ids, activeRepositoryId: activeId });
+      }
       return false;
     }
     this.stopUpdates();
     const preparedById = new Map(prepared.map((item) => [item.repository.id, item]));
-    const repositories = Object.fromEntries(ids.map((id) => {
+    const repositories = indexById(ids, (id) => {
       const existing = this._state.repositories[id];
+      if (existing) return existing;
       const item = preparedById.get(id);
-      return [id, existing ?? (item ? { ...item, loading: false, refreshing: false } : {
+      if (item) return { repository: item.repository, snapshot: item.snapshot, loading: false, refreshing: false };
+      return {
         repository: this.cachedSummaries.get(id) ?? { id, name: id, path: "", root: "", isWorktree: false }, loading: false, refreshing: false,
-      })];
-    }));
+      };
+    });
     this.replace({ openRepositoryIds: ids, repositories,
-      fileContentRevisions: Object.fromEntries(ids.map((id) => [id, this._state.fileContentRevisions[id] ?? {}])),
+      fileContentRevisions: indexById(ids, (id) => this._state.fileContentRevisions[id] ?? Object.create(null)),
+      fileContentEpochs: indexById(ids, (id) => this._state.fileContentEpochs?.[id] ?? 0),
       activeRepositoryId: activeId });
     return true;
   }
 
   /** Revalidate this generation without replacing cached data or its tab placeholders. */
-  async hydrate(): Promise<ClientWorkspaceState> {
-    const lifecycle = this.lifecycleGeneration;
-    const catalog = await this.client.listRepositories(this.readRequests.signal);
-    if (this.disposed || lifecycle !== this.lifecycleGeneration) return this.state;
-    const summaries = new Map(catalog.map((repository) => [repository.id, repository]));
-    this.updateRepositories(this._state.openRepositoryIds, (state) => {
-      const repository = summaries.get(state.repository.id);
-      return repository ? { ...state, repository, error: repository.missing ? { message: "Repository directory is missing." } : undefined }
-        : { ...state, error: { code: "repository_not_found", message: "Repository is no longer in this environment's catalog." } };
+  hydrate(): Promise<ClientWorkspaceState> {
+    return this.serializeSessionRefresh(async (signal) => {
+      const catalog = await this.client.listRepositories(signal);
+      if (signal.aborted) return this.state;
+      const summaries = new Map(catalog.map((repository) => [repository.id, repository]));
+      this.updateRepositories(this._state.openRepositoryIds, (state) => {
+        const repository = summaries.get(state.repository.id);
+        return repository ? { ...state, repository, error: repository.missing ? { message: "Repository directory is missing." } : undefined }
+          : { ...state, error: { code: "repository_not_found", message: "Repository is no longer in this environment's catalog." } };
+      });
+      const availableIds = this._state.openRepositoryIds.filter((id) => summaries.has(id) && !summaries.get(id)?.missing);
+      return signal.aborted ? this.state : this.refreshRepositories(availableIds);
     });
-    const availableIds = this._state.openRepositoryIds.filter((id) => summaries.has(id) && !summaries.get(id)?.missing);
-    return this.refreshRepositories(availableIds, { lifecycle, persist: false });
   }
 
-  private invalidate(repositoryId: string, kind: RepositoryChangeKind, paths: string[] = []): void {
+  private invalidate(repositoryId: string, kind: RepositoryChangeKind, paths: string[] | null,
+    onError?: (error: WorkspaceRepositoryError) => void): void {
     if (this.disposed || !this.updateSubscriptions.length || !this._state.openRepositoryIds.includes(repositoryId) || this._state.repositories[repositoryId]?.repository.missing) return;
     // An observation arriving during a read makes that read stale, even when
     // the file retains the same M/M status. Keep the follow-up invalidation.
     this.beginRequest(repositoryId);
+    if (onError) this.statusRefreshErrors.set(repositoryId, onError);
     this.pendingChanges.set(repositoryId, this.pendingChanges.get(repositoryId) === "snapshot" ? "snapshot" : kind);
-    if (paths.length) {
-      const pending = this.pendingStatusPaths.get(repositoryId) ?? new Set<string>();
-      for (const path of paths) pending.add(path);
-      this.pendingStatusPaths.set(repositoryId, pending);
-    }
+    this.mergeStatusPaths(repositoryId, paths);
     this.scheduleChanges();
+  }
+
+  private mergeStatusPaths(id: string, paths: string[] | null): void {
+    const pending = this.pendingStatusPaths.get(id);
+    if (pending === null) return;
+    if (paths === null) {
+      this.pendingStatusPaths.set(id, null);
+      return;
+    }
+    const combined = pending ?? new Set<string>();
+    for (const path of paths) combined.add(path);
+    this.pendingStatusPaths.set(id, combined);
   }
 
   private scheduleChanges(): void {
     if (this.disposed || this.applyingChanges || this.updateTimer || !this.pendingChanges.size) return;
     if (![...this.pendingChanges.keys()].some((id) => !this.discardCheckpoints.has(id))) return;
+    // A disconnected session can still have an outstanding read. Its batch
+    // must neither hold up a replacement session nor drain the new events.
+    const { signal } = this.readRequests;
     this.updateTimer = setTimeout(() => {
       this.updateTimer = undefined;
       this.applyingChanges = true;
       void this.serializeStateOperation(async () => {
-        if (this.disposed) return;
-        const changes = new Map(this.pendingChanges);
-        const paths = new Map(this.pendingStatusPaths);
-        this.pendingChanges.clear();
-        this.pendingStatusPaths.clear();
-        for (const [id, kind] of changes) {
+        if (signal.aborted) return;
+        // Consume each checkout only when its read starts. Events for a later
+        // checkout can still merge while an earlier one waits for the server.
+        for (const id of [...this.pendingChanges.keys()]) {
+          if (signal.aborted) return;
+          if (this.discardCheckpoints.has(id)) continue;
+          const kind = this.pendingChanges.get(id);
+          if (!kind) continue;
+          this.bumpFileContentRevisions(id, this.clearPendingChange(id));
+          if (signal.aborted) return;
           if (!this._state.openRepositoryIds.includes(id)) continue;
-          if (this.discardCheckpoints.has(id)) {
-            this.pendingChanges.set(id, this.pendingChanges.get(id) === "snapshot" ? "snapshot" : kind);
-            this.pendingStatusPaths.set(id, new Set([...(paths.get(id) ?? []), ...(this.pendingStatusPaths.get(id) ?? [])]));
-            continue;
-          }
-          const changedPaths = [...(paths.get(id) ?? [])];
-          this.bumpFileContentRevisions(id, changedPaths);
-          if (kind === "snapshot" || !this._state.repositories[id]?.snapshot) {
-            await this.refreshRepositories([id], { persist: false });
-          } else {
-            await this.refreshStatus(id);
-          }
-          if (!this.pendingChanges.has(id)) {
-            const notify = this.statusRefreshErrors.get(id);
-            this.statusRefreshErrors.delete(id);
-            const error = this._state.repositories[id]?.error;
-            if (error) notify?.(error);
-          }
+          const error = kind === "snapshot" || !this._state.repositories[id]?.snapshot
+            ? (await this.refreshRepositories([id])).repositories[id]?.error
+            : await this.refreshStatus(id);
+          this.settleStatusRefresh(id, signal, error);
         }
       }).catch(() => undefined).finally(() => {
+        if (signal.aborted) return;
         this.applyingChanges = false;
         this.scheduleChanges();
       });
     }, 75);
   }
 
-  private async refreshStatus(id: string): Promise<void> {
+  private async refreshStatus(id: string): Promise<WorkspaceRepositoryError | undefined> {
     const lifecycle = this.lifecycleGeneration;
     const generation = this.beginRequest(id);
     try {
       const result = await this.client.getGitStatus(id, this.readRequests.signal);
       if (!this.isCurrentRequest(id, generation, lifecycle)) return;
+      if (result.repository?.id !== id) return this.setRepositoryError(id, repositoryMismatch());
       const snapshot = this._state.repositories[id]?.snapshot;
       if (!snapshot || snapshot.status.headOid !== result.status.headOid || snapshot.status.currentBranch !== result.status.currentBranch) {
-        await this.refreshRepositories([id], { persist: false });
-        return;
+        return (await this.refreshRepositories([id])).repositories[id]?.error;
       }
       // Keep history identity stable while replacing the status view.
       this.updateRepository(id, (repository) => ({
         ...repository, repository: result.repository, snapshot: { ...snapshot, status: result.status }, error: undefined, loading: false, refreshing: false,
       }));
     } catch (error) {
-      if (this.isCurrentRequest(id, generation, lifecycle)) this.setRepositoryError(id, toWorkspaceError(error));
+      if (this.isCurrentRequest(id, generation, lifecycle)) return this.setRepositoryError(id, toWorkspaceError(error));
     }
   }
 
@@ -360,7 +385,6 @@ export class ClientWorkspace {
         if (["?", ".", " ", ""].includes(file.indexStatus)) return [];
         return [{ ...file, worktreeStatus: "." }];
       });
-      this.beginRequest(id);
       this.updateRepository(id, (repository) => ({ ...repository, snapshot: { ...snapshot, status: { ...snapshot.status, changedFiles } } }));
     }
     this.bumpFileContentRevisions(id, affectedPaths);
@@ -369,16 +393,27 @@ export class ClientWorkspace {
 
   /** One coalesced, delayed read per repository; never retries a mutation. */
   queueRepositoryStatusRefresh(repositoryId: string, onError?: (error: WorkspaceRepositoryError) => void): void {
-    if (this.disposed || !this._state.openRepositoryIds.includes(repositoryId)) return;
-    if (onError) this.statusRefreshErrors.set(repositoryId, onError);
-    this.invalidate(repositoryId, "status");
+    this.invalidate(repositoryId, "status", [], onError);
   }
 
-  private bumpFileContentRevisions(repositoryId: string, paths: string[]): void {
-    if (!paths.length) return;
-    const revisions = { ...(this._state.fileContentRevisions[repositoryId] ?? {}) };
-    for (const path of paths) revisions[path] = (revisions[path] ?? 0) + 1;
-    this.update({ fileContentRevisions: { ...this._state.fileContentRevisions, [repositoryId]: revisions } });
+  private bumpFileContentRevisions(repositoryId: string, paths: string[] | Set<string> | null | undefined): void {
+    if (paths === undefined || this.disposed || !Object.hasOwn(this._state.repositories, repositoryId)) return;
+    const changed = paths === null ? null : new Set(paths);
+    if (changed?.size === 0) return;
+    this.nextContentRevision += 1;
+    if (changed === null) {
+      // The counter advances at least as fast as any path's revision. This
+      // lets a coarse refresh retire all old path entries without reusing keys.
+      this.replace({
+        fileContentEpochs: copyRecord(this._state.fileContentEpochs, { [repositoryId]: this.nextContentRevision }),
+        fileContentRevisions: copyRecord(this._state.fileContentRevisions, { [repositoryId]: Object.create(null) }),
+      });
+      return;
+    }
+    // A Git path may be "__proto__" or "constructor".
+    const revisions = copyRecord(this._state.fileContentRevisions[repositoryId]);
+    for (const path of changed) revisions[path] = (revisions[path] ?? 0) + 1;
+    this.replace({ fileContentRevisions: copyRecord(this._state.fileContentRevisions, { [repositoryId]: revisions }) });
   }
 
   restore(): Promise<ClientWorkspaceState> {
@@ -388,11 +423,12 @@ export class ClientWorkspace {
 
   private async restoreWorkspace(): Promise<ClientWorkspaceState> {
     const lifecycle = ++this.lifecycleGeneration;
-    this.update({ restoring: true, error: undefined });
+    this.replace({ restoring: true, error: undefined });
 
     try {
       const metadata = await this.loadMetadata();
-      const repositories = await this.client.listRepositories();
+      if (lifecycle !== this.lifecycleGeneration) return this.state;
+      const repositories = await this.client.listRepositories(this.readRequests.signal);
       if (lifecycle !== this.lifecycleGeneration) return this.state;
 
       const catalog = new Map(repositories.filter((repository) => isRepositorySummary(repository)).map((repository) => [repository.id, repository]));
@@ -405,7 +441,7 @@ export class ClientWorkspace {
         ? metadata.activeRepositoryId
         : openIds[0] ?? null;
 
-      const repositoryStates: Record<string, WorkspaceRepositoryState> = {};
+      const repositoryStates: Record<string, WorkspaceRepositoryState> = Object.create(null);
       for (const id of openIds) {
         const repository = catalog.get(id)!;
         repositoryStates[id] = {
@@ -427,14 +463,15 @@ export class ClientWorkspace {
       });
 
       const availableIds = openIds.filter((id) => !catalog.get(id)?.missing);
-      if (availableIds.length) await this.refreshRepositories(availableIds, { lifecycle, persist: false });
       if (lifecycle !== this.lifecycleGeneration) return this.state;
-      this.update({ restoring: false });
+      if (availableIds.length) await this.refreshRepositories(availableIds);
+      if (lifecycle !== this.lifecycleGeneration) return this.state;
+      this.replace({ restoring: false });
       await this.persist();
       return this.state;
     } catch (error) {
       if (lifecycle === this.lifecycleGeneration) {
-        this.update({ restoring: false, error: toWorkspaceError(error) });
+        this.replace({ restoring: false, error: toWorkspaceError(error) });
       }
       throw error;
     }
@@ -477,7 +514,7 @@ export class ClientWorkspace {
     options: { initialBranch?: string; initializeLfs?: boolean },
   ): Promise<ClientWorkspaceState> {
     const lifecycle = this.lifecycleGeneration;
-    this.update({ opening: true, error: undefined });
+    this.replace({ opening: true, error: undefined });
     try {
       const result = await this.client.createRepository(parentPath, name, options);
       if (lifecycle !== this.lifecycleGeneration) return this.state;
@@ -485,16 +522,16 @@ export class ClientWorkspace {
       await this.persist();
       return this.state;
     } catch (error) {
-      if (lifecycle === this.lifecycleGeneration) this.update({ error: toWorkspaceError(error) });
+      if (lifecycle === this.lifecycleGeneration) this.replace({ error: toWorkspaceError(error) });
       throw error;
     } finally {
-      if (lifecycle === this.lifecycleGeneration) this.update({ opening: false });
+      if (lifecycle === this.lifecycleGeneration) this.replace({ opening: false });
     }
   }
 
   private async openRepositoryPathOperation(path: string, requireNew = false): Promise<ClientWorkspaceState> {
     const lifecycle = this.lifecycleGeneration;
-    this.update({ opening: true, error: undefined });
+    this.replace({ opening: true, error: undefined });
     try {
       const result = await this.client.openRepository(path);
       if (lifecycle !== this.lifecycleGeneration) return this.state;
@@ -505,10 +542,10 @@ export class ClientWorkspace {
       await this.persist();
       return this.state;
     } catch (error) {
-      if (lifecycle === this.lifecycleGeneration) this.update({ error: toWorkspaceError(error) });
+      if (lifecycle === this.lifecycleGeneration) this.replace({ error: toWorkspaceError(error) });
       throw error;
     } finally {
-      if (lifecycle === this.lifecycleGeneration) this.update({ opening: false });
+      if (lifecycle === this.lifecycleGeneration) this.replace({ opening: false });
     }
   }
 
@@ -519,7 +556,7 @@ export class ClientWorkspace {
     }
 
     const lifecycle = this.lifecycleGeneration;
-    this.update({ opening: true, error: undefined });
+    this.replace({ opening: true, error: undefined });
     try {
       const result = await this.client.openRepository(path);
       if (lifecycle !== this.lifecycleGeneration) return this.state;
@@ -534,33 +571,26 @@ export class ClientWorkspace {
       );
       openRepositoryIds.splice(Math.max(0, Math.min(replacedIndex, openRepositoryIds.length)), 0, replacementId);
 
-      const repositories = {
-        ...this._state.repositories,
-        [replacementId]: {
-          repository: result.repository,
-          snapshot: result.snapshot,
-          loading: false,
-          refreshing: false,
-        },
+      const retained = replacementId === replacedId
+        ? { repositories: copyRecord(this._state.repositories) }
+        : this.releaseRepository(replacedId);
+      retained.repositories[replacementId] = {
+        repository: result.repository, snapshot: result.snapshot, loading: false, refreshing: false,
       };
-      if (replacementId !== replacedId) {
-        delete repositories[replacedId];
-        this.requestGenerations.delete(replacedId);
-      }
 
       this.replace({
         openRepositoryIds,
-        repositories,
+        ...retained,
         activeRepositoryId: replacementId,
         recentRepositories: touchRecent(this._state.recentRepositories, replacementId, this.recentLimit),
       });
       await this.persist();
       return this.state;
     } catch (error) {
-      if (lifecycle === this.lifecycleGeneration) this.update({ error: toWorkspaceError(error) });
+      if (lifecycle === this.lifecycleGeneration) this.replace({ error: toWorkspaceError(error) });
       throw error;
     } finally {
-      if (lifecycle === this.lifecycleGeneration) this.update({ opening: false });
+      if (lifecycle === this.lifecycleGeneration) this.replace({ opening: false });
     }
   }
 
@@ -573,18 +603,19 @@ export class ClientWorkspace {
     const id = assertRepositoryId(repositoryId);
     const generation = this.beginRequest(id);
     const lifecycle = this.lifecycleGeneration;
-    this.update({ opening: true, error: undefined });
+    this.replace({ opening: true, error: undefined });
     try {
-      const result = await this.client.getRepositorySnapshot(id);
+      const result = await this.client.getRepositorySnapshot(id, this.readRequests.signal);
       if (!this.isCurrentGeneration(id, generation, lifecycle)) return this.state;
+      if (result.repository?.id !== id) throw new Error(repositoryMismatch().message);
       this.addHydratedRepository(result.repository, result.snapshot);
       await this.persist();
       return this.state;
     } catch (error) {
-      if (this.isCurrentGeneration(id, generation, lifecycle)) this.update({ error: toWorkspaceError(error) });
+      if (this.isCurrentGeneration(id, generation, lifecycle)) this.replace({ error: toWorkspaceError(error) });
       throw error;
     } finally {
-      if (this.isCurrentGeneration(id, generation, lifecycle)) this.update({ opening: false });
+      if (lifecycle === this.lifecycleGeneration) this.replace({ opening: false });
     }
   }
 
@@ -604,17 +635,9 @@ export class ClientWorkspace {
       const id = assertRepositoryId(repositoryId);
       if (!this._state.openRepositoryIds.includes(id)) return;
       this.lifecycleGeneration += 1;
-      this.requestGenerations.delete(id);
-      this.discardCheckpoints.delete(id);
-      this.statusRefreshErrors.delete(id);
-      this.metadataRevisions.delete(id);
-      this.pendingChanges.delete(id);
-      this.pendingStatusPaths.delete(id);
       const openRepositoryIds = this._state.openRepositoryIds.filter((candidate) => candidate !== id);
-      const repositories = { ...this._state.repositories };
-      delete repositories[id];
       const activeRepositoryId = this._state.activeRepositoryId === id ? openRepositoryIds[0] ?? null : this._state.activeRepositoryId;
-      this.replace({ openRepositoryIds, repositories, activeRepositoryId, opening: false, refreshing: false, restoring: false });
+      this.replace({ ...this.releaseRepository(id), openRepositoryIds, activeRepositoryId, opening: false, refreshing: false, restoring: false });
       await this.persist();
     });
   }
@@ -627,17 +650,17 @@ export class ClientWorkspace {
   private async removeRepositoryOperation(repositoryId: string): Promise<ClientWorkspaceState> {
     const id = assertRepositoryId(repositoryId);
     const lifecycle = this.lifecycleGeneration;
-    this.update({ opening: true, error: undefined });
+    this.replace({ opening: true, error: undefined });
 
     try {
       await this.client.removeRepository(id);
       if (lifecycle !== this.lifecycleGeneration) return this.state;
       return await this.forgetRepositoryOperation(id);
     } catch (error) {
-      if (lifecycle === this.lifecycleGeneration) this.update({ error: toWorkspaceError(error) });
+      if (lifecycle === this.lifecycleGeneration) this.replace({ error: toWorkspaceError(error) });
       throw error;
     } finally {
-      if (lifecycle === this.lifecycleGeneration) this.update({ opening: false });
+      if (lifecycle === this.lifecycleGeneration) this.replace({ opening: false });
     }
   }
 
@@ -647,27 +670,34 @@ export class ClientWorkspace {
     return this.serializeStateOperation(() => this.forgetRepositoryOperation(assertRepositoryId(repositoryId)));
   }
 
-  private async forgetRepositoryOperation(id: string): Promise<ClientWorkspaceState> {
-    this.lifecycleGeneration += 1;
+  private releaseRepository(id: string) {
     this.requestGenerations.delete(id);
     this.discardCheckpoints.delete(id);
     this.statusRefreshErrors.delete(id);
     this.metadataRevisions.delete(id);
-    this.pendingChanges.delete(id);
-    this.pendingStatusPaths.delete(id);
+    this.clearPendingChange(id);
 
-    const openRepositoryIds = this._state.openRepositoryIds.filter((candidate) => candidate !== id);
-    const repositories = { ...this._state.repositories };
+    const repositories = copyRecord(this._state.repositories);
+    const fileContentRevisions = copyRecord(this._state.fileContentRevisions);
+    const fileContentEpochs = copyRecord(this._state.fileContentEpochs);
     delete repositories[id];
+    delete fileContentRevisions[id];
+    delete fileContentEpochs[id];
+    return { repositories, fileContentRevisions, fileContentEpochs };
+  }
+
+  private async forgetRepositoryOperation(id: string): Promise<ClientWorkspaceState> {
+    this.lifecycleGeneration += 1;
+    const openRepositoryIds = this._state.openRepositoryIds.filter((candidate) => candidate !== id);
     const recentRepositories = this._state.recentRepositories.filter((recent) => recent.repositoryId !== id);
     const activeRepositoryId = this._state.activeRepositoryId === id
       ? openRepositoryIds[0] ?? null
       : this._state.activeRepositoryId;
 
     this.replace({
+      ...this.releaseRepository(id),
       openRepositoryIds,
       recentRepositories,
-      repositories,
       activeRepositoryId,
       opening: false,
       refreshing: false,
@@ -686,16 +716,18 @@ export class ClientWorkspace {
   }
 
   async refreshRepository(repositoryId: string): Promise<ClientWorkspaceState> {
-    return this.serializeStateOperation(() => this.refreshRepositories([assertRepositoryId(repositoryId)]));
+    return this.serializeSessionRefresh(() => this.refreshRepositories([assertRepositoryId(repositoryId)]));
   }
 
   /** Refresh working-tree state without reloading history when a mutation cannot return a snapshot. */
   async refreshRepositoryStatus(repositoryId: string): Promise<ClientWorkspaceState> {
-    return this.serializeStateOperation(async () => {
+    return this.serializeSessionRefresh(async (signal) => {
       const id = assertRepositoryId(repositoryId);
       if (this._state.openRepositoryIds.includes(id)) {
-        this.consumeStatusInvalidation(id);
-        await this.refreshStatus(id);
+        if (this.pendingChanges.get(id) === "status") this.bumpFileContentRevisions(id, this.clearPendingChange(id));
+        if (signal.aborted) return this.state;
+        const error = await this.refreshStatus(id);
+        this.settleStatusRefresh(id, signal, error);
       }
       return this.state;
     });
@@ -707,70 +739,65 @@ export class ClientWorkspace {
     repository: RepositorySummary,
     snapshot: RepositorySnapshot,
   ): Promise<ClientWorkspaceState> {
-    return this.serializeStateOperation(async () => {
+    return this.serializeSessionRefresh(async () => {
       const id = assertRepositoryId(repositoryId);
       if (!this._state.openRepositoryIds.includes(id)) return this.state;
+      // The mutation already ran. A mismatched receipt requires a scoped read.
+      if (repository?.id !== id) return this.refreshRepositories([id]);
 
       // The server snapshot has no observation watermark. An external change
       // may have been observed and refreshed after capture but before this
       // response, so neither queued nor already-drained events prove freshness.
       this.beginRequest(id);
-      this.updateRepository(id, () => ({ repository, snapshot, loading: false, refreshing: false }));
       this.pendingChanges.set(id, "snapshot");
+      this.updateRepository(id, () => ({ repository, snapshot, loading: false, refreshing: false }));
       this.scheduleChanges();
       return this.state;
     });
   }
 
-  private consumeStatusInvalidation(repositoryId: string): void {
-    if (this.pendingChanges.get(repositoryId) === "status") {
-      this.pendingChanges.delete(repositoryId);
-      const paths = [...(this.pendingStatusPaths.get(repositoryId) ?? [])];
-      this.pendingStatusPaths.delete(repositoryId);
-      this.bumpFileContentRevisions(repositoryId, paths);
-    }
-    this.clearUpdateTimerIfIdle();
-  }
-
-  private clearUpdateTimerIfIdle(): void {
+  private clearPendingChange(id: string): Set<string> | null | undefined {
+    this.pendingChanges.delete(id);
+    const paths = this.pendingStatusPaths.get(id);
+    this.pendingStatusPaths.delete(id);
     if (!this.pendingChanges.size) {
       clearTimeout(this.updateTimer);
       this.updateTimer = undefined;
     }
+    return paths;
   }
 
-  async refreshAllRepositories(): Promise<ClientWorkspaceState> {
-    return this.serializeStateOperation(() => this.refreshRepositories(this._state.openRepositoryIds));
+  private settleStatusRefresh(id: string, signal: AbortSignal, error: WorkspaceRepositoryError | undefined): void {
+    if (signal.aborted || this.pendingChanges.has(id)) return;
+    const notify = this.statusRefreshErrors.get(id);
+    this.statusRefreshErrors.delete(id);
+    if (error) notify?.(error);
+  }
+
+  private serializeSessionRefresh(operation: (signal: AbortSignal) => Promise<ClientWorkspaceState>): Promise<ClientWorkspaceState> {
+    // Capture the session at queue time. Old requests may finish after a reconnect.
+    const { signal } = this.readRequests;
+    return this.serializeStateOperation(async () => signal.aborted ? this.state : operation(signal));
   }
 
   async prefetchCommitFiles(repositoryId: string, commitHashes: string[]): Promise<void> {
-    try {
-      if (this.disposed) return;
-      await this.client.prefetchCommitFiles(assertRepositoryId(repositoryId), commitHashes, this.readRequests.signal);
-    } catch {
-      // Prefetch is a performance hint and never affects workspace correctness.
-    }
+    if (this.disposed) throw new Error("Workspace is disposed.");
+    await this.client.prefetchCommitFiles(assertRepositoryId(repositoryId), commitHashes, this.readRequests.signal);
   }
 
-  async prefetchCommitDiffs(params: Parameters<GitGuiClient["prefetchCommitDiffs"]>[0]): Promise<void> {
-    try {
-      if (this.disposed) return;
-      await this.client.prefetchCommitDiffs({ ...params, repositoryId: assertRepositoryId(params.repositoryId) }, this.readRequests.signal);
-    } catch {
-      // Prefetch is a performance hint and never affects workspace correctness.
-    }
-  }
-
-  private async refreshRepositories(repositoryIds: string[], options: { lifecycle?: number; persist?: boolean } = {}): Promise<ClientWorkspaceState> {
+  private async refreshRepositories(repositoryIds: string[]): Promise<ClientWorkspaceState> {
     const ids = uniqueValidIds(repositoryIds).filter((id) => this._state.openRepositoryIds.includes(id));
     if (!ids.length) return this.state;
-    const lifecycle = options.lifecycle ?? this.lifecycleGeneration;
+    const lifecycle = this.lifecycleGeneration;
+    const { signal } = this.readRequests;
     const generations = new Map(ids.map((id) => [id, this.beginRequest(id)]));
     this.updateRepositories(ids, (repository) => ({ ...repository, refreshing: true, loading: !repository.snapshot }));
-    this.update({ refreshing: true, error: undefined });
+    if (signal.aborted) return this.state;
+    this.replace({ refreshing: true, error: undefined });
+    if (signal.aborted) return this.state;
 
     try {
-      const result = await this.client.refreshRepositories(ids, this.readRequests.signal);
+      const result = await this.client.refreshRepositories(ids, signal);
       const returned = new Map(result.repositories.map((item) => [item.repositoryId, item]));
       for (const id of ids) {
         const generation = generations.get(id)!;
@@ -794,11 +821,10 @@ export class ClientWorkspace {
           this.updateRepository(id, (repository) => ({ ...repository, loading: false, refreshing: false }));
         }
       }
-      if (lifecycle === this.lifecycleGeneration) this.update({ refreshing: false });
+      if (lifecycle === this.lifecycleGeneration) this.replace({ refreshing: false });
       this.scheduleChanges();
     }
 
-    if (options.persist !== false) await this.persist();
     return this.state;
   }
 
@@ -815,6 +841,10 @@ export class ClientWorkspace {
       this.setRepositoryError(repositoryId, { code: "invalid_refresh_result", message: "The server returned an incomplete repository refresh" });
       return;
     }
+    if (item.repository.id !== repositoryId) {
+      this.setRepositoryError(repositoryId, repositoryMismatch());
+      return;
+    }
     this.updateRepository(repositoryId, () => ({ repository: item.repository!, snapshot: item.snapshot, loading: false, refreshing: false }));
   }
 
@@ -823,10 +853,9 @@ export class ClientWorkspace {
     const openRepositoryIds = this._state.openRepositoryIds.includes(id)
       ? [...this._state.openRepositoryIds]
       : [...this._state.openRepositoryIds, id];
-    const repositories = {
-      ...this._state.repositories,
+    const repositories = copyRecord(this._state.repositories, {
       [id]: { repository, snapshot, loading: false, refreshing: false },
-    };
+    });
     this.replace({
       openRepositoryIds,
       repositories,
@@ -836,7 +865,7 @@ export class ClientWorkspace {
   }
 
   private updateRepositories(ids: string[], update: (repository: WorkspaceRepositoryState) => WorkspaceRepositoryState): void {
-    const repositories = { ...this._state.repositories };
+    const repositories = copyRecord(this._state.repositories);
     for (const id of ids) {
       if (repositories[id]) repositories[id] = update(repositories[id]);
     }
@@ -846,11 +875,12 @@ export class ClientWorkspace {
   private updateRepository(id: string, update: (repository: WorkspaceRepositoryState) => WorkspaceRepositoryState): void {
     const repository = this._state.repositories[id];
     if (!repository) return;
-    this.replace({ repositories: { ...this._state.repositories, [id]: update(repository) } });
+    this.replace({ repositories: copyRecord(this._state.repositories, { [id]: update(repository) }) });
   }
 
-  private setRepositoryError(id: string, error: WorkspaceRepositoryError): void {
+  private setRepositoryError(id: string, error: WorkspaceRepositoryError): WorkspaceRepositoryError {
     this.updateRepository(id, (repository) => ({ ...repository, error, loading: false, refreshing: false }));
+    return error;
   }
 
   private beginRequest(repositoryId: string): number {
@@ -872,10 +902,6 @@ export class ClientWorkspace {
     this.notify();
   }
 
-  private update(partial: Partial<ClientWorkspaceState>): void {
-    this.replace(partial);
-  }
-
   private notify(): void {
     const state = this.state;
     for (const listener of this.listeners) listener(state);
@@ -884,16 +910,15 @@ export class ClientWorkspace {
   private async persist(): Promise<void> {
     this.metadataWrite = this.metadataWrite.catch(() => undefined).then(async () => {
       if (this.disposed) return;
-      await this.loadMetadata();
+      const previous = await this.loadMetadata();
       if (this.disposed) return;
       const metadata = stateToMetadata(this._state);
       if (this.tabOwnership === "external") {
-        metadata.openRepositoryIds = [...this.metadata!.openRepositoryIds];
-        metadata.activeRepositoryId = this.metadata!.activeRepositoryId;
+        metadata.openRepositoryIds = [...previous.openRepositoryIds];
+        metadata.activeRepositoryId = previous.activeRepositoryId;
       }
       await this.metadataAdapter.save(this.identity, metadata);
       this.metadata = metadata;
-      this.metadataLoaded = true;
     });
     return this.metadataWrite;
   }
@@ -903,37 +928,21 @@ export class ClientWorkspace {
   }
 
   private serializeStateOperation<T>(operation: () => Promise<T>): Promise<T> {
-    const previous = this.stateOperation;
-    let release!: () => void;
-    const current = new Promise<void>((resolve) => {
-      release = resolve;
+    const result = this.stateOperation.then(() => {
+      if (this.disposed) throw new Error("Workspace is disposed.");
+      return operation();
     });
-    this.stateOperation = current;
-
-    return previous
-      .catch(() => undefined)
-      .then(() => {
-        if (this.disposed) throw new Error("Workspace is disposed.");
-        return operation();
-      })
-      .finally(() => {
-        // Every queued operation must release the promise that represents it.
-        // A later operation may already have replaced `stateOperation`, but it
-        // still waits on this operation's promise before it can start.
-        release();
-      });
+    this.stateOperation = result.then(() => undefined, () => undefined);
+    return result;
   }
 
   private async loadMetadata(): Promise<WorkspaceMetadata> {
-    if (this.metadataLoaded) {
-      return this.metadata!;
-    }
+    if (this.metadata) return this.metadata;
     if (!this.metadataLoad) {
       this.metadataLoad = this.metadataAdapter.load(this.identity).then(normalizeMetadata);
       this.metadataLoad.then(
         (metadata) => {
           this.metadata = metadata;
-          this.metadataLoaded = true;
           this.metadataLoad = undefined;
         },
         () => {
@@ -970,17 +979,24 @@ function compareRecents(left: WorkspaceRecentMetadata, right: WorkspaceRecentMet
   return left.order - right.order || right.lastOpenedAt - left.lastOpenedAt;
 }
 
-function uniqueValidIds(ids: string[]): string[] {
-  const valid: string[] = [];
-  for (const id of ids) {
-    try {
-      const validId = assertRepositoryId(id);
-      if (!valid.includes(validId)) valid.push(validId);
-    } catch {
-      // Ignore malformed persisted IDs; they are untrusted metadata.
-    }
-  }
-  return valid;
+function uniqueValidIds(ids: readonly string[]): string[] {
+  return [...new Set(ids.filter(isWorkspaceId))];
+}
+
+// Repository IDs and paths can be "__proto__" or "constructor". Keep those
+// ordinary keys through projections, updates, and copies for subscribers.
+function copyRecord<T>(source?: Record<string, T>, changes?: Record<string, T>): Record<string, T> {
+  return Object.assign(Object.create(null), source, changes);
+}
+
+function indexById<T>(ids: readonly string[], lookup: (id: string) => T): Record<string, T> {
+  const entries: Record<string, T> = Object.create(null);
+  for (const id of ids) entries[id] = lookup(id);
+  return entries;
+}
+
+function repositoryMismatch(): WorkspaceRepositoryError {
+  return { code: "invalid_refresh_result", message: "Server returned a different repository." };
 }
 
 function isRepositorySummary(value: unknown): value is RepositorySummary {
@@ -992,7 +1008,6 @@ function isRepositorySummary(value: unknown): value is RepositorySummary {
 }
 
 function toWorkspaceError(error: unknown): WorkspaceRepositoryError {
-  if (isProtocolError(error)) return { code: error.code, message: error.message };
   if (typeof error === "object" && error !== null && "message" in error && typeof error.message === "string") {
     const code = "code" in error && typeof error.code === "string" ? error.code : undefined;
     return { code, message: error.message };
@@ -1000,22 +1015,12 @@ function toWorkspaceError(error: unknown): WorkspaceRepositoryError {
   return { message: String(error) };
 }
 
-function isProtocolError(value: unknown): value is ProtocolError {
-  return typeof value === "object"
-    && value !== null
-    && "code" in value
-    && typeof value.code === "string"
-    && "message" in value
-    && typeof value.message === "string";
-}
-
 function cloneState(state: ClientWorkspaceState): ClientWorkspaceState {
-  const repositories: Record<string, WorkspaceRepositoryState> = {};
+  const repositories: Record<string, WorkspaceRepositoryState> = Object.create(null);
   for (const [id, repository] of Object.entries(state.repositories)) {
     repositories[id] = {
       ...repository,
       repository: { ...repository.repository },
-      snapshot: repository.snapshot,
       error: repository.error ? { ...repository.error } : undefined,
     };
   }
@@ -1024,7 +1029,8 @@ function cloneState(state: ClientWorkspaceState): ClientWorkspaceState {
     openRepositoryIds: [...state.openRepositoryIds],
     recentRepositories: state.recentRepositories.map((recent) => ({ ...recent })),
     repositories,
-    fileContentRevisions: Object.fromEntries(Object.entries(state.fileContentRevisions).map(([id, revisions]) => [id, { ...revisions }])),
+    fileContentRevisions: indexById(Object.keys(state.fileContentRevisions), (id) => copyRecord(state.fileContentRevisions[id])),
+    fileContentEpochs: copyRecord(state.fileContentEpochs),
     error: state.error ? { ...state.error } : undefined,
   };
 }

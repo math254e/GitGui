@@ -16,23 +16,24 @@ import { effect_root, flush } from "svelte/internal/client";
 import { expect, it, vi } from "vitest";
 import type { DesktopBridge, DesktopPreparedConnection } from "@gitgui/contracts/desktop";
 import { WebApplicationRuntime, type WebApplicationRuntimeState } from "../connection/runtime";
+import { MemoryStorage } from "../connection/connection.test-support";
+import { waitForServerUrl } from "../connection/live-server.test-support";
 import { InMemoryWorkspaceMetadataAdapter } from "../client-runtime/metadata";
 import type { ClientWorkspace } from "../client-runtime/workspace";
 import type { WorkspaceStore } from "./workspace-store.svelte";
+import { choose } from "../components/__tests__/pierre-actions";
+import ConflictLifecycle from "../components/__tests__/ConflictLifecycle.svelte";
 import DiscardLifecycle from "../components/__tests__/DiscardLifecycle.svelte";
 
 const notices = vi.hoisted(() => ({ success: vi.fn(), warning: vi.fn(), error: vi.fn() }));
 vi.mock("svelte-sonner", () => ({ toast: notices }));
-vi.mock("@lucide/svelte", () => ({ Check: () => {}, LoaderCircle: () => {}, Plus: () => {}, Minus: () => {} }));
+vi.mock("@lucide/svelte", () => ({ Cloud: () => {}, Monitor: () => {}, Tag: () => {}, Check: () => {}, LoaderCircle: () => {}, Trash2: () => {}, ChevronDown: () => {}, ChevronUp: () => {}, GitMerge: () => {}, Undo2: () => {}, X: () => {}, Plus: () => {}, Minus: () => {} }));
 const root = resolve(__dirname, "../../../../../");
-const storage = (): Storage => {
-  const data = new Map<string, string>();
-  return { get length() { return data.size; }, clear: () => data.clear(), key: (i) => [...data.keys()][i] ?? null,
-    getItem: (key) => data.get(key) ?? null, setItem: (key, value) => { data.set(key, value); }, removeItem: (key) => { data.delete(key); } };
-};
 
-const cases = [1, 20].flatMap((count) => [0, 1, 2].map((sample) => ({ count, sample })));
-it.skipIf(process.env["GITGUI_DISCARD_IT"] !== "1").each(cases)("measures $count files, sample $sample, through rendered rows and result", async ({ count, sample }) => {
+async function withLiveWorkspace(run: (fixture: {
+  git: (args: string[]) => Buffer; temp: string; paths: string[]; store: WorkspaceStore;
+  target: HTMLDivElement; workspace: ClientWorkspace; repositoryId: string;
+}) => Promise<void>, conflict = false) {
   const temp = await mkdtemp(join(tmpdir(), "gitgui-discard-"));
   const git = (args: string[]) => execFileSync("git", args, { cwd: temp, stdio: "pipe", windowsHide: true });
   git(["init", "-q", "-b", "main"]);
@@ -42,12 +43,21 @@ it.skipIf(process.env["GITGUI_DISCARD_IT"] !== "1").each(cases)("measures $count
   const paths = Array.from({ length: 20 }, (_, i) => `file-${i}.txt`);
   for (const path of paths) await writeFile(join(temp, path), "base\n");
   git(["add", "."]); git(["commit", "-qm", "base"]);
+  if (conflict) {
+    git(["config", "rerere.enabled", "false"]);
+    git(["switch", "-c", "topic"]);
+    for (const path of paths.slice(0, 2)) await writeFile(join(temp, path), "incoming\n");
+    git(["commit", "-qam", "topic"]);
+    git(["switch", "main"]);
+    for (const path of paths.slice(0, 2)) await writeFile(join(temp, path), "current\n");
+    git(["commit", "-qam", "main"]);
+  }
   let runtime: WebApplicationRuntime | undefined;
   let workspace: ClientWorkspace | undefined;
   let disposeStore: (() => void) | undefined;
   let unsubscribe: (() => void) | undefined;
   let component: ReturnType<typeof mount> | undefined;
-  const binary = process.env["GITGUI_DISCARD_BINARY"] ?? join(root, "target/discard-benchmark/debug/gitgui-server");
+  const binary = process.env["GITGUI_DISCARD_BINARY"] ?? join(root, conflict ? "target/debug/gitgui-server" : "target/discard-benchmark/debug/gitgui-server");
   const child = spawn(resolve(binary), ["--bind", "127.0.0.1", "--port", "0", "--ephemeral", "--repository", temp], {
     env: { ...process.env, GITGUI_SERVER_BOOTSTRAP_STDIN: "1", GITGUI_SERVER_ADDITIONAL_ORIGINS: window.location.origin, RUST_LOG: "error" }, stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
   });
@@ -58,25 +68,12 @@ it.skipIf(process.env["GITGUI_DISCARD_IT"] !== "1").each(cases)("measures $count
     vi.spyOn(console, "debug").mockImplementation(() => {});
     // ws is already installed as part of the workspace's development tooling.
     vi.stubGlobal("WebSocket", createRequire(join(root, "package.json"))("ws") as typeof WebSocket);
-    const httpUrl = await new Promise<string>((done, fail) => {
-      let buffer = "";
-      const timer = setTimeout(() => fail(new Error("Isolated measurement server readiness timed out")), 15_000);
-      child.once("error", (error) => { clearTimeout(timer); fail(error); });
-      child.once("exit", () => { clearTimeout(timer); fail(new Error("Measurement server exited")); });
-      child.stdout.on("data", (chunk: Buffer) => {
-        buffer += chunk.toString();
-        const lines = buffer.split(/\r?\n/); buffer = lines.pop() ?? "";
-        for (const line of lines) if (line.startsWith("GITGUI_SERVER_READY=")) {
-          clearTimeout(timer);
-          done(`http://${(JSON.parse(line.slice("GITGUI_SERVER_READY=".length)) as { address: string }).address}`);
-        }
-      });
-    });
+    const httpUrl = await waitForServerUrl(child, 15_000);
     const descriptor = await fetch(`${httpUrl}/.well-known/gitgui/environment`).then((response) => response.json());
     const prepared: DesktopPreparedConnection = { httpUrl, descriptor, credential: { kind: "bootstrap", token: bootstrap } };
-    const desktop: Partial<DesktopBridge> = { getPrimaryEnvironment: async () => prepared, listConnectionRegistrations: async () => [],
+    const desktop: Partial<DesktopBridge> = { getPrimaryEnvironment: async () => prepared, getEnvironmentNames: async () => ({}), listConnectionRegistrations: async () => [],
       getCredential: async () => undefined, setCredential: async () => {}, onApplicationWakeup: () => () => {} };
-    runtime = new WebApplicationRuntime({ desktop: desktop as DesktopBridge, storage: storage(), fetchFn: fetch });
+    runtime = new WebApplicationRuntime({ desktop: desktop as DesktopBridge, storage: new MemoryStorage(), fetchFn: fetch });
     await runtime.start();
     await vi.waitFor(() => expect(runtime!.state.client).not.toBeNull(), { timeout: 15_000 });
     const client = runtime.state.client!;
@@ -97,19 +94,36 @@ it.skipIf(process.env["GITGUI_DISCARD_IT"] !== "1").each(cases)("measures $count
     disposeStore = effect_root(() => { store = new Store({ isDesktop: true, get state() { return projected; } } as WebApplicationRuntime); });
     const internals = store as unknown as { applyWorkspaceState(state: ClientWorkspace["state"]): void; connectionEnvironmentId: string };
     store.client = client; store.workspace = workspace; internals.connectionEnvironmentId = environmentId;
+    store.environmentEntries = projected.registry.entries;
+    store.environmentViews = runtime.environmentWorkspaces;
+    store.applicationTabs = { tabs: [{ tabId: "live", target: { environmentId, repositoryId: opened.repository.id } }], activeTabId: "live" };
+    store.applicationReady = true;
     unsubscribe = workspace.subscribe((state) => { projected.workspaceState = state; internals.applyWorkspaceState(state); });
     flush();
     const target = document.createElement("div"); document.body.append(target);
-    component = mount(DiscardLifecycle, { target, props: { store } });
+    component = mount(conflict ? ConflictLifecycle : DiscardLifecycle, { target, props: { store } });
     flush(); await tick();
+    await run({ git, temp, paths, store, target, workspace, repositoryId: opened.repository.id });
+  } finally {
+    if (component) await unmount(component);
+    unsubscribe?.(); disposeStore?.(); workspace?.dispose(); await runtime?.stop();
+    if (child.exitCode === null && child.signalCode === null) { const exited = once(child, "exit"); child.kill(); await exited; }
+    vi.unstubAllGlobals(); vi.restoreAllMocks(); document.body.replaceChildren();
+    // Exact isolated fixture directory; no user repository is mutated or removed.
+    await rm(temp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+}
+
+const cases = [1, 20].flatMap((count) => [0, 1, 2].map((sample) => ({ count, sample })));
+it.skipIf(process.env["GITGUI_DISCARD_IT"] !== "1").each(cases)("measures $count files, sample $sample, through rendered rows and result", async ({ count, sample }) => {
+  await withLiveWorkspace(async ({ temp, paths, store, target, workspace, repositoryId }) => {
+    const client = store.client!;
     const originalDiscard = client.discard.bind(client);
     const statusReads = vi.spyOn(client, "getGitStatus");
     const snapshotReads = vi.spyOn(client, "refreshRepositories");
     const amendReads = vi.spyOn(client, "getAmendInfo");
     let confirmed = 0, receiptMs = 0, noticeMs = 0;
-    let discardCalls = 0;
-    vi.spyOn(client, "discard").mockImplementation(async (params) => {
-      discardCalls += 1;
+    const discard = vi.spyOn(client, "discard").mockImplementation(async (params) => {
       const result = await originalDiscard(params);
       receiptMs = performance.now() - confirmed;
       return result;
@@ -118,7 +132,7 @@ it.skipIf(process.env["GITGUI_DISCARD_IT"] !== "1").each(cases)("measures $count
     {
       const selected = paths.slice(0, count);
       for (const path of selected) await writeFile(join(temp, path), "x".repeat(4096));
-      await workspace.refreshRepositoryStatus(opened.repository.id);
+      await workspace.refreshRepositoryStatus(repositoryId);
       // Let filesystem invalidations already caused by fixture writes settle.
       await new Promise((done) => setTimeout(done, 300));
       await tick();
@@ -132,7 +146,7 @@ it.skipIf(process.env["GITGUI_DISCARD_IT"] !== "1").each(cases)("measures $count
       flush(); await tick();
       const button = [...target.querySelectorAll<HTMLButtonElement>("dialog button")].find((entry) => entry.textContent?.trim() === `Discard ${count} ${count === 1 ? "file" : "files"}`)!;
       expect(button).toBeTruthy();
-      const calls = discardCalls;
+      const beforeDiscard = discard.mock.calls.length;
       const beforeReads = [statusReads.mock.calls.length, snapshotReads.mock.calls.length, amendReads.mock.calls.length];
       const panel = target.querySelector("section");
       confirmed = performance.now(); receiptMs = 0; noticeMs = 0;
@@ -149,19 +163,40 @@ it.skipIf(process.env["GITGUI_DISCARD_IT"] !== "1").each(cases)("measures $count
       await tick();
       const rowsMs = performance.now() - confirmed;
       await vi.waitFor(() => expect(noticeMs).toBeGreaterThan(0), { timeout: 30_000, interval: 5 });
-      expect(discardCalls - calls).toBe(1);
+      expect(discard).toHaveBeenCalledTimes(beforeDiscard + 1);
       expect(store.gitActionPending).toBe(false);
       // A status update may change rows but must retain the panel's DOM owner.
       expect(target.querySelector("section")).toBe(panel);
       const reads = [statusReads.mock.calls.length, snapshotReads.mock.calls.length, amendReads.mock.calls.length].map((value, i) => value - beforeReads[i]);
       console.log(JSON.stringify({ label: process.env["GITGUI_DISCARD_LABEL"] ?? "after", files: count, sample, dialogClosedMs, receiptMs, rowsMs, noticeMs, reads }));
     }
-  } finally {
-    if (component) await unmount(component);
-    unsubscribe?.(); disposeStore?.(); workspace?.dispose(); await runtime?.stop();
-    if (child.exitCode === null && child.signalCode === null) { const exited = once(child, "exit"); child.kill(); await exited; }
-    vi.unstubAllGlobals(); vi.restoreAllMocks(); document.body.replaceChildren();
-    // Exact isolated fixture directory; no user repository is mutated or removed.
-    await rm(temp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
-  }
+  });
 }, 180_000);
+
+it.skipIf(process.env["GITGUI_IT"] !== "1")("resolves two files in the mounted editor and continues a real merge", async () => {
+  await withLiveWorkspace(async ({ git, store, target, paths }) => {
+    const wait = (check: () => void) => vi.waitFor(() => { flush(); check(); }, { timeout: 15_000 });
+    const button = (label: string) => [...target.querySelectorAll("button")].find((item) =>
+      (item.getAttribute("aria-label") ?? item.textContent?.trim()) === label);
+    async function click(label: string) {
+      await wait(() => expect(button(label)?.disabled, target.textContent ?? "").toBe(false));
+      button(label)!.click();
+      flush(); await tick();
+    }
+    await store.openIntegrationReview("refs/heads/topic", "merge");
+    await click("Resolve conflicts");
+    expect(button("Continue merge")).toBeUndefined();
+    expect(target.textContent).not.toContain("Merge in progress");
+    await choose("both");
+    await click("Stage resolution");
+    await wait(() => expect(store.activeConflict?.path).toBe(paths[1]));
+    await choose("incoming");
+    await click("Stage resolution");
+    await click("Continue merge");
+    await wait(() => expect(store.integrationState).toBeNull());
+    expect(git(["show", "HEAD:" + paths[0]]).toString()).toBe("current\nincoming\n");
+    expect(git(["show", "HEAD:" + paths[1]]).toString()).toBe("incoming\n");
+    expect(git(["status", "--porcelain"]).toString()).toBe("");
+    expect(git(["rev-list", "--parents", "-1", "HEAD"]).toString().trim().split(" ")).toHaveLength(3);
+  }, true);
+}, 90_000);

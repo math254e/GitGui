@@ -1,4 +1,4 @@
-use super::command::GitError;
+use super::command::{error, GitError};
 use super::repository::{CommitFile, CommitFileDiff};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
@@ -44,16 +44,21 @@ pub enum CommitFileDiffLookup {
     StartLoad(InFlightCommitFileDiff),
 }
 
+fn touch_recent<K: Clone + Eq>(order: &mut VecDeque<K>, key: &K) {
+    order.retain(|existing| existing != key);
+    order.push_back(key.clone());
+}
+
 impl CommitFilesCache {
     pub fn get(&mut self, key: &CommitFilesKey) -> Option<Vec<CommitFile>> {
         let files = self.recent.get(key)?.clone();
-        self.touch_recent(key);
+        touch_recent(&mut self.recent_order, key);
         Some(files)
     }
 
     pub fn insert_recent(&mut self, key: CommitFilesKey, files: Vec<CommitFile>) {
         self.recent.insert(key.clone(), files);
-        self.touch_recent(&key);
+        touch_recent(&mut self.recent_order, &key);
         self.evict_recent();
     }
 
@@ -87,13 +92,12 @@ impl CommitFilesCache {
 
     pub fn get_diff(&mut self, key: &CommitFileDiffKey) -> Option<CommitFileDiff> {
         let diff = self.recent_diffs.get(key)?.clone();
-        self.touch_recent_diff(key);
+        touch_recent(&mut self.recent_diff_order, key);
         Some(diff)
     }
 
     pub fn get_or_start_diff(&mut self, key: &CommitFileDiffKey) -> CommitFileDiffLookup {
-        if let Some(diff) = self.recent_diffs.get(key).cloned() {
-            self.touch_recent_diff(key);
+        if let Some(diff) = self.get_diff(key) {
             return CommitFileDiffLookup::Cached(diff);
         }
 
@@ -108,16 +112,15 @@ impl CommitFilesCache {
 
     pub fn insert_diff(&mut self, key: CommitFileDiffKey, diff: CommitFileDiff) {
         let size = commit_file_diff_size(&diff);
+        self.remove_recent_diff(&key);
         if size > RECENT_COMMIT_FILE_DIFF_BYTE_LIMIT {
-            self.remove_recent_diff(&key);
             self.recent_diff_order.retain(|existing| existing != &key);
             return;
         }
 
-        self.remove_recent_diff(&key);
         self.recent_diffs.insert(key.clone(), diff);
         self.recent_diff_bytes = self.recent_diff_bytes.saturating_add(size);
-        self.touch_recent_diff(&key);
+        touch_recent(&mut self.recent_diff_order, &key);
         self.evict_recent_diffs();
     }
 
@@ -135,17 +138,14 @@ impl CommitFilesCache {
         {
             return false;
         }
-        let Some(in_flight) = self.in_flight_diffs.remove(key) else {
-            return false;
-        };
+        self.in_flight_diffs.remove(key);
 
         if let Ok(diff) = &result {
             self.insert_diff(key.clone(), diff.clone());
         }
 
-        let (state, ready) = &*in_flight;
-        let state_result = state.lock();
-        if let Ok(mut state) = state_result {
+        let (state, ready) = owner.as_ref();
+        if let Ok(mut state) = state.lock() {
             *state = Some(result);
             ready.notify_all();
         }
@@ -162,53 +162,38 @@ impl CommitFilesCache {
         self.recent_diff_order
             .retain(|key| key.repo_root != repo_root);
 
-        let evicted_in_flight = self
+        for (_, in_flight) in self
             .in_flight_diffs
             .extract_if(|key, _| key.repo_root == repo_root)
-            .map(|(_, in_flight)| in_flight)
-            .collect::<Vec<_>>();
-
-        for in_flight in evicted_in_flight {
+        {
             let (state, ready) = &*in_flight;
             if let Ok(mut state) = state.lock() {
-                *state = Some(Err(GitError {
-                    message: "Repository was closed before the diff finished loading.".to_string(),
-                    stderr: String::new(),
-                    status: None,
-                }));
+                *state = Some(Err(error(
+                    "Repository was closed before the diff finished loading.",
+                )));
                 ready.notify_all();
             }
         }
     }
 
-    fn touch_recent(&mut self, key: &CommitFilesKey) {
-        self.recent_order.retain(|existing| existing != key);
-        self.recent_order.push_back(key.clone());
-    }
-
     fn evict_recent(&mut self) {
         while self.recent.len() > RECENT_COMMIT_FILE_LIST_LIMIT {
-            let Some(oldest) = self.recent_order.pop_front() else {
-                break;
-            };
-
+            let oldest = self
+                .recent_order
+                .pop_front()
+                .expect("every cached file list has a recency entry");
             self.recent.remove(&oldest);
         }
-    }
-
-    fn touch_recent_diff(&mut self, key: &CommitFileDiffKey) {
-        self.recent_diff_order.retain(|existing| existing != key);
-        self.recent_diff_order.push_back(key.clone());
     }
 
     fn evict_recent_diffs(&mut self) {
         while self.recent_diffs.len() > RECENT_COMMIT_FILE_DIFF_LIMIT
             || self.recent_diff_bytes > RECENT_COMMIT_FILE_DIFF_BYTE_LIMIT
         {
-            let Some(oldest) = self.recent_diff_order.pop_front() else {
-                break;
-            };
-
+            let oldest = self
+                .recent_diff_order
+                .pop_front()
+                .expect("every cached diff has a recency entry");
             self.remove_recent_diff(&oldest);
         }
     }
@@ -222,7 +207,7 @@ impl CommitFilesCache {
     }
 }
 
-fn commit_file_diff_size(diff: &CommitFileDiff) -> usize {
+pub(super) fn commit_file_diff_size(diff: &CommitFileDiff) -> usize {
     [
         diff.original_path.as_ref().map_or(0, String::len),
         diff.modified_path.len(),
@@ -265,55 +250,69 @@ mod tests {
     #[test]
     fn diff_cache_evicts_least_recent_entries_to_respect_byte_limit() {
         let mut cache = CommitFilesCache::default();
-        let content = "x".repeat(8 * 1024 * 1024);
+        let content = "x".repeat(4 * 1024 * 1024);
         let first = key("first.txt");
         let second = key("second.txt");
+        let third = key("third.txt");
 
         cache.insert_diff(first.clone(), diff(&content));
         cache.insert_diff(second.clone(), diff(&content));
+        assert!(matches!(
+            cache.get_or_start_diff(&first),
+            CommitFileDiffLookup::Cached(_)
+        ));
+        // Bodies alone fit exactly. Including paths should evict only second.
+        cache.insert_diff(third.clone(), diff(&content.repeat(2)));
 
-        assert!(cache.get_diff(&first).is_none());
-        assert!(cache.get_diff(&second).is_some());
+        assert!(cache.get_diff(&first).is_some());
+        assert!(cache.get_diff(&second).is_none());
+        assert!(cache.get_diff(&third).is_some());
         assert!(cache.recent_diff_bytes <= RECENT_COMMIT_FILE_DIFF_BYTE_LIMIT);
     }
 
     #[test]
-    fn native_patches_count_toward_the_cache_budget() {
-        let mut entry = diff("");
+    fn repository_eviction_releases_plain_diffs_and_native_patches() {
+        let mut entry = diff("contents");
         let base_size = commit_file_diff_size(&entry);
         entry.patch = Some("native patch".into());
         assert_eq!(commit_file_diff_size(&entry), base_size + 12);
         let mut cache = CommitFilesCache::default();
         cache.insert_diff(key("patch.txt"), entry);
         assert_eq!(cache.recent_diff_bytes, base_size + 12);
+        cache.insert_diff(key("plain.txt"), diff("contents"));
+        assert_eq!(cache.recent_diff_bytes, 2 * base_size + 12);
         cache.evict_repo("/repo");
+        assert!(cache.get_diff(&key("patch.txt")).is_none());
+        assert!(cache.get_diff(&key("plain.txt")).is_none());
         assert_eq!(cache.recent_diff_bytes, 0);
     }
 
     #[test]
     fn diff_larger_than_cache_budget_is_returned_uncached() {
         let mut cache = CommitFilesCache::default();
-        let key = key("large.txt");
-
-        cache.insert_diff(
-            key.clone(),
-            diff(&"x".repeat(RECENT_COMMIT_FILE_DIFF_BYTE_LIMIT + 1)),
-        );
-
-        assert!(cache.get_diff(&key).is_none());
-        assert_eq!(cache.recent_diff_bytes, 0);
-    }
-
-    #[test]
-    fn evicting_repository_releases_its_diff_cache_budget() {
-        let mut cache = CommitFilesCache::default();
-        let key = key("file.txt");
-        cache.insert_diff(key.clone(), diff("contents"));
-
-        cache.evict_repo("/repo");
-
-        assert!(cache.get_diff(&key).is_none());
-        assert_eq!(cache.recent_diff_bytes, 0);
+        let small = key("small.txt");
+        let large = key("large.txt");
+        cache.insert_diff(small.clone(), diff("keep"));
+        let small_bytes = cache.recent_diff_bytes;
+        let CommitFileDiffLookup::StartLoad(owner) = cache.get_or_start_diff(&large) else {
+            panic!("expected large diff load")
+        };
+        let CommitFileDiffLookup::Loading(waiter) = cache.get_or_start_diff(&large) else {
+            panic!("expected large diff waiter")
+        };
+        // Replacing an entry must remove its old value even if the new one cannot fit.
+        cache.insert_diff(large.clone(), diff("old"));
+        let size = RECENT_COMMIT_FILE_DIFF_BYTE_LIMIT + 1;
+        assert!(cache.finish_diff_load(&large, &owner, Ok(diff(&"x".repeat(size)))));
+        let result = waiter.0.lock().unwrap();
+        let Some(Ok(delivered)) = result.as_ref() else {
+            panic!("expected successful delivery to waiter")
+        };
+        assert_eq!(delivered.original_content.len(), size);
+        assert!(cache.get_diff(&large).is_none());
+        assert!(!cache.recent_diff_order.contains(&large));
+        assert_eq!(cache.get_diff(&small).unwrap().original_content, "keep");
+        assert_eq!(cache.recent_diff_bytes, small_bytes);
     }
 
     #[test]

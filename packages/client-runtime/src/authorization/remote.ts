@@ -14,6 +14,7 @@
  * - An empty bearer means "no credential". The Authorization header is left
  *   off instead of sending an empty `Bearer`, so an environment that does not
  *   require authentication can answer with its anonymous session.
+ * - The WebSocket URL helper forwards explicit deadlines, including zero.
  */
 import {
   AuthSession,
@@ -161,11 +162,7 @@ export const resolveRemoteWebSocketConnectionUrl = Effect.fn(
   readonly connectionMethod?: ClientConnectionMethod;
   readonly timeoutMs?: number;
 }) {
-  const issued = yield* issueRemoteWebSocketTicket({
-    httpBaseUrl: input.httpBaseUrl,
-    bearerToken: input.bearerToken,
-    ...(input.timeoutMs ? { timeoutMs: input.timeoutMs } : {}),
-  });
+  const issued = yield* issueRemoteWebSocketTicket(input);
 
   const url = new URL(input.wsBaseUrl);
   if (url.pathname === "" || url.pathname === "/") {

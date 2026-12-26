@@ -1,10 +1,18 @@
 # Working-tree workflow
 
-Behavior decisions were confirmed by Mathies. Implementation is complete on
-`feat/working-tree-workflow`.
+## Staging and committing
 
-## Agreed behavior
-
+- When the index has no staged changes, **Stage all & commit** shows how many
+  files will be included, including untracked files. The shortcut requires
+  `git.commit.stage_all` and explicit activation. Pressing Enter in the
+  summary cannot stage everything.
+- GitGui checks for a new staged selection and pending operations before
+  staging all files. If a hook rejects the commit, the files remain staged
+  and the draft stays available. **Commit staged files** always respects
+  an existing selection.
+- Whole-file actions use literal, NUL-delimited paths. Unstaging a rename
+  includes both paths. Resolve conflicts in GitGui or externally and stage
+  each result before continuing the operation.
 - Keep existing whole-file staging and unstaging, and add selection of whole
   diff hunks in both the unstaged and staged views. Individual-line selection
   is deferred.
@@ -22,8 +30,11 @@ Behavior decisions were confirmed by Mathies. Implementation is complete on
   Hunk discard is deferred.
 - Bulk discard preserves untracked files by default. An unchecked “Delete
   untracked files” option explicitly includes them, with the exact deletion
-  list shown in confirmation. Never include ignored files or recursively
-  clean directories.
+  list shown in confirmation. Immediately before each deletion GitGui checks
+  that Git still lists that path as untracked and unignored. Restoring an
+  ignore file earlier in the batch can change which paths qualify. A changed
+  symlink target invalidates the review even if its display text is identical.
+  Directories are never cleaned recursively.
 - If files change after hunk selection or after discard confirmation opens,
   stop the action, refresh, clear stale selections, and require review of the
   updated changes.
@@ -47,11 +58,52 @@ Behavior decisions were confirmed by Mathies. Implementation is complete on
   partway through, stop, refresh, and report which files changed and which
   remain. Do not automatically retry or roll back completed changes.
 - Distinguish mutation failure from refresh failure. If the mutation succeeds
-  but refreshing the UI fails, report “Changes applied; refresh failed” and
+  but refreshing the UI fails, report the refresh failure and
   offer a refresh retry without repeating the mutation. Retain commit drafts
   when committing fails, and show Git's error without bypassing hooks.
 - Develop on `feat/working-tree-workflow` and commit focused steps as work
   progresses.
+
+## Resolving conflicts
+
+Select an unmerged file or choose **Resolve conflicts** on the working-tree row in the Git graph.
+The **Conflict** view uses Pierre’s `UnresolvedFile` with the shared diff
+worker and theme. Use **F7** and **Shift+F7** to move between blocks. Select
+**Accept current change**, **Accept incoming change**, or **Accept both**
+(current first). **Edit block** selects the markers in **Result** for manual
+editing. **Reset draft** returns
+to the reviewed working copy and can be undone. **Base** shows the common
+ancestor when available. During a rebase, the sides are the rebased
+history so far and the commit being replayed.
+
+**Stage resolution** saves the edited result and stages only this file.
+**Whole file** replaces the entire file with a chosen side or accepts a
+deletion after confirmation. The next unmerged file opens automatically.
+After staging the last file, review the result and use **Continue** when
+an operation is paused. Git's index determines which conflicts remain.
+
+Drafts stay in memory per environment, checkout and file while switching
+files. Closing the app loses unstaged editor drafts. If the file changes on
+disk, copy any edits you want to keep before discarding the stale draft.
+
+GitGui holds Git's index lock while preparing a single entry in a copy of the
+worktree index. It checks the full index and review revision before publishing,
+and rechecks file contents and permissions before replacement or deletion. If
+another process holds the lock, GitGui can still save the file after rechecking
+it. It reports the staging failure and leaves that process's index and lock
+alone. Review the saved file and stage it again.
+
+Saving the file and publishing the index are separate operations. Avoid
+concurrent edits during resolution. An editor or another process can still
+change files or refs between the final check and the filesystem operation.
+
+The server advertises `git.conflict.review` (repository read access) and
+`git.conflict.resolve` (operate access). Review reads the index stages and
+working copy. Resolve checks the checkout, stages, attributes and file against
+the review revision before writing. UTF-8 text up to 1 MiB supports editing.
+Binary and larger files up to 16 MiB support whole-side choices. Resolve
+larger files, submodules, links and files with custom filters externally.
+Older servers retain the external editing workflow.
 
 ## Baseline implementation findings
 

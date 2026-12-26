@@ -28,9 +28,11 @@ Each catalog registration owns one in-memory cache entry. Positive, no-remote,
 and failed reads have a one-minute TTL. Lightweight file stamps invalidate
 observed changes to Git configuration, Gitfiles, common-directory links, and
 worktree registrations. Ordinary index/HEAD writes do not invalidate identity.
-There is no filesystem search or full-history read. A cold read normally starts
-three local Git processes; main checkouts with separate Git directories require
-one additional root-validation process. Every command has a two-second timeout
+A cold read samples the usual metadata paths before three local Git commands.
+If discovery identifies different paths, as in linked or separate Git layouts,
+the server samples those paths and repeats discovery once. A pass can require
+a fourth command to validate the root. Further stamp or path changes leave the
+result stale without a TTL. Every command has a two-second timeout
 and a 256 KiB stdout limit, with stdin closed and stderr discarded.
 
 The server admits at most four metadata workers across all concurrent requests.

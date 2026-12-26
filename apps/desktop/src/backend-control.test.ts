@@ -16,13 +16,13 @@ describe("inherited local server control", () => {
     const writes: string[] = []; child.stdin.on("data", (chunk) => writes.push(String(chunk)));
     const ready = control.request("prepare-update");
     const id = JSON.parse(writes[0]).id;
-    child.stdout.emit("data", Buffer.from(`ordinary diagnostic\nGITGUI_SERVER_CONTROL={"id":"other","ok":true}\nGITGUI_SERVER_CON`));
+    child.stdout.emit("data", Buffer.from(`ordinary diagnostic\nGITGUI_SERVER_CONTROL={"id":"other","ok":false}\nGITGUI_SERVER_CON`));
     child.stdout.emit("data", Buffer.from(`TROL={"id":"${id}","ok":true}\n`));
     await ready;
     const resume = control.request("resume");
     const second = JSON.parse(writes[1]).id;
     child.stdout.emit("data", Buffer.from(`GITGUI_SERVER_CONTROL={"id":"${second}","ok":false,"message":"private"}\n`));
-    await expect(resume).rejects.toThrow("could not prepare");
+    await expect(resume).rejects.toEqual(new Error("The local server could not prepare for the update. Wait for Git operations to finish and retry."));
     control.dispose();
   });
 

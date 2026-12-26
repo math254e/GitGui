@@ -1,29 +1,25 @@
 <script lang="ts">
   import { Moon, Sun } from "@lucide/svelte";
-  import type { ThemeAppearance, ThemeAppearanceMode, ThemeDefinition, ThemePalette } from "./theme-types";
+  import type { ThemeAppearance, ThemeDefinition, ThemePalette } from "./theme-types";
 
   type Props = {
     theme: ThemeDefinition;
-    selected?: boolean;
-    selectedAppearance?: ThemeAppearanceMode;
-    selectedLight?: boolean;
-    selectedDark?: boolean;
+    selectedLight: boolean;
+    selectedDark: boolean;
     onSelect?: (appearance: ThemeAppearance) => void;
   };
 
   let {
     theme,
-    selected = false,
-    selectedAppearance = "system",
     selectedLight,
     selectedDark,
     onSelect,
   }: Props = $props();
 
   const swatches = $derived([
-    { appearance: "light" as const, label: "Light", palette: theme.colors.light },
-    { appearance: "dark" as const, label: "Dark", palette: theme.colors.dark },
-  ] satisfies Array<{ appearance: ThemeAppearance; label: string; palette: ThemePalette }>);
+    { appearance: "light" as const, label: "Light", palette: theme.colors.light, selected: selectedLight },
+    { appearance: "dark" as const, label: "Dark", palette: theme.colors.dark, selected: selectedDark },
+  ].filter((swatch) => !theme.singleAppearance || theme.singleAppearance === swatch.appearance));
 
   function swatchStyle(palette: ThemePalette) {
     return [
@@ -35,24 +31,17 @@
   function indicatorStyle(palette: ThemePalette) {
     return `background: ${palette.surfaceRaised}; color: ${palette.text}; border-color: ${palette.border}`;
   }
-
-  function isSwatchSelected(appearance: ThemeAppearance) {
-    if (appearance === "light" && selectedLight !== undefined) return selectedLight;
-    if (appearance === "dark" && selectedDark !== undefined) return selectedDark;
-    return selected && (selectedAppearance === appearance || selectedAppearance === "system");
-  }
 </script>
 
-<div class="flex items-center justify-center gap-4" aria-label={`${theme.label} color variants`}>
+<div role="group" class="flex items-center justify-center gap-4" aria-label={`${theme.label} color variants`}>
   {#each swatches as swatch (swatch.appearance)}
-    {@const isSelected = isSwatchSelected(swatch.appearance)}
     <button
       type="button"
-      class="group relative h-12 w-12 sm:h-14 sm:w-14 rounded-full transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-theme-focus,#4c8dff)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--app-theme-surface,#101012)]"
+      class="group relative z-10 h-12 w-12 sm:h-14 sm:w-14 rounded-full transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-theme-focus,#4c8dff)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--app-theme-surface,#101012)]"
       aria-label={`Use ${theme.label} ${swatch.label} theme`}
       title={`${theme.label} · ${swatch.label}`}
-      aria-pressed={isSelected}
-      style={`${swatchStyle(swatch.palette)}; ${isSelected ? "outline: 2px solid var(--app-theme-text-muted); outline-offset: 4px" : ""}`}
+      aria-pressed={swatch.selected}
+      style={`${swatchStyle(swatch.palette)}; ${swatch.selected ? "outline: 2px solid var(--app-theme-text-muted); outline-offset: 4px" : ""}`}
       onclick={() => onSelect?.(swatch.appearance)}
     >
       <span

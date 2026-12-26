@@ -1,7 +1,9 @@
 <script lang="ts">
-  import { FileTree, type GitStatus, type GitStatusEntry } from "@pierre/trees";
+  import { FileTree, type GitStatus } from "@pierre/trees";
   import { onMount } from "svelte";
-  import type { CommitFile } from "$lib/types/repository";
+  import type { CommitFile } from "@gitgui/contracts";
+  import { createTreeSelection } from "./file-tree-selection";
+  import { getExpandedPaths } from "./sidebar-tree";
 
   type Props = {
     files: CommitFile[];
@@ -12,29 +14,57 @@
   let { files, selectedFile, onSelectFile }: Props = $props();
   let host = $state<HTMLDivElement | null>(null);
   let tree = $state<FileTree | null>(null);
-  let lastTreeSignature = $state("");
-  let syncingSelection = false;
-  let fileByPath = new Map<string, CommitFile>();
+  let lastTreeSignature = "";
+  const selection = createTreeSelection(handleSelectionChange);
+  const treeSignature = $derived(files.map((file) =>
+    `${file.path}\0${file.originalPath ?? ""}\0${file.status}`).join("\0"));
 
-  const treePaths = $derived(files.map((file) => file.path).filter(Boolean));
-  const treeStatus = $derived(files.map(toGitStatusEntry));
+  const entries = $derived.by(() => {
+    // A comparison can contain both a deleted file and its replacement
+    // directory. Reserve every real name before disambiguating file rows.
+    const directories = new Set<string>();
+    const paths = new Set(files.map((file) => file.path));
+    for (const path of paths) {
+      for (let i = path.indexOf("/"); i >= 0; i = path.indexOf("/", i + 1)) {
+        directories.add(path.slice(0, i + 1));
+      }
+    }
+
+    const fileByTreePath = new Map<string, CommitFile>();
+    const treePathByPath = new Map<string, string>();
+    for (const file of files) {
+      if (!file.path) continue;
+      let path = file.path;
+      if (directories.has(path + "/")) {
+        path = `${file.path} (file)`;
+        let suffix = 2;
+        while (paths.has(path) || directories.has(path + "/")) path = `${file.path} (file ${suffix++})`;
+      }
+      fileByTreePath.set(path, file);
+      treePathByPath.set(file.path, path);
+    }
+    return { fileByTreePath, treePathByPath, directories: [...directories] };
+  });
+  const treePaths = $derived([...entries.fileByTreePath.keys()]);
+  const treeStatus = $derived([...entries.fileByTreePath].map(([path, file]) => ({
+    path, status: gitStatusFor(file.status),
+  })));
+  const selectedPath = $derived(selectedFile && entries.treePathByPath.get(selectedFile.path));
+  const selectedTreePaths = $derived(selectedPath ? [selectedPath] : []);
 
   onMount(() => {
     if (!host) {
       return;
     }
 
+    lastTreeSignature = treeSignature;
     tree = new FileTree({
       id: "gitgui-commit-files",
       paths: treePaths,
-      initialExpansion: "open",
-      initialSelectedPaths: selectedFile ? [selectedFile.path] : [],
+      initialExpandedPaths: entries.directories,
+      initialSelectedPaths: selectedTreePaths,
       density: "compact",
       itemHeight: 28,
-      icons: {
-        set: "complete",
-        colored: true,
-      },
       gitStatus: treeStatus,
       unsafeCSS: `
         [data-type="item"][data-item-focused="true"]::before,
@@ -42,7 +72,7 @@
           outline: none;
         }
       `,
-      onSelectionChange: handleSelectionChange,
+      onSelectionChange: selection.onChange,
     });
     tree.render({ fileTreeContainer: host });
 
@@ -54,94 +84,28 @@
 
   $effect(() => {
     const currentTree = tree;
-    const nextFiles = files;
-
-    fileByPath = new Map(nextFiles.map((file) => [file.path, file]));
-
-    const signature = nextFiles
-      .map((file) => `${file.path}\0${file.originalPath ?? ""}\0${file.status}`)
-      .join("\0");
-
-    if (!currentTree || signature === lastTreeSignature) {
-      return;
-    }
-
-    const expandedPaths = getExpandedPaths(currentTree);
-    currentTree.resetPaths(treePaths, {
-      initialExpandedPaths: expandedPaths,
+    if (!currentTree) return;
+    selection.sync(currentTree, selectedTreePaths, treeSignature === lastTreeSignature ? undefined : () => {
+      const expanded = new Set(getExpandedPaths(currentTree));
+      // Pierre opens every ancestor of an expanded path. Only expand new
+      // directories beneath open parents, visiting parents before children.
+      for (const path of entries.directories) {
+        if (expanded.has(path) || currentTree.getItem(path)) continue;
+        const parent = path.slice(0, path.lastIndexOf("/", path.length - 2) + 1);
+        if (!parent || expanded.has(parent)) expanded.add(path);
+      }
+      currentTree.resetPaths(treePaths, { initialExpandedPaths: [...expanded] });
+      currentTree.setGitStatus(treeStatus);
+      lastTreeSignature = treeSignature;
     });
-    currentTree.setGitStatus(treeStatus);
-    syncSelection(currentTree, selectedFile?.path ?? null);
-    lastTreeSignature = signature;
-  });
-
-  $effect(() => {
-    const currentTree = tree;
-    const selectedPath = selectedFile?.path ?? null;
-
-    if (!currentTree) {
-      return;
-    }
-
-    syncSelection(currentTree, selectedPath);
   });
 
   function handleSelectionChange(selectedPaths: readonly string[]) {
-    if (syncingSelection) {
-      return;
-    }
-
     const selectedPath = selectedPaths[selectedPaths.length - 1];
-    const file = selectedPath ? fileByPath.get(selectedPath) : undefined;
+    const file = selectedPath ? entries.fileByTreePath.get(selectedPath) : undefined;
     if (file) {
       onSelectFile(file);
     }
-  }
-
-  function syncSelection(currentTree: FileTree, selectedPath: string | null) {
-    const selectedPaths = selectedPath ? [selectedPath] : [];
-    const currentSelectedPaths = currentTree.getSelectedPaths();
-
-    if (
-      currentSelectedPaths.length === selectedPaths.length &&
-      currentSelectedPaths.every((path) => selectedPaths.includes(path))
-    ) {
-      return;
-    }
-
-    syncingSelection = true;
-    try {
-      for (const currentSelectedPath of currentSelectedPaths) {
-        currentTree.getItem(currentSelectedPath)?.deselect();
-      }
-
-      for (const nextSelectedPath of selectedPaths) {
-        currentTree.getItem(nextSelectedPath)?.select();
-      }
-    } finally {
-      queueMicrotask(() => {
-        syncingSelection = false;
-      });
-    }
-  }
-
-  function getExpandedPaths(currentTree: FileTree) {
-    const visibleCount = currentTree.getVisibleCount();
-    if (!visibleCount) {
-      return [];
-    }
-
-    return currentTree
-      .getVisibleRows(0, visibleCount - 1)
-      .filter((row) => row.kind === "directory" && row.isExpanded)
-      .map((row) => row.path);
-  }
-
-  function toGitStatusEntry(file: CommitFile): GitStatusEntry {
-    return {
-      path: file.path,
-      status: gitStatusFor(file.status),
-    };
   }
 
   function gitStatusFor(status: string): GitStatus {

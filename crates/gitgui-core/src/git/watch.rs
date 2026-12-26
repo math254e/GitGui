@@ -1,15 +1,30 @@
 //! Git metadata needed by the server's filesystem invalidation service.
 use super::command::{GitCommand, GitError};
+use super::integration::git_path;
 use std::path::{Path, PathBuf};
 
 pub fn metadata_directories(root: &Path) -> Result<(PathBuf, PathBuf), GitError> {
-    let directory = |flag| {
-        let output = GitCommand::run(&["rev-parse", "--path-format=absolute", flag], Some(root))?;
-        // Separate invocations preserve newlines inside directory names.
-        let output = output.strip_suffix('\n').unwrap_or(&output);
-        Ok(PathBuf::from(output.strip_suffix('\r').unwrap_or(output)))
-    };
+    let directory = |flag| git_path(root, &["rev-parse", "--path-format=absolute", flag]);
     Ok((directory("--git-dir")?, directory("--git-common-dir")?))
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn metadata_paths_preserve_newlines_and_never_substitute_lossy_names() {
+    use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt};
+    let temp = tempfile::tempdir().unwrap();
+    let ordinary = temp.path().join("repo\nwith newline");
+    let invalid = temp.path().join(OsStr::from_bytes(b"repo\xff"));
+    for path in [&ordinary, &invalid] {
+        fs::create_dir(path).unwrap();
+        GitCommand::run(&["init", "-q"], Some(path)).unwrap();
+    }
+    let expected = ordinary.canonicalize().unwrap().join(".git");
+    assert_eq!(
+        metadata_directories(&ordinary).unwrap(),
+        (expected.clone(), expected)
+    );
+    assert!(metadata_directories(&invalid).is_err());
 }
 
 /// A conservative optimization: any uncertainty requires a normal status read.
@@ -27,8 +42,7 @@ pub fn only_ignored(root: &Path, paths: &[PathBuf]) -> bool {
         }
         input.extend_from_slice(path.as_bytes());
         input.push(0);
-        // Keep the request below pipe capacity while the synchronous Git
-        // runner writes stdin before collecting output.
+        // Large bursts should use one normal status read directly.
         if input.len() > 2048 {
             return false;
         }

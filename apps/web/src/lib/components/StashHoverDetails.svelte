@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { CommitInfo, StashInfo } from "$lib/types/repository";
+  import type { CommitInfo, StashInfo } from "@gitgui/contracts";
   let { stash, baseCommit }: { stash: StashInfo; baseCommit?: CommitInfo } = $props();
 </script>
 

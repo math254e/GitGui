@@ -1,15 +1,16 @@
 # Merge and rebase design
 
-Status: design reference. The implementation and current limitations are
-described in `branch-workflows.md`; rebase now starts directly onto a selected
-commit without a review dialog. Command deadlines and a pre-rebase remote
+This document records the original design. See [Branch workflows](branch-workflows.md)
+for current behavior. Clean checkouts start immediately. Dirty checkouts can
+use a temporary stash and restore it during recovery. Command deadlines and a pre-rebase remote
 baseline are not yet implemented.
 
 ## Scope and interaction
 
 Support merging a selected branch into the current branch and rebasing the
-current branch onto a selected branch. Squash merge, interactive rebase, and an
-in-app conflict editor are deferred. Conflict resolution happens externally.
+current branch onto a selected branch. Squash merge and interactive
+rebase are deferred. Use the [conflict editor](working-tree-workflow.md#resolving-conflicts)
+or resolve files externally and stage each result.
 
 The branch sidebar and graph branch menus offer **Merge <source> into
 <current>…** and **Rebase <current> onto <target>…**. Offer the same actions

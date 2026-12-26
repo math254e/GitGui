@@ -1,4 +1,5 @@
 // Adapted from T3 Code 70cd258d8aac43ea57494527b00bf36de3efa6c0, packages/ssh/src/auth.ts.
+// The descriptor owns platform-specific paths and the POSIX helper mode.
 // GitGui adaptations and limitations: see docs/ssh-primitives.md.
 import { HostProcessPlatform } from "./platform.js";
 import * as Config from "effect/Config";
@@ -65,15 +66,6 @@ export interface SshChildEnvironmentOptions {
 
 const SSH_ASKPASS_DIR_NAME = "t3code-ssh-askpass";
 
-function joinSshAskpassPath(
-  directory: string,
-  fileName: string,
-  platform: NodeJS.Platform,
-): string {
-  const trimmed = directory.replace(/[\\/]+$/u, "");
-  return platform === "win32" ? `${trimmed}\\${fileName}` : `${trimmed}/${fileName}`;
-}
-
 export const ASKPASS_POSIX_SCRIPT = `#!/bin/sh
 # Invoked by ssh via SSH_ASKPASS when T3 Code re-runs ssh with a cached password
 # from the renderer's in-app prompt. We never expose a native dialog here - if
@@ -119,31 +111,33 @@ export const buildSshAskpassHelperDescriptor = Effect.fn(
   readonly directory: string;
 }): Effect.fn.Return<SshAskpassHelperDescriptor, never, Path.Path> {
   const platform = yield* HostProcessPlatform;
-  const path = yield* Path.Path;
   const directory = input.directory;
 
   if (platform === "win32") {
-    const powershellPath = joinSshAskpassPath(directory, "ssh-askpass.ps1", platform);
+    const trimmed = directory.replace(/[\\/]+$/u, "");
+    const launcherPath = `${trimmed}\\ssh-askpass.cmd`;
     return {
-      launcherPath: joinSshAskpassPath(directory, "ssh-askpass.cmd", platform),
+      launcherPath,
       files: [
         {
-          path: joinSshAskpassPath(directory, "ssh-askpass.cmd", platform),
+          path: launcherPath,
           contents: ASKPASS_WINDOWS_LAUNCHER_SCRIPT,
         },
         {
-          path: powershellPath,
+          path: `${trimmed}\\ssh-askpass.ps1`,
           contents: ASKPASS_WINDOWS_SCRIPT,
         },
       ],
     };
   }
 
+  const path = yield* Path.Path;
+  const launcherPath = path.join(directory, "ssh-askpass.sh");
   return {
-    launcherPath: path.join(directory, "ssh-askpass.sh"),
+    launcherPath,
     files: [
       {
-        path: path.join(directory, "ssh-askpass.sh"),
+        path: launcherPath,
         contents: ASKPASS_POSIX_SCRIPT,
         mode: 0o700,
       },
@@ -158,7 +152,6 @@ export const ensureSshAskpassHelpers = Effect.fn("ssh/auth.ensureSshAskpassHelpe
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const descriptor = yield* buildSshAskpassHelperDescriptor(input);
-    const platform = yield* HostProcessPlatform;
 
     yield* fs.makeDirectory(path.dirname(descriptor.launcherPath), { recursive: true });
 
@@ -168,7 +161,7 @@ export const ensureSshAskpassHelpers = Effect.fn("ssh/auth.ensureSshAskpassHelpe
       if (current !== file.contents) {
         yield* fs.writeFileString(file.path, file.contents);
       }
-      if (file.mode !== undefined && platform !== "win32") {
+      if (file.mode !== undefined) {
         yield* fs.chmod(file.path, file.mode);
       }
     }

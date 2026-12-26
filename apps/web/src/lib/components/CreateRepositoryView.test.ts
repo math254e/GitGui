@@ -9,11 +9,11 @@ afterEach(async () => { if (component) await unmount(component); component = und
 
 describe("repository creation host context", () => {
   it("keeps host paths editable without presenting Browse as a remote picker", () => {
-    const onBrowse = vi.fn(), onSubmit = vi.fn();
+    const onBrowse = vi.fn(), onSubmit = vi.fn(), onInitializeLfsChange = vi.fn();
     component = mount(CreateRepositoryView, { target: document.body, props: {
       provider: "local", parentPath: "/srv/projects", name: "project", initialBranch: "main", initializeLfs: false,
       canBrowse: false, canCreate: true, environmentLabel: "Build host", onBrowse, onSubmit,
-      onProviderChange: vi.fn(), onParentPathChange: vi.fn(), onNameChange: vi.fn(), onInitialBranchChange: vi.fn(), onInitializeLfsChange: vi.fn(), onCancel: vi.fn(),
+      onProviderChange: vi.fn(), onParentPathChange: vi.fn(), onNameChange: vi.fn(), onInitialBranchChange: vi.fn(), onInitializeLfsChange, onCancel: vi.fn(),
     } }); flushSync();
     expect(document.body.textContent).toContain("On Build host");
     expect(document.querySelector("output")?.textContent).toContain("/srv/projects/project");
@@ -21,6 +21,10 @@ describe("repository creation host context", () => {
     expect(browse.disabled).toBe(true);
     expect(browse.title).toContain("Enter a path on the selected host");
     browse.click(); expect(onBrowse).not.toHaveBeenCalled();
+    const lfs = document.querySelector<HTMLInputElement>("#create-repository-lfs")!;
+    const label = [...lfs.labels!].find((item) => item.textContent?.trim() === "Initialize with LFS")!;
+    label.click();
+    expect(onInitializeLfsChange).toHaveBeenCalledExactlyOnceWith(true);
     document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     expect(onSubmit).toHaveBeenCalledOnce();
   });

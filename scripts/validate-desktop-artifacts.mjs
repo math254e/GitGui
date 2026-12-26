@@ -69,10 +69,9 @@ export async function validateDesktopArtifacts({ directory, version: input, plat
       assets.push(expected, metadataName);
     }
   }
-  // Reject stray channel/manifests/installers rather than accidentally publishing stale output.
-  const releaseFiles = (await readdir(directory)).filter((name) => /\.(yml|exe|AppImage|blockmap|deb|dmg|zip)$/.test(name));
-  for (const name of releaseFiles) {
-    if (name === "builder-debug.yml" || name === "builder-effective-config.yaml") continue;
+  // The publish step uploads every file in the combined directory.
+  for (const name of await readdir(directory)) {
+    if (platform !== "all" && (name === "builder-debug.yml" || !/\.(yml|exe|AppImage|blockmap|deb|dmg|zip)$/.test(name))) continue;
     insist(assets.includes(name), `Unexpected release asset: ${name}`);
   }
   return assets;

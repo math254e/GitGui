@@ -9,11 +9,10 @@ export function registerDevelopmentLauncher(
 ): () => void {
   if (app.isPackaged || !enabled || typeof parent.send !== "function") return () => {};
   const message = (value: unknown) => { if (value === "gitgui:dev:quit") requestQuit(); };
-  const disconnected = () => requestQuit();
   parent.on("message", message);
-  parent.on("disconnect", disconnected);
+  parent.on("disconnect", requestQuit);
   return () => {
     parent.off("message", message);
-    parent.off("disconnect", disconnected);
+    parent.off("disconnect", requestQuit);
   };
 }

@@ -33,7 +33,11 @@ const bridge: DesktopBridge = {
   onDeepLink(listener: (url: string) => void) {
     const callback = (_event: Electron.IpcRendererEvent, url: string) => listener(url);
     ipcRenderer.on("desktop:deep-link", callback);
-    return () => ipcRenderer.removeListener("desktop:deep-link", callback);
+    if (ipcRenderer.listenerCount("desktop:deep-link") === 1) ipcRenderer.send("desktop:deep-link:subscription", true);
+    return () => {
+      ipcRenderer.removeListener("desktop:deep-link", callback);
+      if (ipcRenderer.listenerCount("desktop:deep-link") === 0) ipcRenderer.send("desktop:deep-link:subscription", false);
+    };
   },
   onApplicationWakeup(listener: () => void) {
     const callback = () => listener();

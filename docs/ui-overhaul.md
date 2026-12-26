@@ -66,10 +66,20 @@ even though it is not an upstream T3 theme.
 
 GitGui historically migrated `ember` selections to GitKraken. That existing
 compatibility behavior remains intact, including theme-half selections.
+New imports and installs reserve the old `ember` ID, including IDs derived
+from names. Saved library records remain readable.
 The actual current upstream Ember palette is therefore exposed as `t3-ember`,
 labelled **Ember**. If an existing custom/imported theme already owns that ID,
 the custom theme takes precedence and the conflicting built-in is omitted
 from the chooser. No theme data is overwritten to resolve this collision.
+
+An explicit light or dark selection takes precedence over a single-appearance
+base. Selecting an entire theme clears both overrides. Deleting the base
+instead preserves overrides that still point to available themes.
+
+The diff and conflict viewers expose expandable line counts as native buttons.
+Tab moves to an available expansion and Enter or Space opens it. The hidden
+content copy and the 24-pixel separator height stay unchanged.
 
 No theme-library or appearance-preference migration is performed by this
 overhaul. Reading or painting themes never rewrites their stored library.

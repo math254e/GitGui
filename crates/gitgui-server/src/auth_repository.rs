@@ -1,6 +1,7 @@
 //! Rust translation of T3 70cd258d8aac43ea57494527b00bf36de3efa6c0 durable
-//! PairingGrantStore/SessionStore semantics. Opaque tokens and keyed digests
-//! preserve GitGui's wire contract; see docs/ssh-auth.md for adaptations.
+//! PairingGrantStore/SessionStore semantics. GitGui uses opaque tokens and
+//! keyed digests. It keeps no credential history, so successful issuance
+//! prunes expired grants and sessions. See docs/ssh-auth.md for adaptations.
 use super::{AuthError, SessionRecord, constant_time_equal, requested_scopes, unix_millis};
 use hmac::{Hmac, Mac};
 use rand::RngCore;
@@ -19,6 +20,12 @@ pub(super) struct AuthRepository {
     environment_id: String,
 }
 
+#[cfg(test)]
+pub(super) enum CredentialKind {
+    Grant,
+    Session,
+}
+
 const AUTH_REQUIRED_FILE: &str = "auth-required.json";
 
 fn exists(path: &Path) -> Result<bool, AuthError> {
@@ -30,7 +37,7 @@ fn exists(path: &Path) -> Result<bool, AuthError> {
     }
 }
 
-pub(super) fn required(data_dir: &Path) -> Result<bool, AuthError> {
+pub(crate) fn required(data_dir: &Path) -> Result<bool, AuthError> {
     let policy = exists(&data_dir.join(AUTH_REQUIRED_FILE))?;
     let database = exists(&data_dir.join("auth.sqlite3"))?;
     Ok(policy || database)
@@ -137,15 +144,8 @@ impl AuthRepository {
             }
             secret.try_into().map_err(|_| AuthError::Storage)?
         } else {
-            // Missing metadata in a populated store is corruption, not a new identity.
-            let count: i64 = tx
-                .query_row(
-                    "SELECT (SELECT count(*) FROM grants)+(SELECT count(*) FROM sessions)",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(|_| AuthError::Storage)?;
-            if initialized || count != 0 {
+            // Only a schema created by this transaction can receive a new key.
+            if initialized {
                 return Err(AuthError::Storage);
             }
             let mut secret = [0u8; 32];
@@ -178,6 +178,16 @@ impl AuthRepository {
         }
         Ok(())
     }
+    fn write_transaction<'db>(
+        &self,
+        db: &'db mut Connection,
+    ) -> Result<Transaction<'db>, AuthError> {
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| AuthError::Storage)?;
+        self.validate_metadata(&tx)?;
+        Ok(tx)
+    }
     fn digest(&self, domain: &str, token: &str) -> Result<Vec<u8>, AuthError> {
         let mut mac =
             Hmac::<Sha256>::new_from_slice(&self.secret).map_err(|_| AuthError::Storage)?;
@@ -193,10 +203,8 @@ impl AuthRepository {
         expires: SystemTime,
     ) -> Result<(), AuthError> {
         let mut db = connect(&self.path)?;
-        let tx = db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|_| AuthError::Storage)?;
-        self.validate_metadata(&tx)?;
+        let tx = self.write_transaction(&mut db)?;
+        prune_expired(&tx)?;
         tx.execute(
             "INSERT INTO grants VALUES (?1, ?2, ?3)",
             params![
@@ -217,10 +225,7 @@ impl AuthRepository {
         session: &SessionRecord,
     ) -> Result<Vec<String>, AuthError> {
         let mut db = connect(&self.path)?;
-        let tx = db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|_| AuthError::Storage)?;
-        self.validate_metadata(&tx)?;
+        let tx = self.write_transaction(&mut db)?;
         let scopes = if let Some(scopes) = admin {
             scopes
         } else {
@@ -244,6 +249,8 @@ impl AuthRepository {
             scopes
         };
         let scopes = requested_scopes(requested, &scopes)?;
+        // Invalid credentials must not trigger a scan of either table.
+        prune_expired(&tx)?;
         tx.execute(
             "INSERT INTO sessions VALUES (?1, ?2, ?3, ?4)",
             params![
@@ -282,40 +289,31 @@ impl AuthRepository {
         Ok(session)
     }
     #[cfg(test)]
-    pub(super) fn revoke_grant(&self, token: &str) -> Result<bool, AuthError> {
+    pub(super) fn revoke(&self, kind: CredentialKind, token: &str) -> Result<bool, AuthError> {
+        let (sql, domain) = match kind {
+            CredentialKind::Grant => ("DELETE FROM grants WHERE digest=?1", "grant"),
+            CredentialKind::Session => ("DELETE FROM sessions WHERE digest=?1", "session"),
+        };
         let mut db = connect(&self.path)?;
-        let tx = db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|_| AuthError::Storage)?;
-        self.validate_metadata(&tx)?;
+        let tx = self.write_transaction(&mut db)?;
         let changed = tx
-            .execute(
-                "DELETE FROM grants WHERE digest=?1",
-                [self.digest("grant", token)?],
-            )
-            .map_err(|_| AuthError::Storage)?
-            != 0;
-        tx.commit().map_err(|_| AuthError::Storage)?;
-        Ok(changed)
-    }
-    #[cfg(test)]
-    pub(super) fn revoke(&self, token: &str) -> Result<bool, AuthError> {
-        let mut db = connect(&self.path)?;
-        let tx = db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|_| AuthError::Storage)?;
-        self.validate_metadata(&tx)?;
-        let changed = tx
-            .execute(
-                "DELETE FROM sessions WHERE digest=?1",
-                [self.digest("session", token)?],
-            )
+            .execute(sql, [self.digest(domain, token)?])
             .map_err(|_| AuthError::Storage)?
             != 0;
         tx.commit().map_err(|_| AuthError::Storage)?;
         Ok(changed)
     }
 }
+
+fn prune_expired(tx: &Transaction<'_>) -> Result<(), AuthError> {
+    let now = unix_millis(SystemTime::now()) as i64;
+    tx.execute("DELETE FROM grants WHERE expires <= ?1", [now])
+        .map_err(|_| AuthError::Storage)?;
+    tx.execute("DELETE FROM sessions WHERE expires <= ?1", [now])
+        .map_err(|_| AuthError::Storage)?;
+    Ok(())
+}
+
 fn connect(path: &Path) -> Result<Connection, AuthError> {
     let db = Connection::open(path).map_err(|_| AuthError::Storage)?;
     db.busy_timeout(Duration::from_secs(5))

@@ -1,4 +1,4 @@
-import type { CommitRef } from "./repository";
+import type { CommitRef } from "@gitgui/contracts";
 
 /** refname:short can include a disambiguating prefix when a branch shares a name. */
 export function tagName(ref: CommitRef): string {

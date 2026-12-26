@@ -3,10 +3,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 // @ts-expect-error Svelte's compiler runtime has no public module declarations.
 import { effect_root, flush } from "svelte/internal/client";
 import type { GitGuiClient } from "@gitgui/client-runtime";
-import type { CommitInfo, RepositorySnapshot } from "@gitgui/contracts";
+import type { CommitInfo } from "@gitgui/contracts";
 import type { ClientWorkspaceState } from "../client-runtime";
 import type { WebApplicationRuntime } from "../connection/runtime";
 import { WorkspaceStore } from "./workspace-store.svelte";
+import { snapshot as repositorySnapshot, workspaceState } from "./workspace.test-support";
 
 const notifications = vi.hoisted(() => ({ success: vi.fn(), warning: vi.fn(), info: vi.fn(), error: vi.fn() }));
 vi.mock("svelte-sonner", () => ({ toast: notifications }));
@@ -16,12 +17,9 @@ afterEach(() => { cleanups.splice(0).forEach((cleanup) => cleanup()); vi.clearAl
 const commit: CommitInfo = { hash: "a".repeat(40), parents: [], author: "Me", message: "First", timestamp: 1 };
 
 function setup(capabilities = ["git.tag.create", "git.tag.delete", "git.tag.checkout", "git.tag.push", "git.tag.details", "git.tag.apply_fetch"]) {
-  const snapshot = { status: { currentBranch: "main", headOid: commit.hash, changedFiles: [] }, refs: [],
-    stashes: [], worktrees: [], commits: [commit, { ...commit, hash: "b".repeat(40) }], graph: { commits: [], edges: [] } } as unknown as RepositorySnapshot;
-  const repository = { id: "repo", root: "/repo", title: "Repo", isWorktree: false };
-  const state = { environmentId: "env", activeRepositoryId: "repo", openRepositoryIds: ["repo"], recentRepositories: [], fileContentRevisions: {},
-    restoring: false, opening: false, refreshing: false, repositories: { repo: { repository, snapshot, loading: false, refreshing: false } },
-  } as unknown as ClientWorkspaceState;
+  const snapshot = repositorySnapshot("repo", { headOid: commit.hash, commits: [commit, { ...commit, hash: "b".repeat(40) }] });
+  const state = workspaceState("env", "repo", snapshot);
+  const { repository } = state.repositories.repo;
   const client = { serverWelcome: { capabilities }, getAmendInfo: vi.fn(async () => ({})), createTag: vi.fn(), deleteTag: vi.fn(), getRepositoryGraph: vi.fn(),
     checkoutTag: vi.fn(), pushTag: vi.fn(), getTagDetails: vi.fn(), fetch: vi.fn(), push: vi.fn(), applyFetchedTags: vi.fn() };
   const workspace = { state, refreshRepository: vi.fn(async () => state), prefetchCommitFiles: vi.fn(async () => {}), applyMutationSnapshot: vi.fn(async () => state) };
@@ -30,6 +28,9 @@ function setup(capabilities = ["git.tag.create", "git.tag.delete", "git.tag.chec
   cleanups.push(effect_root(() => { store = new WorkspaceStore(runtime as unknown as WebApplicationRuntime); }));
   store.client = client as unknown as GitGuiClient;
   store.workspace = workspace as never;
+  store.applicationTabs = { tabs: [{ tabId: "tab", target: { environmentId: "env", repositoryId: "repo" } }], activeTabId: "tab" };
+  store.environmentEntries = [{ registration: { environmentId: "env" }, connection: { phase: "connected" } }] as unknown as typeof store.environmentEntries;
+  store.environmentViews = { env: { sessionScopes: ["repository:read", "repository:operate"], welcome: client.serverWelcome, generation: 1 } } as unknown as typeof store.environmentViews;
   const internals = store as unknown as { connectionEnvironmentId: string; applyWorkspaceState(state: ClientWorkspaceState): void };
   internals.connectionEnvironmentId = "env";
   internals.applyWorkspaceState(state);
@@ -145,6 +146,35 @@ describe("create tag from the graph", () => {
     internals.applyWorkspaceState({ ...state, environmentId: "other" });
     store.submitGitNameDialog();
     expect(client.createTag).not.toHaveBeenCalled();
+  });
+
+  it("keeps the previous lanes only while loading, then restores full history and offers a retry on failure", async () => {
+    const { store, client, internals, snapshot, state } = setup();
+    const tags = snapshot.commits.map((item, i) => ({ name: `refs/tags/v${i}`, shortName: `v${i}`, target: item.hash, refType: "tag" as const }));
+    internals.applyWorkspaceState({ ...state, repositories: { repo: { ...state.repositories.repo, snapshot: { ...snapshot, refs: tags } } } });
+    const first = { commits: [commit], graph: { commits: [], edges: [], headLane: 0, width: 2 } };
+    let fail!: (error: Error) => void;
+    client.getRepositoryGraph.mockResolvedValueOnce(first)
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }))
+      .mockResolvedValueOnce({ ...first, graph: { ...first.graph, width: 3 } });
+    store.toggleGraphRefs([tags[1]], false);
+    flush();
+    await vi.waitFor(() => expect(store.graphSnapshot?.graph.width).toBe(2));
+    store.toggleGraphRefs([tags[0]], false);
+    flush();
+    expect(store.graphSnapshot?.graph.width).toBe(2);
+    expect(store.graphSnapshot?.refs).toEqual([]);
+    fail(new Error("Filter unavailable"));
+    await vi.waitFor(() => expect(notifications.warning).toHaveBeenCalledOnce());
+    expect(store.graphSnapshot?.graph).toBe(store.snapshot?.graph);
+    expect(store.graphSnapshot?.refs).toEqual(tags);
+    expect(store.visibleGraphRefKeys.size).toBe(2);
+    expect(client.getRepositoryGraph).toHaveBeenCalledTimes(2);
+    notifications.warning.mock.calls[0][1].action.onClick();
+    flush();
+    await vi.waitFor(() => expect(store.graphSnapshot?.graph.width).toBe(3));
+    expect(store.graphSnapshot?.refs).toEqual([]);
+    expect(client.getRepositoryGraph).toHaveBeenCalledTimes(3);
   });
 
   it("updates tag badges before filtered history completes and ignores an obsolete filter response", async () => {

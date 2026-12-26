@@ -21,8 +21,18 @@ describe("SSH structured helper boundary", () => {
   });
   it("decodes only a bounded, single response for the exact reserved acquisition", () => {
     const response = hostResponse(request);
-    expect(decodeHostResponse(`${JSON.stringify(response)}\n`, id, "ensure")).toEqual(response);
-    for (const output of ["noise\n" + JSON.stringify(response), JSON.stringify({ ...response, acquisitionId: randomUUID() }), JSON.stringify({ ...response, port: 0 }), JSON.stringify({ ...response, url: "http://evil" }), "x".repeat(16385), JSON.stringify({ ...response, version: 2 })]) {
+    const frame = JSON.stringify(response);
+    expect(decodeHostResponse(`${frame}\n`, id, "ensure")).toEqual(response);
+    expect(decodeHostResponse(frame.padEnd(16 * 1024), id, "ensure")).toEqual(response);
+    for (const output of [
+      frame.padEnd(16 * 1024 + 1),
+      JSON.stringify(response, null, 2),
+      "noise\n" + frame,
+      JSON.stringify({ ...response, acquisitionId: randomUUID() }),
+      JSON.stringify({ ...response, port: 0 }),
+      JSON.stringify({ ...response, url: "http://evil" }),
+      JSON.stringify({ ...response, version: 2 }),
+    ]) {
       expect(() => decodeHostResponse(output, id, "ensure")).toThrow();
     }
   });

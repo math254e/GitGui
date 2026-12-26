@@ -12,6 +12,9 @@ use gitgui_core::git::{
 use std::fs;
 use tempfile::TempDir;
 
+#[path = "support/stash_objects.rs"]
+mod stash_objects;
+
 struct Repo {
     dir: TempDir,
     head: String,
@@ -102,12 +105,7 @@ fn cached_inspection_audits_all_objects_in_background_and_retains_rejections() {
             "tree" => repo.tree.clone(),
             _ => repo.git(&["rev-parse", "HEAD:unrelated.txt"]),
         };
-        let path = repo
-            .dir
-            .path()
-            .join(".git/objects")
-            .join(&oid[..2])
-            .join(&oid[2..]);
+        let path = repo.loose_object_path(&oid);
         let bytes = fs::read(&path).unwrap();
         fs::remove_file(&path).unwrap();
         // Immutable cached reads do not audit objects unrelated to this view.
@@ -162,15 +160,7 @@ fn cached_inspection_is_repository_scoped_and_does_not_follow_new_replacement_re
         "saved\n"
     );
     let oid = second.git(&["rev-parse", "HEAD:unrelated.txt"]);
-    fs::remove_file(
-        second
-            .dir
-            .path()
-            .join(".git/objects")
-            .join(&oid[..2])
-            .join(&oid[2..]),
-    )
-    .unwrap();
+    fs::remove_file(second.loose_object_path(&oid)).unwrap();
     assert_eq!(
         cache.files(second.root(), &other_target).unwrap().1.len(),
         2
@@ -197,12 +187,7 @@ fn cached_inspection_reads_selected_objects_lazily_without_poisoning_unrelated_f
         "rev-parse",
         &format!("{}:selected.txt", target.expected_oid),
     ]);
-    let path = repo
-        .dir
-        .path()
-        .join(".git/objects")
-        .join(&oid[..2])
-        .join(&oid[2..]);
+    let path = repo.loose_object_path(&oid);
     let bytes = fs::read(&path).unwrap();
     fs::remove_file(&path).unwrap();
     assert!(cache.diff(repo.root(), &target, "selected.txt").is_err());
@@ -254,6 +239,14 @@ fn cached_custom_inspection_preserves_inverse_baseline_and_untracked_content_in_
         }
     }
 }
+
+fn binary_oid(oid: &str) -> Vec<u8> {
+    (0..oid.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&oid[i..i + 2], 16).unwrap())
+        .collect()
+}
+
 impl Repo {
     fn new(format: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -280,24 +273,7 @@ impl Repo {
         repo.git(&["checkout-index", "-a"]);
         repo
     }
-    fn root(&self) -> &str {
-        self.dir.path().to_str().unwrap()
-    }
-    fn git(&self, args: &[&str]) -> String {
-        GitCommand::run(args, Some(self.dir.path()))
-            .unwrap()
-            .trim_end()
-            .into()
-    }
-    fn input(&self, args: &[&str], bytes: &[u8]) -> String {
-        GitCommand::run_with_stdin(args, Some(self.dir.path()), bytes)
-            .unwrap()
-            .trim_end()
-            .into()
-    }
-    fn blob(&self, bytes: &[u8]) -> String {
-        self.input(&["hash-object", "-w", "--stdin"], bytes)
-    }
+
     fn tree(&self, files: &[(&str, &[u8])]) -> String {
         let mut raw = Vec::new();
         for (path, bytes) in files {
@@ -309,50 +285,18 @@ impl Repo {
         let mut raw = Vec::new();
         for (mode, name, oid) in entries {
             raw.extend_from_slice(format!("{mode} {name}\0").as_bytes());
-            raw.extend(
-                (0..oid.len())
-                    .step_by(2)
-                    .map(|i| u8::from_str_radix(&oid[i..i + 2], 16).unwrap()),
-            );
+            raw.extend(binary_oid(oid));
         }
+        self.literal_tree(&raw)
+    }
+
+    fn literal_tree(&self, raw: &[u8]) -> String {
         self.input(
             &["hash-object", "-w", "--literally", "-t", "tree", "--stdin"],
-            &raw,
+            raw,
         )
     }
-    fn raw(&self, raw: &str) -> String {
-        self.input(
-            &["hash-object", "-w", "-t", "commit", "--stdin"],
-            raw.as_bytes(),
-        )
-    }
-    fn commit(&self, tree: &str, parents: &[&str], header: Option<&str>, message: &str) -> String {
-        let mut raw = format!("tree {tree}\n");
-        for parent in parents {
-            raw.push_str(&format!("parent {parent}\n"));
-        }
-        raw.push_str("author Inspection fixture <inspection@example.invalid> 1700000000 +0000\ncommitter Inspection fixture <inspection@example.invalid> 1700000000 +0000\n");
-        if let Some(header) = header {
-            raw.push_str(header);
-            raw.push('\n');
-        }
-        raw.push_str(&format!("\n{message}\n"));
-        self.raw(&raw)
-    }
-    fn store(&self, oid: &str, subject: &str) -> StashTarget {
-        self.git(&[
-            "update-ref",
-            "--create-reflog",
-            "-m",
-            subject,
-            "refs/stash",
-            oid,
-        ]);
-        StashTarget {
-            selector: "stash@{0}".into(),
-            expected_oid: oid.into(),
-        }
-    }
+
     fn tag(&self, oid: &str, kind: &str) -> String {
         self.input(&["hash-object", "-w", "-t", "tag", "--stdin"],
             format!("object {oid}\ntype {kind}\ntag inspection\ntagger Inspection <inspection@example.invalid> 1700000000 +0000\n\ntagged object\n").as_bytes())
@@ -523,7 +467,8 @@ fn selectors_are_exact_full_oid_reviewed_and_stale_or_missing_is_distinct() {
             Err(StashError::Invalid(_))
         ));
     }
-    for oid in [&target.expected_oid[..8], "--help"] {
+    let option = format!("--help{}", &target.expected_oid["--help".len()..]);
+    for oid in [&target.expected_oid[..8], option.as_str()] {
         assert!(matches!(
             resolve_stash(
                 repo.root(),
@@ -565,7 +510,7 @@ fn selectors_are_exact_full_oid_reviewed_and_stale_or_missing_is_distinct() {
 #[test]
 fn unknown_duplicate_continued_malformed_headers_and_forged_layouts_are_refused() {
     let repo = Repo::new("sha1");
-    let (_, p, i) = repo.inverse(None);
+    let (valid, p, i) = repo.inverse(None);
     for header in [
         "gitgui-stash-encoding future-v2",
         "gitgui-stash-encoding selected-unstaged-v1\ngitgui-stash-encoding selected-unstaged-v1",
@@ -584,18 +529,18 @@ fn unknown_duplicate_continued_malformed_headers_and_forged_layouts_are_refused(
             ),
             "{header:?}"
         );
-        assert!(list_stashes(repo.root())
-            .unwrap()
-            .iter()
-            .all(|s| s.hash != w));
+        let listed = list_stashes(repo.root()).unwrap();
+        assert_eq!(listed.len(), 1, "{header:?}");
+        assert_eq!(listed[0].hash, valid.expected_oid, "{header:?}");
     }
     // Message text never selects the custom baseline, even on a custom-shaped graph.
     let w = repo.commit(&repo.tree, &[&p, &i], None, STASH_ENCODING_HEADER);
     let layout = decode_stash(repo.root(), &w).unwrap();
     assert_eq!(layout.encoding, StashEncoding::Native);
     assert_eq!(layout.original_head_oid, p);
-    // Native index must have exactly the baseline parent.
-    let bad_i = repo.commit(&repo.tree, &[&repo.head], None, "wrong parent");
+    // Keep the correct baseline tree to isolate the index parent check.
+    let p_tree = repo.git(&["rev-parse", &format!("{p}^{{tree}}")]);
+    let bad_i = repo.commit(&p_tree, &[&repo.head], None, "wrong parent");
     let wrong_parent = repo.commit(
         &repo.tree,
         &[&p, &bad_i],
@@ -774,7 +719,8 @@ fn missing_tree_commit_and_blob_objects_are_refused_by_production_decoder() {
     let repo = Repo::new("sha1");
     let (_, p, i) = repo.inverse(None);
     let missing = "2".repeat(repo.head.len());
-    let w = repo.commit(&repo.tree, &[&missing, &i], None, "missing baseline");
+    let index = repo.commit(&repo.tree, &[&missing], None, "index");
+    let w = repo.commit(&repo.tree, &[&missing, &index], None, "missing baseline");
     assert!(decode_stash(repo.root(), &w).is_err());
     let w = repo.commit(
         &missing,
@@ -899,8 +845,7 @@ fn saved_modes_symlinks_and_submodules_are_read_without_following_filesystem_pat
     let repo = Repo::new("sha1");
     let link = repo.blob(b"../../outside.txt");
     let executable = repo.blob(b"#!/bin/sh\n");
-    let raw = format!("120000 blob {link}\tlink\0").into_bytes();
-    let mut entries = raw;
+    let mut entries = format!("120000 blob {link}\tlink\0").into_bytes();
     entries.extend_from_slice(format!("100755 blob {executable}\texecutable\0").as_bytes());
     entries.extend_from_slice(format!("160000 commit {}\tsubmodule\0", "3".repeat(40)).as_bytes());
     let tree = repo.input(&["mktree", "-z", "--missing"], &entries);
@@ -982,7 +927,14 @@ fn annotated_tags_cannot_stand_in_for_any_stash_commit_or_tree() {
     let tag_h = repo.tag(&repo.head, "commit");
     let tag_u = repo.tag(&u, "commit");
     let tag_tree = repo.tag(&repo.tree, "tree");
-    let tagged_p_index = repo.commit(&repo.tree, &[&tag_p], None, "index");
+    let p_tree = repo.git(&["rev-parse", &format!("{p}^{{tree}}")]);
+    let tagged_p_index = repo.commit(&p_tree, &[&tag_p], None, "index");
+    let tagged_baseline = repo.commit(
+        &repo.tree,
+        &[&tag_p, &tagged_p_index],
+        Some(STASH_ENCODING_HEADER),
+        "tag P",
+    );
     let tagged_h_baseline = repo.commit(&repo.tree, &[&tag_h], None, "baseline");
     let tagged_h_index = repo.commit(&repo.tree, &[&tagged_h_baseline], None, "index");
     let tree_baseline = repo.commit(&tag_tree, &[&repo.head], None, "baseline");
@@ -991,15 +943,10 @@ fn annotated_tags_cannot_stand_in_for_any_stash_commit_or_tree() {
     let tree_h = repo.commit(&tag_tree, &[], None, "HEAD");
     let tree_h_baseline = repo.commit(&repo.tree, &[&tree_h], None, "baseline");
     let tree_h_index = repo.commit(&repo.tree, &[&tree_h_baseline], None, "index");
-    let tree_u = repo.commit(&tag_tree, &[], None, "untracked");
+    let tree_u = repo.commit(&repo.tag(&u_tree, "tree"), &[], None, "untracked");
     let invalid = [
         tag_w,
-        repo.commit(
-            &repo.tree,
-            &[&tag_p, &tagged_p_index],
-            Some(STASH_ENCODING_HEADER),
-            "tag P",
-        ),
+        tagged_baseline.clone(),
         repo.commit(
             &repo.tree,
             &[&p, &tag_i],
@@ -1030,12 +977,8 @@ fn annotated_tags_cannot_stand_in_for_any_stash_commit_or_tree() {
             Some(STASH_ENCODING_HEADER),
             "tag P tree",
         ),
-        repo.commit(
-            &repo.tree,
-            &[&p, &tree_index],
-            Some(STASH_ENCODING_HEADER),
-            "tag I tree",
-        ),
+        // A native index may have a different tree from the baseline.
+        repo.commit(&repo.tree, &[&p, &tree_index], None, "tag I tree"),
         repo.commit(
             &repo.tree,
             &[&tree_h_baseline, &tree_h_index],
@@ -1056,18 +999,13 @@ fn annotated_tags_cannot_stand_in_for_any_stash_commit_or_tree() {
         );
     }
     // The specific review repro must be omitted before history traversal.
-    let bad = repo.commit(
-        &repo.tree,
-        &[&tag_p, &tagged_p_index],
-        Some(STASH_ENCODING_HEADER),
-        "bad baseline",
-    );
-    repo.store(&bad, "bad baseline");
-    assert!(list_stashes(repo.root())
-        .unwrap()
-        .iter()
-        .all(|stash| stash.hash != bad));
-    assert!(load_repository(repo.root()).is_ok());
+    repo.store(&tagged_baseline, "bad baseline");
+    let listed = list_stashes(repo.root()).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].hash, valid.expected_oid);
+    let history = load_repository(repo.root()).unwrap();
+    assert_eq!(history.stashes.len(), 1);
+    assert_eq!(history.stashes[0].hash, valid.expected_oid);
 }
 
 #[test]
@@ -1103,19 +1041,7 @@ fn duplicate_directory_records_with_distinct_children_are_refused_recursively() 
     }
     // A directory reference must itself be a tree, not a tag that peels to one.
     let tag = repo.tag(&left, "tree");
-    let raw = b"40000 dir\0"
-        .to_vec()
-        .into_iter()
-        .chain(
-            (0..tag.len())
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&tag[i..i + 2], 16).unwrap()),
-        )
-        .collect::<Vec<_>>();
-    let bad_tree = repo.input(
-        &["hash-object", "-w", "--literally", "-t", "tree", "--stdin"],
-        &raw,
-    );
+    let bad_tree = repo.raw_tree(&[("40000", "dir", &tag)]);
     let u = repo.commit(&bad_tree, &[], None, "tagged directory");
     let (target, _, _) = repo.inverse(Some(&u));
     assert!(resolve_stash(repo.root(), &target).is_err());
@@ -1197,6 +1123,9 @@ fn native_stash_branch_adopts_the_synthetic_baseline_of_a_retained_entry() {
     assert!(!snapshot.commits.iter().any(|commit| commit.hash == i));
     // Inspection still shows only P -> W and never baseline context H -> P.
     assert_eq!(list_stash_files(repo.root(), &retained).unwrap().len(), 1);
+    let diff = load_stash_file_diff(repo.root(), &retained, "selected.txt").unwrap();
+    assert_eq!(diff.original_content, "B\n");
+    assert_eq!(diff.modified_content, "A\n");
 }
 
 #[test]
@@ -1205,13 +1134,7 @@ fn validation_cache_does_not_survive_a_listing_or_hide_later_missing_objects() {
     let (target, p, _) = repo.inverse(None);
     assert_eq!(list_stashes(repo.root()).unwrap().len(), 1);
     let blob = repo.git(&["rev-parse", &format!("{p}:selected.txt")]);
-    let loose = repo
-        .dir
-        .path()
-        .join(".git/objects")
-        .join(&blob[..2])
-        .join(&blob[2..]);
-    fs::remove_file(loose).unwrap();
+    fs::remove_file(repo.loose_object_path(&blob)).unwrap();
     assert!(list_stashes(repo.root()).unwrap().is_empty());
     assert!(resolve_stash(repo.root(), &target).is_err());
 }
@@ -1257,6 +1180,19 @@ fn non_commit_tags_do_not_break_stash_history_or_nested_commit_adoption() {
     assert!(graph.commits.iter().any(|commit| commit.hash == repo.head));
 }
 
+#[track_caller]
+fn assert_only_z_added(repo: &Repo, target: &StashTarget) {
+    let files = list_stash_files(repo.root(), target).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        (files[0].path.as_str(), files[0].status.as_str()),
+        ("z", "A")
+    );
+    let diff = load_stash_file_diff(repo.root(), target, "z").unwrap();
+    assert_eq!(diff.original_content, "");
+    assert_eq!(diff.modified_content, "A\n");
+}
+
 #[test]
 fn unsorted_saved_trees_are_invalid_before_inspection_in_every_snapshot_role() {
     for format in ["sha1", "sha256"] {
@@ -1268,20 +1204,7 @@ fn unsorted_saved_trees_are_invalid_before_inspection_in_every_snapshot_role() {
         let sorted = repo.tree(&[("a", b"A\n"), ("z", b"A\n")]);
         let valid_w = repo.commit(&sorted, &[&h, &i], None, "valid addition");
         let valid = repo.store(&valid_w, "valid addition");
-        let files = list_stash_files(repo.root(), &valid).unwrap();
-        assert_eq!(files.len(), 1);
-        assert_eq!(
-            (files[0].path.as_str(), files[0].status.as_str()),
-            ("z", "A")
-        );
-        let diff = load_stash_file_diff(repo.root(), &valid, "z").unwrap();
-        assert_eq!(
-            (
-                diff.original_content.as_str(),
-                diff.modified_content.as_str()
-            ),
-            ("", "A\n")
-        );
+        assert_only_z_added(&repo, &valid);
 
         // Same entries as the valid tree, but Git's merge traversal can report
         // a false R100 a->z plus A a if this raw order reaches diff-tree.
@@ -1344,30 +1267,12 @@ fn unsorted_saved_trees_are_invalid_before_inspection_in_every_snapshot_role() {
                 role,
             );
             let target = repo.store(&w, role);
-            assert!(
-                matches!(decode_stash(repo.root(), &w), Err(StashError::Invalid(error)) if error.message == "Unsorted saved tree entries"),
-                "{format} {role}"
-            );
-            assert!(
-                matches!(
-                    resolve_stash(repo.root(), &target),
-                    Err(StashError::Invalid(error)) if error.message == "Unsorted saved tree entries"
-                ),
-                "{format} {role}"
-            );
-            assert!(
-                matches!(
-                    list_stash_files(repo.root(), &target),
-                    Err(StashError::Invalid(error)) if error.message == "Unsorted saved tree entries"
-                ),
-                "{format} {role}"
-            );
-            assert!(
-                matches!(
-                    load_stash_file_diff(repo.root(), &target, "z"),
-                    Err(StashError::Invalid(error)) if error.message == "Unsorted saved tree entries"
-                ),
-                "{format} {role}"
+            assert_invalid_saved_snapshot(
+                &repo,
+                &target,
+                "z",
+                &format!("{format} {role}"),
+                Some("Unsorted saved tree entries"),
             );
             let listed = list_stashes(repo.root()).unwrap();
             assert_eq!(listed.len(), 1, "{format} {role}");
@@ -1397,15 +1302,7 @@ fn raw_tree_basename_boundaries_are_validated_before_saved_paths_are_flattened()
         let valid_w = repo.commit(&valid_tree, &[&h, &i], None, "valid nested tree");
         let valid = repo.store(&valid_w, "valid nested tree");
         assert!(decode_stash(repo.root(), &valid_w).is_ok());
-        let files = list_stash_files(repo.root(), &valid).unwrap();
-        assert_eq!(files.len(), 1);
-        assert_eq!(
-            (files[0].path.as_str(), files[0].status.as_str()),
-            ("z", "A")
-        );
-        let diff = load_stash_file_diff(repo.root(), &valid, "z").unwrap();
-        assert_eq!(diff.original_content, "");
-        assert_eq!(diff.modified_content, "A\n");
+        assert_only_z_added(&repo, &valid);
 
         // The first case reproduced R100 a/b -> z plus A a/b against a real
         // nested baseline. The second is correctly ordered but still corrupt.
@@ -1434,7 +1331,13 @@ fn raw_tree_basename_boundaries_are_validated_before_saved_paths_are_flattened()
                 label,
             );
             let target = repo.store(&w, label);
-            assert_invalid_saved_snapshot(&repo, &target, "a/b", &format!("{format} {label}"));
+            assert_invalid_saved_snapshot(
+                &repo,
+                &target,
+                "a/b",
+                &format!("{format} {label}"),
+                None,
+            );
             let listed = list_stashes(repo.root()).unwrap();
             assert_eq!(listed.len(), 1, "{format} {label}");
             assert_eq!(listed[0].hash, valid_w);
@@ -1442,42 +1345,29 @@ fn raw_tree_basename_boundaries_are_validated_before_saved_paths_are_flattened()
     }
 }
 
-fn assert_invalid_saved_snapshot(repo: &Repo, target: &StashTarget, path: &str, label: &str) {
-    assert!(
-        matches!(
-            decode_stash(repo.root(), &target.expected_oid),
-            Err(StashError::Invalid(_))
-        ),
-        "decode {label}"
-    );
-    assert!(
-        matches!(
-            resolve_stash(repo.root(), target),
-            Err(StashError::Invalid(_))
-        ),
-        "resolve {label}"
-    );
-    assert!(
-        matches!(
-            read_stash_info(repo.root(), target),
-            Err(StashError::Invalid(_))
-        ),
-        "info {label}"
-    );
-    assert!(
-        matches!(
-            list_stash_files(repo.root(), target),
-            Err(StashError::Invalid(_))
-        ),
-        "files {label}"
-    );
-    assert!(
-        matches!(
-            load_stash_file_diff(repo.root(), target, path),
-            Err(StashError::Invalid(_))
-        ),
-        "diff {label}"
-    );
+#[track_caller]
+fn assert_invalid_saved_snapshot(
+    repo: &Repo,
+    target: &StashTarget,
+    path: &str,
+    label: &str,
+    expected_message: Option<&str>,
+) {
+    let root = repo.root();
+    for (operation, result) in [
+        ("decode", decode_stash(root, &target.expected_oid).err()),
+        ("resolve", resolve_stash(root, target).err()),
+        ("info", read_stash_info(root, target).err()),
+        ("files", list_stash_files(root, target).err()),
+        ("diff", load_stash_file_diff(root, target, path).err()),
+    ] {
+        let Some(StashError::Invalid(error)) = result else {
+            panic!("{operation} {label}: expected Invalid, got {result:?}");
+        };
+        if let Some(message) = expected_message {
+            assert_eq!(error.message, message, "{operation} {label}");
+        }
+    }
 }
 
 #[test]
@@ -1486,10 +1376,7 @@ fn malformed_raw_tree_records_are_refused_in_both_object_formats() {
         let repo = Repo::new(format);
         let blob = repo.blob(b"saved\n");
         let empty = repo.tree(&[]);
-        let oid_bytes = (0..blob.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&blob[i..i + 2], 16).unwrap())
-            .collect::<Vec<_>>();
+        let oid_bytes = binary_oid(&blob);
         let mut malformed = Vec::new();
         for prefix in [
             b"100644 \0".as_slice(),
@@ -1508,18 +1395,12 @@ fn malformed_raw_tree_records_are_refused_in_both_object_formats() {
         ] {
             let mut raw = prefix.to_vec();
             raw.extend_from_slice(&oid_bytes);
-            malformed.push(repo.input(
-                &["hash-object", "-w", "--literally", "-t", "tree", "--stdin"],
-                &raw,
-            ));
+            malformed.push(repo.literal_tree(&raw));
         }
         for size in [0, oid_bytes.len() - 1, oid_bytes.len() + 1] {
             let mut raw = b"100644 a\0".to_vec();
             raw.extend(oid_bytes.iter().copied().chain([0]).take(size));
-            malformed.push(repo.input(
-                &["hash-object", "-w", "--literally", "-t", "tree", "--stdin"],
-                &raw,
-            ));
+            malformed.push(repo.literal_tree(&raw));
         }
         // Directory-aware order can separate identical names: b (file), b.,
         // b/ (directory). Raw duplicate detection must span the whole directory.
@@ -1543,7 +1424,7 @@ fn malformed_raw_tree_records_are_refused_in_both_object_formats() {
                 &format!("malformed {n}"),
             );
             let target = repo.store(&w, "malformed raw tree");
-            assert_invalid_saved_snapshot(&repo, &target, "a", &format!("{format} case {n}"));
+            assert_invalid_saved_snapshot(&repo, &target, "a", &format!("{format} case {n}"), None);
         }
         assert!(
             list_stashes(repo.root()).unwrap().is_empty(),

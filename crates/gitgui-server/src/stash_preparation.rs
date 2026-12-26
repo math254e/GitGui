@@ -1,9 +1,7 @@
 //! Read preparation is speculative: one background job, no mutation locks, and
 //! no dependency from an interactive request onto verification.
 use super::*;
-use gitgui_core::git::{
-    repository::CommitFile, stash::StashTarget, stash_inspection_cache::StashValidation,
-};
+use gitgui_core::git::{stash::StashTarget, stash_inspection_cache::StashValidation};
 use std::{collections::VecDeque, sync::Weak};
 use tokio::sync::Notify;
 
@@ -221,7 +219,7 @@ impl Preparation {
         &self,
         repository: &ConfiguredRepository,
         target: StashTarget,
-        paths: &[String],
+        paths: Vec<String>,
         expected_epoch: u64,
         cache_generation: u64,
         selection: u64,
@@ -233,30 +231,25 @@ impl Preparation {
         if root.epoch != expected_epoch || root.cache_generation != cache_generation {
             return;
         }
-        let epoch = root.epoch;
-        let current_selection = root.selection == selection;
+        let current_selection = root.selection == selection && root.selected == target.expected_oid;
         let job = Job {
             root: repository.operation_path.clone(),
             repository_id: repository.summary.id.clone(),
             target,
-            epoch,
+            epoch: expected_epoch,
             cache_generation,
             selection,
             work: Work::Validate,
         };
         queue.push(job.clone());
-        for path in paths
-            .iter()
-            .take(if current_selection { 2 } else { 0 })
-            .rev()
-        {
-            queue.push(Job {
-                work: Work::Diff(path.clone()),
-                ..job.clone()
-            });
+        if current_selection {
+            for path in paths.into_iter().take(2).rev() {
+                queue.push(Job {
+                    work: Work::Diff(path),
+                    ..job.clone()
+                });
+            }
         }
-        drop(queue);
-        self.notify.notify_one();
     }
 
     pub fn forget(&self, root: &str) {
@@ -311,22 +304,25 @@ pub(super) async fn run(state_ref: Weak<ServerState>) {
             let cache = state.stash_cache.clone();
             drop(state);
             let work = job.clone();
-            let result = spawn_blocking(move || match work.work {
-                Work::Files => cache
-                    .prepare_files_at(&work.root, &work.target, work.cache_generation)
-                    .map(Some),
-                Work::Diff(path) => cache
-                    .diff_at(&work.root, &work.target, &path, work.cache_generation)
-                    .map(|_| None),
-                Work::Validate => cache
-                    .validate_cached_at(&work.root, &work.target, work.cache_generation)
-                    .map(|result| {
-                        if result == StashValidation::Rejected {
-                            Some(Vec::new())
-                        } else {
-                            None
-                        }
-                    }),
+            let result = spawn_blocking(move || {
+                ensure_checkout_root(&work.root)?;
+                match work.work {
+                    Work::Files => cache
+                        .prepare_files_at(&work.root, &work.target, work.cache_generation)
+                        .map(Some),
+                    Work::Diff(path) => cache
+                        .diff_at(&work.root, &work.target, &path, work.cache_generation)
+                        .map(|_| None),
+                    Work::Validate => cache
+                        .validate_cached_at(&work.root, &work.target, work.cache_generation)
+                        .map(|result| {
+                            if result == StashValidation::Rejected {
+                                Some(Vec::new())
+                            } else {
+                                None
+                            }
+                        }),
+                }
             })
             .await;
             if !preparation.current(&job) {
@@ -345,34 +341,16 @@ pub(super) async fn run(state_ref: Weak<ServerState>) {
                         kind: gitgui_protocol::RepositoryChangeKind::Snapshot,
                         paths: None,
                     });
-                } else {
-                    let paths = if preparation
-                        .queue
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .roots
-                        .get(&job.root)
-                        .is_some_and(|root| root.selected == job.target.expected_oid)
-                    {
-                        files
-                            .iter()
-                            .take(2)
-                            .map(|file: &CommitFile| file.path.clone())
-                            .collect::<Vec<_>>()
-                    } else {
-                        Vec::new()
-                    };
-                    if let Some(repository) = state.repository(&job.repository_id).await {
-                        if repository.operation_path == job.root && preparation.current(&job) {
-                            preparation.after_read(
-                                &repository,
-                                job.target,
-                                &paths,
-                                job.epoch,
-                                job.cache_generation,
-                                job.selection,
-                            );
-                        }
+                } else if let Some(repository) = state.repository(&job.repository_id).await {
+                    if repository.operation_path == job.root && preparation.current(&job) {
+                        preparation.after_read(
+                            &repository,
+                            job.target,
+                            files.into_iter().take(2).map(|file| file.path).collect(),
+                            job.epoch,
+                            job.cache_generation,
+                            job.selection,
+                        );
                     }
                 }
             }
@@ -486,7 +464,7 @@ mod tests {
         preparation.after_read(
             &repository,
             target.clone(),
-            &["old next file".into()],
+            vec!["old next file".into()],
             first.epoch,
             0,
             first.selection,
@@ -503,7 +481,7 @@ mod tests {
         preparation.after_read(
             &repository,
             target.clone(),
-            &["new next file".into()],
+            vec!["new next file".into()],
             second.epoch,
             0,
             second.selection,
@@ -512,12 +490,29 @@ mod tests {
         preparation.after_read(
             &repository,
             target,
-            &["late obsolete file".into()],
+            vec!["late obsolete file".into()],
             first.epoch,
             0,
             first.selection,
         );
+        // A list prefetch for an unselected stash shares the current counter.
+        // It still needs validation, but cannot schedule speculative diffs.
+        preparation.after_read(
+            &repository,
+            StashTarget {
+                selector: "stash@{1}".into(),
+                expected_oid: "unselected".into(),
+            },
+            vec!["another stash".into()],
+            second.epoch,
+            0,
+            second.selection,
+        );
         let queue = preparation.queue.lock().unwrap();
+        assert!(queue
+            .jobs
+            .iter()
+            .any(|job| { job.target.expected_oid == "unselected" && job.work == Work::Validate }));
         assert!(!queue.current(&obsolete));
         let paths = queue
             .jobs
@@ -535,6 +530,8 @@ mod tests {
         use crate::rpc_tests::{git, repository, state, GIT_FIXTURE_DEADLINE};
         let root = repository();
         git(root.path(), &["config", "core.autocrlf", "false"]);
+        git(root.path(), &["stash", "push", "-m", "healthy snapshot"]);
+        let healthy = git(root.path(), &["rev-parse", "refs/stash"]);
         fs::write(root.path().join("unchanged.txt"), "baseline\n").unwrap();
         git(root.path(), &["add", "."]);
         git(root.path(), &["commit", "-m", "unchanged context"]);
@@ -571,7 +568,7 @@ mod tests {
         );
         let mut events = state.repository_events.subscribe();
         let mut snapshot = load_snapshot(&registration).unwrap();
-        assert_eq!(snapshot.stashes.len(), 1);
+        assert_eq!(snapshot.stashes.len(), 2);
         let generation = state.stash_cache.generation();
         state
             .prepare_stashes(&registration, &mut snapshot, generation)
@@ -596,7 +593,8 @@ mod tests {
         state
             .prepare_stashes(&registration, &mut refreshed, generation)
             .await;
-        assert!(refreshed.stashes.is_empty());
+        assert_eq!(refreshed.stashes.len(), 1);
+        assert_eq!(refreshed.stashes[0].hash, healthy);
         assert_eq!(
             state
                 .stash_cache
@@ -605,6 +603,31 @@ mod tests {
             StashValidation::Unchanged
         );
         assert!(events.try_recv().is_err());
+
+        // Repair the fixture so a new stash can be written. The rejected OID
+        // stays unreadable in this generation even after the blob returns.
+        assert_eq!(
+            git(root.path(), &["hash-object", "-w", "unchanged.txt"]),
+            missing
+        );
+        fs::write(root.path().join("file.txt"), "toolbar edit\n").unwrap();
+        let (_, pushed, created) = stash::legacy_action(&state, &registration.summary.id, |root| {
+            run_stash_push(root, None, false)
+        })
+        .await
+        .unwrap();
+        assert!(created);
+        assert_eq!(pushed.stashes.len(), 2);
+        assert_eq!(
+            pushed.stashes[0].hash,
+            git(root.path(), &["rev-parse", "refs/stash"])
+        );
+        assert_eq!(pushed.stashes[1].hash, healthy);
+        let (_, popped, _) = stash::legacy_action(&state, &registration.summary.id, run_stash_pop)
+            .await
+            .unwrap();
+        assert_eq!(popped.stashes.len(), 1);
+        assert_eq!(popped.stashes[0].hash, healthy);
         state.set_lifecycle(ServerLifecycle::Stopping).await;
         worker.await.unwrap();
     }
@@ -622,27 +645,28 @@ mod tests {
             .remove_repository(&registration.summary.id)
             .await
             .unwrap();
+        let no_preparation = || {
+            state
+                .stash_preparation
+                .queue
+                .lock()
+                .unwrap()
+                .roots
+                .is_empty()
+        };
         state
-            .prepare_stashes(&registration, &mut old_snapshot, generation)
+            .prepare_stashes(
+                &registration,
+                &mut old_snapshot,
+                state.stash_cache.generation(),
+            )
             .await;
-        assert!(state
-            .stash_preparation
-            .queue
-            .lock()
-            .unwrap()
-            .roots
-            .is_empty());
+        assert!(no_preparation());
         state.upsert_repository(registration.clone()).await.unwrap();
         state
             .prepare_stashes(&registration, &mut old_snapshot, generation)
             .await;
-        assert!(state
-            .stash_preparation
-            .queue
-            .lock()
-            .unwrap()
-            .roots
-            .is_empty());
+        assert!(no_preparation());
         state
             .prepare_stashes(
                 &registration,

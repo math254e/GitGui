@@ -17,9 +17,14 @@ repository explicitly also retries it and reinstates its watch. Other I/O and
 permission errors are not classified as missing. The optional `missing` field
 is additive, so older clients and servers remain compatible.
 
+When a watched checkout disappears, its pending broad invalidation retains the
+original deadline. Initially missing checkouts stay quiet. A worker can install
+a watch or mark the path missing only while the same registration, including
+its metadata cache, still owns the catalog entry.
+
 The additive `repositories.watch` capability advertises `repository.changed`
-events on the existing ordered WebSocket stream. The generated payload contains
-only `repositoryId` and `kind`:
+events on the existing ordered WebSocket stream. Each payload identifies the
+repository, optionally lists affected paths and supplies one of two kinds.
 
 - `status`: reload `git.status`, replace the working-tree snapshot and its diff
   previews, and retain the existing commits, graph, refs, and stash objects.
@@ -34,19 +39,33 @@ the new events and servers that do not advertise them.
 
 Notifications settle for 200 ms, with a one-second upper bound during continuous
 changes. Each repository keeps one pending invalidation and at most 128 changed
-paths. Snapshot invalidations dominate status invalidations. Lock files, object
+paths. A native snapshot invalidation clears targeted path hints for the whole
+batch so a concurrent file edit cannot narrow a rescan. Lock files, object
 storage, ordinary reflogs, and hook files are excluded. The stash reflog is
 watched because dropping an older stash can leave `refs/stash` unchanged. Small batches containing only
 ignored, untracked paths are filtered through Git's ignore rules; uncertain or
 large batches conservatively invalidate status. Git reads disable optional index
 writes so status queries cannot create watch/refresh loops.
 
+Reordering or selecting tabs preserves their readers, invalidations and
+discard checkpoints. Initial hydration, explicit refreshes and watcher reads
+share a session-scoped queue. Replacing a session retires its pending reads
+and request tokens. A reply for another checkout cannot replace the requested
+one. A mismatched mutation receipt triggers a read of the requested checkout
+without replaying the mutation.
+
 The per-environment `ClientWorkspace` subscribes for the current RPC session,
 coalesces invalidations, and serializes refreshes with tab operations. An event
 arriving during a refresh schedules another refresh. Closed tabs and disposed
 workspaces ignore late results; failed refreshes preserve the cached snapshot
 and expose the repository error. Status refreshes replace the snapshot even
-when Git status letters are unchanged, invalidating mutable diff/hunk previews.
+when Git status letters are unchanged. Path hints use Git's slash separators
+on Windows and preserve literal backslashes on Unix. Targeted edits invalidate
+only the matching mutable diff and hunk previews. Coarse notifications, index
+changes, invalid paths and sequence gaps invalidate every mutable preview in
+that checkout. These broader refreshes also release old per-path revisions.
+After reconnection a pending read from the previous session cannot hold up
+new notifications, consume another tab's events or publish a queued snapshot.
 The route no longer owns polling or focus listeners.
 
 Mutation refreshes follow the same invalidation scope. Hunk stage/unstage and

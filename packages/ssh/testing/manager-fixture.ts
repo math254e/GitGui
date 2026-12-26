@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
 import * as Scope from "effect/Scope";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import type { SshHostRequest, SshHostResponse, EnvironmentDescriptor } from "@gitgui/contracts";
@@ -29,6 +30,7 @@ export async function fixture(options: Partial<SshEnvironmentManagerOptions> = {
     hostCalls: [] as { operation: HostOperation; request: SshHostRequest; alias: string; auth: unknown }[],
     tunnels: 0, stopped: [] as number[], live: new Set<number>(),
     onHost: undefined as undefined | ((operation: HostOperation, request: SshHostRequest) => Effect.Effect<SshHostResponse, SshFailure> | undefined),
+    beforeExists: undefined as undefined | Effect.Effect<void>,
     beforeTunnel: undefined as undefined | Effect.Effect<void, SshFailure>,
     beforeStop: undefined as undefined | Effect.Effect<void>,
     probe: undefined as undefined | ((id: number) => Effect.Effect<EnvironmentDescriptor, SshFailure>),
@@ -55,11 +57,17 @@ export async function fixture(options: Partial<SshEnvironmentManagerOptions> = {
       return { localPort: 40000 + id, descriptor: value, probe: Effect.suspend(() => state.probe?.(id) ?? Effect.succeed(value)) };
     }),
   };
-  const run = <A, E>(effect: Effect.Effect<A, E>) => Effect.runPromise(effect);
-  const manager = await Effect.runPromise(makeSshEnvironmentManager({ stateDirectory: directory, dependencies, ...options }).pipe(Effect.provideService(Scope.Scope, scope), Effect.provide(NodeServices.layer)));
-  const acquire = (host = "first", id = randomUUID()) => ({ id, promise: run(manager.ensureEnvironment({ kind: "ssh", host }, { operationId: id })) });
-  return { manager, state, directory, run, acquire, async dispose() {
-    await run(Scope.close(scope, Exit.void));
+  const manager = await Effect.runPromise(makeSshEnvironmentManager({ stateDirectory: directory, dependencies, ...options }).pipe(
+    Effect.provideService(Scope.Scope, scope),
+    Effect.updateService(FileSystem.FileSystem, fs => ({
+      ...fs,
+      exists: path => state.beforeExists ? Effect.andThen(state.beforeExists, fs.exists(path)) : fs.exists(path),
+    })),
+    Effect.provide(NodeServices.layer),
+  ));
+  const acquire = (host = "first", id: string = randomUUID()) => ({ id, promise: Effect.runPromise(manager.ensureEnvironment({ kind: "ssh", host }, { operationId: id })) });
+  return { manager, state, directory, run: Effect.runPromise, acquire, async dispose() {
+    await Effect.runPromise(Scope.close(scope, Exit.void));
     await rm(directory, { recursive: true, force: true });
   } };
 }

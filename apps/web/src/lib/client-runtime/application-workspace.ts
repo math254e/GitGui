@@ -8,8 +8,6 @@ import { createApplicationWorkspaceCoordinator } from "./application-workspace-m
 type PreparedRepository = PreparedWorkspaceRepository & { environmentId: string; generation: number; service: EnvironmentWorkspaceData };
 
 type LoadRepository = (environmentId: string, load: (client: GitGuiClient) => Promise<PreparedWorkspaceRepository>, expectedId?: string) => Promise<ScopedRepositoryRef>;
-const readSnapshot = (client: GitGuiClient, id: string, signal?: AbortSignal) =>
-  signal ? client.getRepositorySnapshot(id, signal) : client.getRepositorySnapshot(id);
 
 /** Coordinates the one application tab list with environment-owned data. */
 export class ApplicationWorkspace {
@@ -18,7 +16,6 @@ export class ApplicationWorkspace {
   private unsubscribeRuntime?: () => void;
   private readonly listeners = new Set<(state: RepositoryTabs) => void>();
   private disposed = false;
-  private projection = 0;
   private readonly prepared = new Map<string, PreparedRepository>();
   private readonly pendingRemovals = new Set<string>();
   private readonly removing = new Set<string>();
@@ -52,7 +49,7 @@ export class ApplicationWorkspace {
     const tabId = crypto.randomUUID();
     await this.withPreparation(tabId, (load) => this.requireCoordinator().open(tabId, target.environmentId,
       async () => ({ ...target }), async (resolved) => { await load(resolved.environmentId,
-        (client) => readSnapshot(client, resolved.repositoryId, signal), resolved.repositoryId); }, source, signal));
+        (client) => client.getRepositorySnapshot(resolved.repositoryId, signal), resolved.repositoryId); }, source, signal));
   }
 
   /** Route navigation selects an existing checkout; explicit new-tab actions still reject duplicates. */
@@ -61,10 +58,7 @@ export class ApplicationWorkspace {
     const coordinator = this.requireCoordinator();
     const existing = coordinator.state.tabs.find((tab) => sameRepository(tab.target, target));
     if (existing) { await coordinator.select(existing.tabId, signal); return; }
-    const tabId = crypto.randomUUID();
-    await this.withPreparation(tabId, (load) => coordinator.open(tabId, target.environmentId,
-      async () => ({ ...target }), async (resolved) => { await load(resolved.environmentId,
-        (client) => readSnapshot(client, resolved.repositoryId, signal), resolved.repositoryId); }, undefined, signal));
+    await this.open(target, undefined, signal);
   }
 
   async openPath(environmentId: string, path: string, source?: { tabId: string; target: ScopedRepositoryRef }, signal?: AbortSignal): Promise<void> {
@@ -98,7 +92,7 @@ export class ApplicationWorkspace {
     const coordinator = this.requireSource(tabId, expected);
     await this.withPreparation(tabId, (load) => coordinator.switch(tabId, target.environmentId,
       async () => ({ ...target }), async (resolved) => { await load(resolved.environmentId,
-        (client) => readSnapshot(client, resolved.repositoryId, signal), resolved.repositoryId); }, signal));
+        (client) => client.getRepositorySnapshot(resolved.repositoryId, signal), resolved.repositoryId); }, signal));
   }
 
   async switchPath(tabId: string, path: string, expected: ScopedRepositoryRef, signal?: AbortSignal): Promise<void> {
@@ -126,7 +120,7 @@ export class ApplicationWorkspace {
       sameHostPath(repository.path, path) || sameHostPath(repository.root, path)) ?? [];
     const known = matches.length === 1 ? matches[0] : undefined;
     return known
-      ? load(environmentId, (client) => readSnapshot(client, known.id, signal), known.id)
+      ? load(environmentId, (client) => client.getRepositorySnapshot(known.id, signal), known.id)
       : load(environmentId, (client) => client.openRepository(path));
   }
 
@@ -161,7 +155,6 @@ export class ApplicationWorkspace {
 
   dispose(): void {
     this.disposed = true;
-    this.projection += 1;
     clearTimeout(this.removalTimer);
     this.prepared.clear();
     this.unsubscribeTabs?.();
@@ -202,7 +195,6 @@ export class ApplicationWorkspace {
   }
 
   private project(state: RepositoryTabs): void {
-    const revision = ++this.projection;
     const active = state.tabs.find((tab) => tab.tabId === state.activeTabId);
     for (const environmentId of Object.keys(this.runtime.environmentWorkspaces)) {
       const ids = state.tabs.filter((tab) => tab.target.environmentId === environmentId).map((tab) => tab.target.repositoryId);
@@ -212,11 +204,8 @@ export class ApplicationWorkspace {
         const item = this.prepared.get(tab.tabId);
         return item && item.service === service && item.environmentId === environmentId && item.repository.id === tab.target.repositoryId ? [item] : [];
       });
-      void service?.setRepositoryTargets(ids, activeId, prepared).catch(() => {
-        // Session loss is represented by the environment service; stale
-        // projections cannot publish a second tab state.
-        if (revision !== this.projection) return;
-      });
+      // The environment service owns hydration errors and session changes.
+      void service?.setRepositoryTargets(ids, activeId, prepared).catch(() => undefined);
     }
   }
 }

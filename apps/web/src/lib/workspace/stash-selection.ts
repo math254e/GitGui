@@ -1,4 +1,4 @@
-import type { StashInfo } from "../types/repository";
+import type { StashInfo } from "@gitgui/contracts";
 import type { StashActionContext } from "./types";
 
 /** Copy the reviewed identity; never resolve a queued action from live selection. */

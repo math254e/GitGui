@@ -7,7 +7,7 @@ import { EnvironmentWorkspaceData, type EnvironmentWorkspaceOptions } from "./en
 import { InMemoryWorkspaceMetadataAdapter } from "../client-runtime/metadata";
 
 describe("environment workspace activation", () => {
-  it("lets replacement target hydration finish readiness after cancelling initial hydration", async () => {
+  it.each(["respects", "ignores"])("lets replacement targets finish readiness when initial hydration %s cancellation", async (behavior) => {
     const repository: RepositorySummary = { id: "repo", name: "Repo", path: "/repo", root: "/repo", isWorktree: false };
     const snapshot: RepositorySnapshot = {
       info: { path: "/repo", root: "/repo" }, status: { currentBranch: "main", headOid: null, ahead: 0, behind: 0, changedFiles: [] },
@@ -15,15 +15,19 @@ describe("environment workspace activation", () => {
     };
     const welcome: WelcomeMessage = { type: "welcome", environment_id: "a", server_id: "server", protocol_version: 2, capabilities: [] };
     let firstList = true, cancelled = false;
-    let release!: () => void;
+    let releaseLate: (() => void) | undefined;
     const request = vi.fn(async (method: string, _input: unknown, signal: AbortSignal) => {
       if (method === "repositories.list") {
         if (firstList) {
           firstList = false;
           await new Promise<void>((resolve, reject) => {
-            release = resolve;
-            signal.addEventListener("abort", () => { cancelled = true; reject(new Error("cancelled initial read")); }, { once: true });
+            if (behavior === "ignores") releaseLate = resolve;
+            signal.addEventListener("abort", () => {
+              cancelled = true;
+              if (behavior === "respects") reject(new Error("cancelled initial read"));
+            }, { once: true });
           });
+          return { repositories: [] };
         }
         return { repositories: [repository] };
       }
@@ -36,14 +40,18 @@ describe("environment workspace activation", () => {
     try {
       await data.initialized;
       data.setSession({ client: { events: Stream.never }, sequenceGaps: Stream.never, welcome: Effect.succeed(welcome) } as unknown as RpcSession);
-      await vi.waitFor(() => expect(release).toBeDefined());
+      await vi.waitFor(() => expect(firstList).toBe(false));
       expect(data.state.ready).toBe(false);
       await data.setRepositoryTargets(["repo"], "repo");
       expect(cancelled).toBe(true);
       expect(data.state).toMatchObject({ ready: true, loading: false, error: "" });
       expect(data.workspace.state.repositories.repo.snapshot).toEqual(snapshot);
-      release(); await Promise.resolve();
-      expect(data.state).toMatchObject({ ready: true, loading: false, error: "" });
+      if (behavior === "ignores") {
+        releaseLate!();
+        await request.mock.results[0].value;
+        expect(data.state).toMatchObject({ ready: true, loading: false, error: "" });
+        expect(data.workspace.state.repositories.repo.snapshot).toEqual(snapshot);
+      }
     } finally { data.dispose(); }
   });
 });

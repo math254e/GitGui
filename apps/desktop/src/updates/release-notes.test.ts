@@ -11,6 +11,8 @@ describe("releaseNotesText", () => {
   it("keeps invalid scalar references literal without throwing", () => {
     expect(releaseNotesText("&#xD800; &#55296; &#x110000; &#9999999999;"))
       .toBe("&#xD800; &#55296; &#x110000; &#9999999999;");
+    const overflow = `&#${"9".repeat(400)};`;
+    expect(releaseNotesText(overflow)).toBe(overflow);
   });
 
   it("decodes once after stripping markup so entity-produced tags remain text", () => {
@@ -24,6 +26,7 @@ describe("releaseNotesText", () => {
     expect(releaseNotesText("<div>First\u0001 line<br>Second</div><li>Third</li>"))
       .toBe("First line\nSecond\nThird");
     expect(releaseNotesText("First&#1;&#x0d; line&#10;Second")).toBe("First line\nSecond");
+    expect(releaseNotesText("A&#9;B\r\nC")).toBe("A\tB\nC");
     expect(releaseNotesText("&toString; &constructor; &unknown;")).toBe("&toString; &constructor; &unknown;");
   });
 

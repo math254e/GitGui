@@ -2,11 +2,10 @@
   import { tick } from "svelte";
   import type { GitDiscardFile } from "@gitgui/contracts";
 
-  let { open, files, loading, error, onConfirm, onCancel }: {
+  let { open, files, loading, onConfirm, onCancel }: {
     open: boolean;
     files: GitDiscardFile[];
     loading: boolean;
-    error: string;
     onConfirm: (files: GitDiscardFile[], deleteUntracked: boolean) => void;
     onCancel: () => void;
   } = $props();
@@ -29,7 +28,7 @@
 
 <dialog bind:this={dialog} class="m-auto w-full max-w-lg rounded-xl border border-[var(--app-theme-border)] bg-[var(--app-theme-surface-overlay)] p-5 text-[var(--app-theme-text)] shadow-xl backdrop:bg-black/50"
   aria-labelledby="discard-title" aria-describedby="discard-description"
-  oncancel={(event) => { event.preventDefault(); if (!loading) onCancel(); }}>
+  oncancel={(event) => { event.preventDefault(); onCancel(); }}>
   <h2 id="discard-title" class="text-base font-semibold">Discard unstaged changes?</h2>
   <p id="discard-description" class="mt-2 text-sm text-[var(--app-theme-text-muted)]">
     Tracked files will return to their staged version. Staged changes remain.
@@ -54,11 +53,10 @@
       </li>
     {/each}
   </ul>
-  {#if error}<p class="mb-4 whitespace-pre-wrap text-sm text-[var(--app-theme-error-foreground)]" role="alert">{error}</p>{/if}
   <div class="flex justify-end gap-3">
-    <button bind:this={cancelButton} type="button" class="rounded-md border border-[var(--app-theme-border)] px-3 py-2 text-sm focus-visible:ring-2 focus-visible:ring-[var(--app-theme-focus)]" disabled={loading} onclick={onCancel}>Cancel</button>
+    <button bind:this={cancelButton} type="button" class="rounded-md border border-[var(--app-theme-border)] px-3 py-2 text-sm focus-visible:ring-2 focus-visible:ring-[var(--app-theme-focus)]" onclick={onCancel}>Cancel</button>
     <button type="button" class="rounded-md bg-[var(--app-theme-error-surface)] px-3 py-2 text-sm font-semibold text-[var(--app-theme-error-foreground)] focus-visible:ring-2 focus-visible:ring-[var(--app-theme-focus)] disabled:opacity-45"
-      disabled={loading || !targets.length || Boolean(error)} onclick={() => onConfirm(targets, deleteUntracked)}>
+      disabled={loading || !targets.length} onclick={() => onConfirm(targets, deleteUntracked)}>
       {loading ? "Working…" : `Discard ${targets.length} ${targets.length === 1 ? "file" : "files"}`}
     </button>
   </div>

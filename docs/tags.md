@@ -83,7 +83,8 @@ confirmation and prevent a stale request.
 
 The sidebar menu offers **Checkout &lt;name&gt;** for commit tags and **Push tag** for a
 reviewed tag. Checkout uses the reviewed object, peels it to a commit, and calls
-`git switch --detach`; Git protects conflicting local changes. Success identifies
+`git switch --detach --no-overwrite-ignore`. The same **Bring changes** and
+**Stash and switch** options apply as for branch checkout. Success identifies
 detached HEAD in the notification. Push sends only that tag's immutable reviewed
 object to its full remote tag ref, with automatic following of other tags disabled.
 
@@ -91,24 +92,33 @@ Main Push includes branch updates and all local tags in one `git push --tags`
 command with explicit branch refspecs. A single config read and HEAD read resolve
 the configured remote and normal `push.default`/`remote.push` branch mappings.
 This explicit selection is necessary because `--tags` alone suppresses Git's
-default branch selection. A detached HEAD pushes tags only. Partially rejected
-pushes return a warning instead of reporting complete success.
+default branch selection. A first push in simple mode establishes tracking
+unless explicitly disabled. Modes that depend on the upstream reject ambiguous
+multi-branch tracking settings. A detached HEAD pushes tags only, even when
+the remote has custom branch mappings. Partial rejections return a warning.
+
+When Git rejects an update because the configured upstream has advanced, the
+result can include `rejectedUpstream`. GitGui offers Pull only when Git resolves
+one matching push and fetch destination and the remote has neither custom push
+mappings nor an explicit push URL.
 
 Main Fetch likewise uses one network command. It combines the configured branch
 mappings with `--tags --porcelain --prune --no-prune-tags --refmap=`. Configured
 force-tag mappings are excluded so they cannot bypass review. Local-only tags are
 kept. Git fetches new tags and branches normally and reports rejected differing
 tags as machine-readable old/new object IDs; no remote scan or per-tag Git calls
-are needed. Unusual fetch mappings that write arbitrary local tag destinations
-are rejected rather than silently bypassing this rule.
+are needed. GitGui rejects other mappings that can write into local tags,
+including shorthand and wildcard destinations.
 
 The response's optional `tagConflicts` opens a review dialog. **Keep local tags**
 leaves conflicts unchanged; selected replacements use `git.tag.apply_fetch`.
 That action applies already downloaded objects in a single prepared transaction,
 checking every old object ID and rejecting symbolic refs. A stale local tag
-aborts the entire batch. It needs two local Git processes regardless of batch
-size: the prepared update and a batched symbolic-ref check. No second network
-fetch occurs. Reviews are scoped to their repository/environment.
+aborts the entire batch. Three local Git processes handle a successful batch
+of any size. The first determines the object format so both old and new IDs
+must be full, nonzero IDs in that format. The prepared update holds the locks
+while the third process checks for symbolic refs. No second network fetch
+occurs. Reviews are scoped to their repository and environment.
 
 The `git.tag.checkout`, `git.tag.push`, and `git.tag.apply_fetch` capabilities
 require `repository:operate`. `git.tag.details` requires `repository:read`.
@@ -128,8 +138,9 @@ reviewed ref and annotation (at most 64 KiB). The workspace shares in-flight and
 completed reads in a 64-entry cache keyed by environment, repository, name, and
 immutable object ID; environment changes clear it. Repeated hovers reuse it.
 Fields include type, full target ID, commit subject, author/tagger, date, and
-annotation. A present signature is labelled unverified; hovering never starts
-signature verification or loads another repository snapshot.
+annotation. Only markers at the beginning of a line indicate a signature.
+Inline markers remain part of the annotation. Hovering labels signatures as
+unverified without running verification or loading another repository snapshot.
 
 Local and remote-tracking branches use `BranchHoverDetails.svelte`: full branch
 name, tip commit, author, date, and commit subject. Local branches also show

@@ -1,3 +1,18 @@
+import { tick } from "svelte";
+
+/** Persistent dialogs stay mounted while their parent controls visibility. */
+export function syncModalDialog(dialog: HTMLDialogElement, open: boolean, focus: () => void) {
+  if (!dialog || dialog.open === open) return;
+  if (!open) {
+    dialog.close();
+    return;
+  }
+  dialog.showModal();
+  void tick().then(() => {
+    if (dialog.isConnected && dialog.open) focus();
+  });
+}
+
 /** Mount only while the caller's dialog is open; the browser owns focus and inertness. */
 export function modalDialog(node: HTMLDialogElement) {
   const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;

@@ -4,45 +4,7 @@
 //! intentionally small and writes one committed file so the SvelteKit client
 //! does not need to duplicate wire definitions by hand.
 
-use gitgui_protocol::{
-    AdvertisedEndpoint, AuthSession, CancelRequest, ChangedFile, CommitFile, CommitFileDiff,
-    CommitFileDiffParams, CommitFilesParams, CommitFilesResult, CommitGraph, CommitInfo, CommitRef,
-    CommitRefType, CommitWorkingTreeFileDiffParams, CommitWorkingTreeFilesParams,
-    EnvironmentAuthPolicy, EnvironmentDescriptor, FileDiffResult, GitAmendInfo, GitAmendParams,
-    GitApplyHunksParams, GitBranch, GitBranchCreateParams, GitBranchCreateResult, GitBranchSyncParams,
-    GitBranchDeleteParams, GitBranchListParams, GitBranchListResult, GitBranchRenameParams,
-    GitBranchSwitchParams, GitBranchSwitchResult, GitCommitParams, GitCommitResult, GitDiscardFile,
-    GitDiscardParams, GitDiscardResult, GitFetchResult, GitHunk, GitHunkPreview,
-    GitHunkPreviewParams, GitIntegrationAction, GitIntegrationFailure, GitIntegrationKind,
-    GitIntegrationOutcome, GitIntegrationRecoverParams, GitIntegrationRecovery,
-    GitIntegrationReview, GitIntegrationReviewParams, GitIntegrationStartParams,
-    GitIntegrationState, GitPathsParams, GitPullResult, GitPushResult, GitRepositoryParams,
-    GitRewritePushParams, GitRewritePushReview, GitStageResult, GitStashBranchParams,
-    GitStashCreatedBranch, GitStashFileDiffParams, GitStashFileDiffResult, GitStashFilesResult,
-    GitStashMutationOutcome, GitStashMutationResult, GitStashPopParams, GitStashPopResult,
-    GitStashPushParams, GitStashPushResult, GitStashPushSelectedOutcome,
-    GitStashPushSelectedParams, GitStashPushSelectedResult, GitStashRestoreOutcome,
-    GitStashSelectionSource, GitStashState, GitStashTarget, GitStashTargetParams, GitStatusParams,
-    GitStatusResult, GitTagApplyFetchParams, GitTagCreateParams, GitTagCreateResult,
-    GitTagDeleteParams, GitTagDeleteResult, GitTagDetails, GitTagFetchConflict,
-    GitTagMutationResult, GitTagTargetParams, GitUnstageResult, GitWorktreeRemoveParams,
-    GitWorktreeRemoveResult, GitWorktreeCreateParams, GraphCommit, GraphEdge, GraphEdgeType, OmittedDiffContent,
-    OrderedEventEnvelope, PairingCredentialResponse, PrefetchCommitDiffTarget,
-    PrefetchCommitDiffsParams, PrefetchCommitDiffsResult, PrefetchCommitFilesParams,
-    PrefetchCommitFilesResult, ProtocolError, ProtocolErrorMessage, RepositoriesCreateParams,
-    RepositoriesCreateResult, RepositoriesListResult, RepositoriesOpenParams,
-    RepositoriesOpenResult, RepositoriesRefreshParams, RepositoriesRefreshResult,
-    RepositoriesRemoveParams, RepositoriesRemoveResult, RepositoryChangeKind, RepositoryChanged,
-    RepositoryGraphParams, RepositoryGraphResult, RepositoryIdentity, RepositoryInfo,
-    RepositoryRefreshItem, RepositorySnapshot, RepositorySnapshotParams, RepositorySnapshotResult,
-    RepositoryStatus, RepositorySummary, RepositoryWorktreeFamily, RequestEnvelope,
-    ResponseEnvelope, ResponseErrorEnvelope, ResponseSuccessEnvelope, ServerInfo, ServerLifecycle,
-    ServerReadiness, ServerStatus, StashInfo, TokenExchangeResponse, WebSocketTicketResponse,
-    WelcomeMessage, WelcomePayload, WorkingTreeFileDiffParams, WorktreeInfo,
-};
-use gitgui_protocol::{
-    SshEnvironmentLocator, SshHostOutcome, SshHostOwnership, SshHostRequest, SshHostResponse,
-};
+use gitgui_protocol::*;
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -59,7 +21,7 @@ export type JsonValue = null | boolean | number | string | JsonValue[] | { [key:
 "#;
 
 fn main() -> io::Result<()> {
-    let output_path = repository_root().join("packages/contracts/src/protocol.ts");
+    let output_dir = repository_root().join("packages/contracts/src");
     // These values are serialized as JSON numbers by serde_json and are
     // intentionally represented as browser numbers in this first protocol.
     let config = Config::default().with_large_int("number");
@@ -129,6 +91,10 @@ fn main() -> io::Result<()> {
         <GitUnstageResult as TS>::decl(&config),
         <GitCommitParams as TS>::decl(&config),
         <GitCommitResult as TS>::decl(&config),
+        <GitConflictChoice as TS>::decl(&config),
+        <GitConflictReviewParams as TS>::decl(&config),
+        <GitConflictReview as TS>::decl(&config),
+        <GitConflictResolveParams as TS>::decl(&config),
         <GitHunk as TS>::decl(&config),
         <GitHunkPreviewParams as TS>::decl(&config),
         <GitHunkPreview as TS>::decl(&config),
@@ -141,6 +107,9 @@ fn main() -> io::Result<()> {
         <GitRepositoryParams as TS>::decl(&config),
         <GitBranchSyncParams as TS>::decl(&config),
         <GitFetchResult as TS>::decl(&config),
+        <GitStashBefore as TS>::decl(&config),
+        <GitPullParams as TS>::decl(&config),
+        <GitCommitCheckoutParams as TS>::decl(&config),
         <GitPullResult as TS>::decl(&config),
         <GitPushResult as TS>::decl(&config),
         <GitBranchListParams as TS>::decl(&config),
@@ -161,6 +130,8 @@ fn main() -> io::Result<()> {
         <GitBranchSwitchResult as TS>::decl(&config),
         <GitBranchRenameParams as TS>::decl(&config),
         <GitBranchDeleteParams as TS>::decl(&config),
+        <DeletedBranch as TS>::decl(&config),
+        <GitBranchRestoreParams as TS>::decl(&config),
         <GitWorktreeRemoveParams as TS>::decl(&config),
         <GitWorktreeCreateParams as TS>::decl(&config),
         <GitWorktreeRemoveResult as TS>::decl(&config),
@@ -215,49 +186,43 @@ fn main() -> io::Result<()> {
     let mut output = String::from(HEADER);
     output.push_str(&format!(
         "export const SSH_HOST_VERSION = {};\nexport const SSH_HOST_MAX_FRAME_BYTES = {};\n\n",
-        gitgui_protocol::SSH_HOST_VERSION,
-        gitgui_protocol::SSH_HOST_MAX_FRAME_BYTES,
+        SSH_HOST_VERSION, SSH_HOST_MAX_FRAME_BYTES,
     ));
     output.push_str(&format!(
         "export const CAPABILITY_RPC_CANCEL = {:?};\n\n",
-        gitgui_protocol::CAPABILITY_RPC_CANCEL
+        CAPABILITY_RPC_CANCEL
     ));
     output.push_str("/// Every method the WebSocket RPC surface accepts.\n");
-    output.push_str("export const WS_METHOD_NAMES = [\n");
-    for method in gitgui_protocol::WS_METHOD_NAMES {
-        output.push_str("  \"");
-        output.push_str(method);
-        output.push_str("\",\n");
-    }
-    output.push_str("] as const;\n");
+    write_methods(&mut output, "WS_METHOD_NAMES", WS_METHOD_NAMES);
     output.push_str("\n/// Accepted stash method subset; availability still requires advertised capabilities.\n");
-    output.push_str("export const STASH_FEATURE_METHOD_NAMES = [\n");
-    for method in gitgui_protocol::STASH_FEATURE_METHOD_NAMES {
-        output.push_str(&format!("  \"{method}\",\n"));
-    }
-    output.push_str("] as const;\n");
+    write_methods(
+        &mut output,
+        "STASH_FEATURE_METHOD_NAMES",
+        STASH_FEATURE_METHOD_NAMES,
+    );
     output.push('\n');
     for declaration in declarations {
-        for line in export_declaration(&declaration).lines() {
+        output.push_str("export ");
+        for line in declaration.lines() {
             output.push_str(line.trim_end());
             output.push('\n');
         }
         output.push('\n');
     }
 
-    if let Some(parent) = output_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    fs::create_dir_all(&output_dir)?;
+    let output_path = output_dir.join("protocol.ts");
     write_if_changed(&output_path, output.as_bytes())?;
     println!("generated {}", output_path.display());
     Ok(())
 }
 
-fn export_declaration(declaration: &str) -> String {
-    declaration
-        .strip_prefix("type ")
-        .map(|rest| format!("export type {rest}"))
-        .unwrap_or_else(|| declaration.to_string())
+fn write_methods(output: &mut String, name: &str, methods: &[&str]) {
+    output.push_str(&format!("export const {name} = [\n"));
+    for method in methods {
+        output.push_str(&format!("  \"{method}\",\n"));
+    }
+    output.push_str("] as const;\n");
 }
 
 fn repository_root() -> PathBuf {

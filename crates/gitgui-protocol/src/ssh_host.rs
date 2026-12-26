@@ -8,6 +8,7 @@ pub const SSH_HOST_MAX_FRAME_BYTES: usize = 16 * 1024;
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum SshEnvironmentLocator {
+    #[serde(deserialize_with = "empty_locator")]
     Default,
     /// Existing/legacy directories require an expected environment ID. No migration occurs here.
     Directory {
@@ -22,6 +23,14 @@ pub enum SshEnvironmentLocator {
         #[serde(rename = "environmentId")]
         environment_id: String,
     },
+}
+
+// Serde otherwise ignores fields on internally tagged unit variants.
+fn empty_locator<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Empty {}
+    Empty::deserialize(deserializer).map(|_| ())
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
@@ -87,8 +96,13 @@ mod tests {
     use super::SshEnvironmentLocator;
 
     #[test]
-    fn locator_rejects_unknown_fields_for_directory_and_legacy() {
+    fn locator_rejects_unknown_fields() {
+        assert!(matches!(
+            serde_json::from_str::<SshEnvironmentLocator>(r#"{"kind":"default"}"#),
+            Ok(SshEnvironmentLocator::Default)
+        ));
         for input in [
+            r#"{"kind":"default","path":"/repo"}"#,
             r#"{"kind":"directory","path":"/repo","environmentId":"env","unexpected":true}"#,
             r#"{"kind":"legacy","stateKey":"key","environmentId":"env","unexpected":true}"#,
         ] {

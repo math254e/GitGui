@@ -1,9 +1,11 @@
 // Carries the old Promise manager's quit/update/prompt/body/late-result coverage
 // into scoped boundaries. Upstream: T3 70cd258d tunnel.test.ts pending entries,
 // failed process, reuse/disconnect, user overrides and scope finalization.
+// GitGui also gates journal admission and recovery across close and cancellation.
 import { randomUUID } from "node:crypto";
 import { readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -14,6 +16,15 @@ const fixtures: Awaited<ReturnType<typeof fixture>>[] = [];
 const setup = async (options: Parameters<typeof fixture>[0] = {}) => { const f = await fixture(options); fixtures.push(f); return f; };
 afterEach(async () => { for (const f of fixtures.splice(0)) await f.dispose(); });
 const failure = (category: SshFailure["category"] = "transport") => new SshFailure({ category, message: "fixture failure" });
+
+async function pendingJournal(id?: string) {
+  const f = await setup();
+  const op = f.acquire("first", id);
+  await op.promise;
+  f.state.onHost = operation => operation === "cancel" ? Effect.fail(failure()) : undefined;
+  expect(await f.run(f.manager.cancelConnection(op.id))).toBe("cleanup-pending");
+  return { f, op };
+}
 
 describe("SSH manager scoped resource ownership", () => {
   it.each(["retained", "cleanup-pending"] as const)("reports %s for each disconnected acquisition without affecting another environment", async outcome => {
@@ -40,6 +51,24 @@ describe("SSH manager scoped resource ownership", () => {
     expect(f.state.hostCalls).toHaveLength(0);
   });
 
+  it("rejects a stale acquisition if close and reopen overlap its journal check", async () => {
+    const f = await setup();
+    const checking = Deferred.makeUnsafe<void>();
+    const resume = Deferred.makeUnsafe<void>();
+    f.state.beforeExists = Deferred.succeed(checking, undefined).pipe(Effect.andThen(Deferred.await(resume)));
+    const op = f.acquire();
+    await f.run(Deferred.await(checking));
+    f.state.beforeExists = undefined;
+    await f.run(f.manager.close);
+    await f.run(f.manager.reopen);
+    await f.run(Deferred.succeed(resume, undefined));
+    await expect(op.promise).rejects.toMatchObject({ category: "cancelled" });
+    expect(f.state.hostCalls).toEqual([]);
+    expect(f.state.tunnels).toBe(0);
+    await f.acquire().promise;
+    expect(f.state.tunnels).toBe(1);
+  });
+
   it.each([false, true])("cancels unknown launch output and retains exact ownership (external=%s)", async external => {
     const f = await setup(); f.state.external = external;
     const launched = Deferred.makeUnsafe<void>(); const late = Deferred.makeUnsafe<ReturnType<typeof hostResponse>>();
@@ -49,8 +78,9 @@ describe("SSH manager scoped resource ownership", () => {
     const closing = f.run(f.manager.close);
     await rejected; await closing;
     const request = f.state.hostCalls.find(c => c.operation === "ensure")!.request;
-    expect(f.state.hostCalls.find(c => c.operation === "cancel")!.request.acquisitionId).toBe(op.id);
-    await f.run(Deferred.succeed(late, hostResponse(request)));
+    expect(await f.run(f.manager.cancelConnection(op.id))).toBe(external ? "retained" : "stopped");
+    expect(f.state.hostCalls.filter(c => c.operation === "cancel").map(c => c.request.acquisitionId)).toEqual([op.id]);
+    await f.run(Deferred.succeed(late, { ...hostResponse(request), ownership: external ? "external" : "managed" }));
     expect(f.state.tunnels).toBe(0);
   });
 
@@ -99,23 +129,38 @@ describe("SSH manager scoped resource ownership", () => {
     const stop = Deferred.makeUnsafe<void>(); f.state.beforeStop = Deferred.await(stop);
     const disconnecting = f.run(f.manager.disconnectEnvironment({ kind: "ssh", host: "first" }));
     await vi.waitFor(() => expect(f.state.stopped).toEqual([1]));
-    const closing = f.run(f.manager.close);
-    await f.run(Deferred.succeed(stop, undefined)); await disconnecting; await closing;
+    let finished = false;
+    const closing = f.run(f.manager.close).then(() => { finished = true; });
+    try {
+      await setImmediate();
+      expect(finished).toBe(false);
+    } finally {
+      await f.run(Deferred.succeed(stop, undefined));
+      await Promise.all([disconnecting, closing]);
+    }
     expect(f.state.stopped).toEqual([1]);
   });
 
-  it.each(["authentication", "permission"] as const)("does not start an auth retry after close during a %s prompt", async category => {
+  it("disposes an unanswered password prompt on close without retrying", async () => {
     const prompt = Deferred.makeUnsafe<void>(); let disposed = false;
     const f = await setup({ requestPassword: () => Effect.acquireUseRelease(Effect.void, () => Deferred.succeed(prompt, undefined).pipe(Effect.andThen(Effect.never)), () => Effect.sync(() => { disposed = true; })) });
-    f.state.onHost = operation => operation === "ensure" ? Effect.fail(failure(category)) : undefined;
-    const op = f.acquire(); const rejected = expect(op.promise).rejects.toMatchObject({ category: category === "authentication" ? "cancelled" : category });
-    if (category === "authentication") {
-      await f.run(Deferred.await(prompt));
-      // Scope shutdown converts pending prompt cancellation to a blocked result.
-      await f.run(f.manager.close);
-      expect(disposed).toBe(true);
-      await rejected;
-    } else await rejected;
+    f.state.onHost = operation => operation === "ensure" ? Effect.fail(failure("authentication")) : undefined;
+    const rejected = expect(f.acquire().promise).rejects.toMatchObject({ category: "cancelled" });
+    await f.run(Deferred.await(prompt));
+    await f.run(f.manager.close);
+    expect(disposed).toBe(true);
+    await rejected;
+    expect(f.state.hostCalls.filter(c => c.operation === "ensure")).toHaveLength(1);
+  });
+
+  it("propagates ordinary permission denial without prompting or retrying", async () => {
+    const requestPassword = vi.fn(() => Effect.succeed(null));
+    const requestHostTrust = vi.fn(() => Effect.succeed(false));
+    const f = await setup({ requestPassword, requestHostTrust });
+    f.state.onHost = operation => operation === "ensure" ? Effect.fail(failure("permission")) : undefined;
+    await expect(f.acquire().promise).rejects.toMatchObject({ category: "permission" });
+    expect(requestPassword).not.toHaveBeenCalled();
+    expect(requestHostTrust).not.toHaveBeenCalled();
     expect(f.state.hostCalls.filter(c => c.operation === "ensure")).toHaveLength(1);
   });
 
@@ -223,10 +268,37 @@ describe("SSH manager scoped resource ownership", () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it("skips a draining cancellation until its finalizer leaves a pending journal", async () => {
+    const f = await setup();
+    const op = f.acquire();
+    await op.promise;
+    const started = Deferred.makeUnsafe<void>();
+    const result = Deferred.makeUnsafe<ReturnType<typeof hostResponse>, SshFailure>();
+    let attempts = 0;
+    f.state.onHost = (operation, request) => {
+      if (operation !== "cancel" || request.acquisitionId !== op.id) return;
+      if (++attempts === 1) return Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(result)));
+      return Effect.succeed(hostResponse(request, "retained"));
+    };
+    const cancelling = f.run(f.manager.cancelConnection(op.id));
+    await f.run(Deferred.await(started));
+    try {
+      await f.acquire().promise;
+    } finally {
+      await f.run(Deferred.fail(result, failure()));
+    }
+    expect(await cancelling).toBe("cleanup-pending");
+    expect(attempts).toBe(1);
+    const directory = join(f.directory, "cleanup");
+    expect(await readdir(directory)).toContain(`${op.id}.json`);
+    await f.acquire().promise;
+    expect(await f.run(f.manager.cancelConnection(op.id))).toBe("retained");
+    expect(attempts).toBe(2);
+    expect(await readdir(directory)).not.toContain(`${op.id}.json`);
+  });
+
   it("preserves a non-secret pending-cleanup journal on host loss and reconciles after reopen", async () => {
-    const f = await setup(); const op = f.acquire(); await op.promise;
-    f.state.onHost = operation => operation === "cancel" ? Effect.fail(failure()) : undefined;
-    expect(await f.run(f.manager.cancelConnection(op.id))).toBe("cleanup-pending");
+    const { f, op } = await pendingJournal();
     expect(await f.run(f.manager.cancelConnection(op.id))).toBe("cleanup-pending");
     const file = join(f.directory, "cleanup", `${op.id}.json`);
     const journal = await readFile(file, "utf8");
@@ -239,12 +311,8 @@ describe("SSH manager scoped resource ownership", () => {
   });
 
   it("advances recovery independently for alternating routes past malformed journal batches", async () => {
-    const f = await setup();
     const pendingId = "ffffffff-ffff-4fff-afff-ffffffffffff";
-    const pending = f.acquire("first", pendingId);
-    await pending.promise;
-    f.state.onHost = operation => operation === "cancel" ? Effect.fail(failure()) : undefined;
-    expect(await f.run(f.manager.cancelConnection(pendingId))).toBe("cleanup-pending");
+    const { f } = await pendingJournal(pendingId);
     const directory = join(f.directory, "cleanup");
     // Valid IDs but malformed records must be retained and cannot permanently
     // prevent a later recovery record from being inspected.
@@ -272,12 +340,8 @@ describe("SSH manager scoped resource ownership", () => {
   });
 
   it("resumes after the last attempted journal when a helper times out", async () => {
-    const f = await setup();
     const ids = [1, 2, 3].map(n => `00000000-0000-4000-8000-${n.toString().padStart(12, "0")}`);
-    const pending = f.acquire("first", ids[0]);
-    await pending.promise;
-    f.state.onHost = operation => operation === "cancel" ? Effect.fail(failure()) : undefined;
-    expect(await f.run(f.manager.cancelConnection(ids[0]))).toBe("cleanup-pending");
+    const { f } = await pendingJournal(ids[0]);
     const directory = join(f.directory, "cleanup");
     const record = JSON.parse(await readFile(join(directory, `${ids[0]}.json`), "utf8"));
     for (const id of ids.slice(1)) {
@@ -303,9 +367,8 @@ describe("SSH manager scoped resource ownership", () => {
       await next.promise;
       expect(f.state.hostCalls.filter(call => call.operation === "cancel").map(call => call.request.acquisitionId))
         .toEqual([ids[0], ids[1], ids[2], ids[0]]);
-      expect(await readdir(directory)).not.toContain(`${ids[0]}.json`);
-      expect(await readdir(directory)).not.toContain(`${ids[1]}.json`);
-      expect(await readdir(directory)).not.toContain(`${ids[2]}.json`);
+      const remaining = await readdir(directory);
+      for (const id of ids) expect(remaining).not.toContain(`${id}.json`);
     } finally { vi.useRealTimers(); }
   });
 
@@ -333,9 +396,7 @@ describe("SSH manager scoped resource ownership", () => {
   });
 
   it("does not reconcile an unrelated route or pass malformed journal requests to the helper", async () => {
-    const f = await setup(); const op = f.acquire(); await op.promise;
-    f.state.onHost = operation => operation === "cancel" ? Effect.fail(failure()) : undefined;
-    await f.run(f.manager.cancelConnection(op.id));
+    const { f, op } = await pendingJournal();
     const file = join(f.directory, "cleanup", `${op.id}.json`);
     const resumed = await setup({ stateDirectory: f.directory });
     await resumed.acquire("second").promise;

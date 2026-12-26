@@ -39,6 +39,15 @@ binary cannot prove exclusivity. Restart that selected environment explicitly
 with the new binary to publish an attach-only record, or use its normal endpoint
 with manual pairing. The helper does not guess a legacy PID or start a second
 process against its catalog. Explicit directory selection always pins the ID.
+Every locator rejects unexpected fields, including a path on a default locator.
+The host checks a directory's locator and outer expected ID against the same
+identity read. Pairing independently reads that identity before issuing a grant.
+
+The v1 forward connects to IPv4 loopback. A verified owner can advertise a
+port only when bound to `127.0.0.1`, `0.0.0.0` or their IPv4-mapped equivalents.
+Other foreground listeners still serve normally. Probe and ensure return
+`unsupported` without a forwardable port, and claim cannot promote a pending
+lease on such a listener.
 
 `ensure` acquires a provisional usage handle and starts at most one managed
 server. Its `ready` response contains `instanceId`, `environmentId`, `port`,
@@ -81,6 +90,14 @@ environment ID, listener port and managed/external ownership; mutable journal
 fields and PID metadata are not accepted as ownership proof. Busy Git work and
 other live RPC clients are retained; a later idle reconciliation can finish
 cleanup.
+
+The child takes `process.lock` within the `state.lock` transaction. A second
+reservation joins an unexpired launch. Reconciliation writes only changed
+records, including lease expiry. Empty or truncated state is ambiguous.
+Cancellation checks the generation under the state lock. Probe checks for
+cancellation on both sides of the socket challenge. Managed shutdown verifies
+the instance and each remaining lease before and after draining. If the final
+check fails, it reopens both admission gates.
 The socket path is `/tmp/gitgui-owner-<effective-uid>/<instance-uuid>.sock`,
 independent of HOME/data-directory length. The directory must be an actual
 same-UID directory with mode 0700 (symlinks, foreign ownership and permissive

@@ -38,6 +38,15 @@ reused tunnel. Failed entries leave admission and are replaced; old owners keep
 their exact resource until release. Old finalizers cannot remove or close the
 replacement.
 
+Closing admission invalidates journal checks that began before the close.
+The manager checks the admission generation when reserving each operation ID,
+so a slow check cannot start SSH after reopening. Close drains admitted
+operations, including any disconnect in progress. Journal recovery skips live
+IDs until their finalizers record an outcome. Failed cleanup remains journaled
+for the next successful connection to that route. A failed tunnel probe retires
+that entry from reuse. Its last user removes it before closing the scope that
+owns the pending result and process.
+
 Ownership is journaled before ensure starts. Lost output still leaves the original
 UUID/locator for cancel; Rust tombstones/expiry cover late helper activity.
 After ensure, operations pin its canonical directory, EnvironmentId and instance.

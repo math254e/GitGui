@@ -1,6 +1,6 @@
 //! Host-local SSH ownership. See docs/ssh-host-runner.md for the private contract.
-//! No PID is ever authority to stop a process. Persistent tombstones precede
-//! spawn/claim, and every managed server enforces its own provisional deadline.
+//! GitGui adapts T3 Code's launch/reuse flow with pre-spawn leases that expire
+//! on the server. Cancellation leaves a tombstone. A PID never authorizes a stop.
 use gitgui_protocol::{
     SSH_HOST_MAX_FRAME_BYTES, SSH_HOST_VERSION, SshHostOutcome, SshHostRequest, SshHostResponse,
 };
@@ -11,10 +11,10 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::HostGuard;
 
-fn response(request: &SshHostRequest, outcome: SshHostOutcome) -> SshHostResponse {
+fn response(acquisition_id: &str, outcome: SshHostOutcome) -> SshHostResponse {
     SshHostResponse {
         version: SSH_HOST_VERSION,
-        acquisition_id: request.acquisition_id.clone(),
+        acquisition_id: acquisition_id.to_owned(),
         outcome,
         instance_id: None,
         environment_id: None,
@@ -30,13 +30,6 @@ fn response(request: &SshHostRequest, outcome: SshHostOutcome) -> SshHostRespons
 /// One bounded JSON request/reply. Diagnostics never echo request fields or logs.
 pub async fn command(operation: &str) -> io::Result<()> {
     let input = crate::local_control::read_line(&mut io::stdin().lock(), SSH_HOST_MAX_FRAME_BYTES);
-    let fallback = SshHostRequest {
-        version: SSH_HOST_VERSION,
-        acquisition_id: String::new(),
-        locator: gitgui_protocol::SshEnvironmentLocator::Default,
-        expected_environment_id: None,
-        instance_id: None,
-    };
     let result = match input
         .ok()
         .flatten()
@@ -44,7 +37,7 @@ pub async fn command(operation: &str) -> io::Result<()> {
     {
         Some(request) if valid_request(&request) => {
             if request.version != SSH_HOST_VERSION {
-                response(&request, SshHostOutcome::Incompatible)
+                response(&request.acquisition_id, SshHostOutcome::Incompatible)
             } else {
                 #[cfg(target_os = "linux")]
                 {
@@ -53,11 +46,11 @@ pub async fn command(operation: &str) -> io::Result<()> {
                 #[cfg(not(target_os = "linux"))]
                 {
                     let _ = operation;
-                    response(&request, SshHostOutcome::Unsupported)
+                    response(&request.acquisition_id, SshHostOutcome::Unsupported)
                 }
             }
         }
-        _ => response(&fallback, SshHostOutcome::InvalidRequest),
+        _ => response("", SshHostOutcome::InvalidRequest),
     };
     let mut stdout = io::stdout().lock();
     serde_json::to_writer(&mut stdout, &result)?;

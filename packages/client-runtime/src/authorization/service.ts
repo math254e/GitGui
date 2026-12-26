@@ -8,30 +8,29 @@
  * - GitGui has no DPoP and no relay, so the access-token renewal path, the
  *   token store, the cloud session, and the relay client are gone. Only the
  *   bearer authorization path remains.
- * - The DPoP access token cache is replaced by a short-lived descriptor cache,
- *   which keeps the same shape as upstream.
+ * - Every attempt checks fresh endpoint identity and GitGui's fixed protocol
+ *   before sending a bearer. The resolver can reuse this descriptor only for
+ *   the current attempt, since another host can take over a saved address.
  * - Each bearer preparation reads the authenticated session and retains only
  *   its granted scopes for the resulting RPC session (never a cached grant).
  *   The scope read bypasses the browser's HTTP cache.
  */
-import {
-  type ClientConnectionMethod,
+import type {
+  ClientConnectionMethod,
   EnvironmentId,
-  type EnvironmentDescriptor,
+  EnvironmentDescriptor,
 } from "@gitgui/contracts/environment";
-import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Ref from "effect/Ref";
 import * as HttpClient from "effect/http/HttpClient";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
 import {
   fetchRemoteSessionState,
   resolveRemoteWebSocketConnectionUrl,
-  type RemoteEnvironmentAuthError,
 } from "./remote.ts";
+import { protocolCompatibilityError } from "../connection/compatibility.ts";
 import {
   environmentMismatchError,
   mapRemoteEnvironmentError,
@@ -46,6 +45,7 @@ import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
 import * as ClientCapabilities from "../platform/capabilities.ts";
 
 export interface AuthorizedRemoteEnvironment {
+  readonly descriptor?: EnvironmentDescriptor;
   readonly sessionScopes?: readonly string[];
   readonly environmentId: EnvironmentId;
   readonly label: string;
@@ -67,30 +67,9 @@ export class RemoteEnvironmentAuthorization extends Context.Service<
   }
 >()("@gitgui/client-runtime/authorization/service/RemoteEnvironmentAuthorization") {}
 
-const BEARER_DESCRIPTOR_CACHE_TTL_MS = 10_000;
-
-const fetchDescriptor = Effect.fn("clientRuntime.connection.remote.fetchDescriptor")(function* (
-  httpBaseUrl: string,
-  connectionMethod: ClientConnectionMethod,
-) {
-  return yield* fetchRemoteEnvironmentDescriptor({ httpBaseUrl }).pipe(
-    Effect.mapError((error) => mapRemoteEnvironmentError(error, connectionMethod)),
-  );
-});
-
 export const make = Effect.gen(function* () {
   const presentation = yield* ClientCapabilities.ClientPresentation;
   const httpClient = yield* HttpClient.HttpClient;
-  const bearerDescriptors = yield* Ref.make<
-    ReadonlyMap<
-      EnvironmentId,
-      {
-        readonly httpBaseUrl: string;
-        readonly descriptor: EnvironmentDescriptor;
-        readonly validatedAtEpochMs: number;
-      }
-    >
-  >(new Map());
 
   /**
    * A saved LAN address can belong to another machine on a different network,
@@ -103,33 +82,18 @@ export const make = Effect.gen(function* () {
       readonly httpBaseUrl: string;
       readonly connectionMethod: ClientConnectionMethod;
     }) {
-      const now = yield* Clock.currentTimeMillis;
-      const cachedDescriptor = (yield* Ref.get(bearerDescriptors)).get(input.expectedEnvironmentId);
-      const canReuseDescriptor =
-        cachedDescriptor?.httpBaseUrl === input.httpBaseUrl &&
-        cachedDescriptor.validatedAtEpochMs + BEARER_DESCRIPTOR_CACHE_TTL_MS > now;
-      const descriptor = canReuseDescriptor
-        ? cachedDescriptor.descriptor
-        : yield* fetchDescriptor(input.httpBaseUrl, input.connectionMethod).pipe(
-            Effect.provideService(HttpClient.HttpClient, httpClient),
-          );
+      const descriptor = yield* fetchRemoteEnvironmentDescriptor({ httpBaseUrl: input.httpBaseUrl }).pipe(
+        Effect.mapError((error) => mapRemoteEnvironmentError(error, input.connectionMethod)),
+        Effect.provideService(HttpClient.HttpClient, httpClient),
+      );
       if (descriptor.environmentId !== input.expectedEnvironmentId) {
         return yield* environmentMismatchError({
           expected: input.expectedEnvironmentId,
           actual: descriptor.environmentId,
         });
       }
-      if (!canReuseDescriptor) {
-        yield* Ref.update(bearerDescriptors, (current) => {
-          const next = new Map(current);
-          next.set(input.expectedEnvironmentId, {
-            httpBaseUrl: input.httpBaseUrl,
-            descriptor,
-            validatedAtEpochMs: now,
-          });
-          return next;
-        });
-      }
+      const incompatible = protocolCompatibilityError(descriptor);
+      if (incompatible !== null) return yield* incompatible;
       return descriptor;
     },
   );
@@ -161,10 +125,11 @@ export const make = Effect.gen(function* () {
         clientMetadata: presentation.metadata,
         connectionMethod: input.connectionMethod,
       }).pipe(
-        Effect.mapError((error) => mapRemoteEnvironmentError(error as RemoteEnvironmentAuthError)),
+        Effect.mapError(mapRemoteEnvironmentError),
         Effect.provideService(HttpClient.HttpClient, httpClient),
       );
       return {
+        descriptor,
         sessionScopes: Object.freeze([...session.scopes]),
         environmentId: descriptor.environmentId,
         label: descriptor.label,

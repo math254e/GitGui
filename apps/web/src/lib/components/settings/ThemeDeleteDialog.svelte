@@ -4,14 +4,12 @@
   import type { ThemeDefinition } from "../../theme/types";
 
   export type ThemeDeleteDialogProps = {
-    open?: boolean;
     theme?: ThemeDefinition | null;
     onCancel?: () => void;
     onConfirm?: () => void;
   };
 
   let {
-    open = false,
     theme = null,
     onCancel,
     onConfirm,
@@ -19,7 +17,7 @@
 
 </script>
 
-{#if open && theme}
+{#if theme}
   <dialog use:modalDialog
       class="m-auto w-[calc(100%_-_2rem)] max-w-md rounded-lg border p-5 shadow-[var(--app-theme-dialog-shadow)] backdrop:bg-[var(--app-theme-overlay)] backdrop:backdrop-blur-[2px]"
       style="background: var(--app-theme-surface-overlay, #111113); border-color: var(--app-theme-border, #27272c); color: var(--app-theme-text, #f4f4f5)"

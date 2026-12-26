@@ -4,8 +4,7 @@ const { updater } = vi.hoisted(() => ({ updater: {
   logger: undefined as unknown, autoDownload: true, autoInstallOnAppQuit: true,
   allowPrerelease: true, channel: "nightly", allowDowngrade: true, disableWebInstaller: false,
   quitAndInstallCalled: true,
-  setFeedURL: vi.fn(), checkForUpdates: vi.fn(async () => null), downloadUpdate: vi.fn(async () => []),
-  quitAndInstall: vi.fn(), on: vi.fn(), removeListener: vi.fn(),
+  setFeedURL: vi.fn(), quitAndInstall: vi.fn(),
 } }));
 vi.mock("electron-updater", () => ({ default: { autoUpdater: updater, CancellationToken: class { cancel() {} } } }));
 vi.mock("node:fs", () => ({ existsSync: () => true }));

@@ -23,14 +23,20 @@ async fn commit_checkout_is_scoped_validated_and_preserves_conflicting_changes()
     assert!(state.info.capabilities.iter().any(|item| item == gitgui_protocol::METHOD_GIT_COMMIT_CHECKOUT));
     let id = state.repositories.read().await[0].summary.id.clone();
     let method = gitgui_protocol::METHOD_GIT_COMMIT_CHECKOUT;
-    let (mut reader, _, reader_server) = socket(state.clone(), vec![SCOPE_REPOSITORY_READ.into()]).await;
-    send(&mut reader, "denied", method, json!({"repositoryId": id, "commitHash": old})).await;
-    assert_eq!(receive(&mut reader).await["error"]["code"], error_codes::FORBIDDEN);
-    reader.close(None).await.unwrap();
-    reader_server.abort();
+    let (mut reader, _, reader_server) =
+        socket(state.clone(), vec![SCOPE_REPOSITORY_READ.into()]).await;
+    send(
+        &mut reader,
+        "denied",
+        method,
+        json!({"repositoryId": id, "commitHash": old}),
+    )
+    .await;
+    expect_rpc_error(&mut reader, error_codes::FORBIDDEN).await;
+    close_socket(reader, reader_server).await;
     let (mut client, _, server) = socket(state, vec![SCOPE_REPOSITORY_OPERATE.into()]).await;
     send(&mut client, "invalid", method, json!({"repositoryId": id, "commitHash": "HEAD~1"})).await;
-    assert_eq!(receive(&mut client).await["ok"], false);
+    expect_rpc_error(&mut client, error_codes::INVALID_PARAMS).await;
     assert_eq!(git(root.path(), &["rev-parse", "HEAD"]), tip);
     fs::write(root.path().join("file.txt"), "uncommitted contents\n").unwrap();
     send(&mut client, "dirty", method, json!({"repositoryId": id, "commitHash": old})).await;
@@ -44,8 +50,7 @@ async fn commit_checkout_is_scoped_validated_and_preserves_conflicting_changes()
     assert!(result["result"]["snapshot"]["status"]["currentBranch"].is_null());
     assert_eq!(git(root.path(), &["rev-parse", "HEAD"]), old);
     assert_eq!(git(root.path(), &["rev-parse", "refs/heads/main"]), tip);
-    client.close(None).await.unwrap();
-    server.abort();
+    close_socket(client, server).await;
 }
 
 #[tokio::test]
@@ -98,8 +103,7 @@ async fn integration_rebase_replays_a_clean_branch_over_the_websocket() {
     assert!(result["result"]["failure"].is_null(), "{result}");
     assert!(result["result"]["state"].is_null(), "{result}");
     assert_eq!(git(root.path(), &["rev-parse", "HEAD^"]), main_tip);
-    client.close(None).await.unwrap();
-    server.abort();
+    close_socket(client, server).await;
 }
 
 #[tokio::test]
@@ -129,12 +133,8 @@ async fn integration_review_and_mutations_enforce_scopes() {
         params.clone(),
     )
     .await;
-    assert_eq!(
-        receive(&mut reader).await["error"]["code"],
-        error_codes::FORBIDDEN
-    );
-    reader.close(None).await.unwrap();
-    reader_server.abort();
+    expect_rpc_error(&mut reader, error_codes::FORBIDDEN).await;
+    close_socket(reader, reader_server).await;
 
     let (mut operator, _, server) = socket(state, vec![SCOPE_REPOSITORY_OPERATE.into()]).await;
     send(
@@ -148,8 +148,181 @@ async fn integration_review_and_mutations_enforce_scopes() {
     assert_eq!(result["ok"], true, "{result}");
     assert!(result["result"]["failure"].is_null());
     assert!(result["result"]["state"].is_null());
-    operator.close(None).await.unwrap();
-    server.abort();
+    close_socket(operator, server).await;
+}
+
+#[tokio::test]
+async fn removed_nested_checkout_cannot_read_or_mutate_its_parent() {
+    let parent = repository();
+    let path = parent.path();
+    git(path, &["stash", "push", "-m", "parent stash"]);
+    let stash_oid = git(path, &["rev-parse", "refs/stash"]);
+    fs::write(path.join("file.txt"), "staged in parent\n").unwrap();
+    git(path, &["add", "file.txt"]);
+    let head = git(path, &["rev-parse", "HEAD"]);
+    git(path, &["tag", "parent-tag"]);
+    let linked_parent = tempfile::tempdir().unwrap();
+    let linked = linked_parent.path().join("parent worktree");
+    git(
+        path,
+        &["worktree", "add", "-b", "linked", linked.to_str().unwrap()],
+    );
+    let child = path.join("nested checkout");
+    git(path, &["clone", ".", child.to_str().unwrap()]);
+    let state = state(&child);
+    let id = state.repositories.read().await[0].summary.id.clone();
+    let lock = state.git_mutation_lock(&id).await;
+    let (mut client, _, server) = socket(
+        state,
+        vec![
+            SCOPE_REPOSITORY_READ.into(),
+            SCOPE_REPOSITORY_OPERATE.into(),
+        ],
+    )
+    .await;
+
+    // Both checkouts have this commit. Even a cache hit must verify the root.
+    let diff = json!({"repositoryId":id, "commitHash":head, "filePath":"file.txt"});
+    let warmed = action_response(
+        &mut client,
+        "warm",
+        METHOD_GIT_COMMIT_FILE_DIFF,
+        diff.clone(),
+    )
+    .await;
+    assert_eq!(warmed["ok"], true, "{warmed}");
+
+    // Lose the nested checkout after the commit is already waiting for its lock.
+    let guard = lock.lock().await;
+    send(
+        &mut client,
+        "commit",
+        METHOD_GIT_COMMIT,
+        json!({"repositoryId":id, "summary":"must not commit the parent"}),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while Arc::strong_count(&lock) < 3 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("commit did not reach the repository lock");
+    fs::rename(child.join(".git"), path.join(".git/retired-child")).unwrap();
+    let resolved = git(&child, &["rev-parse", "--show-toplevel"]);
+    assert_eq!(
+        fs::canonicalize(resolved).unwrap(),
+        path.canonicalize().unwrap()
+    );
+    drop(guard);
+    expect_rpc_error(&mut client, error_codes::GIT_OPERATION_FAILED).await;
+    assert_eq!(git(path, &["rev-parse", "HEAD"]), head);
+
+    let repository = json!({"repositoryId":id});
+    for (method, params) in [
+        (METHOD_REPOSITORIES_GET_SNAPSHOT, repository.clone()),
+        (
+            METHOD_REPOSITORIES_GET_GRAPH,
+            json!({"repositoryId": id, "targetCommits": [head]}),
+        ),
+        (METHOD_GIT_STATUS, repository.clone()),
+    ] {
+        send(&mut client, method, method, params).await;
+        expect_rpc_error(&mut client, error_codes::REPOSITORY_NOT_FOUND).await;
+    }
+    send(
+        &mut client,
+        "refresh",
+        METHOD_REPOSITORIES_REFRESH,
+        json!({"repositoryIds":[id]}),
+    )
+    .await;
+    let refreshed = receive(&mut client).await;
+    let item = &refreshed["result"]["repositories"][0];
+    assert_eq!(item["repositoryId"], id);
+    assert_eq!(item["error"]["code"], error_codes::REPOSITORY_NOT_FOUND);
+    assert!(item.get("snapshot").is_none());
+
+    let commit = json!({"repositoryId":id, "commitHash":head});
+    let target = json!({"selector":"stash@{0}", "expectedOid":stash_oid});
+    for (method, params) in [
+        (METHOD_GIT_UNSTAGE, repository.clone()),
+        (METHOD_GIT_AMEND_INFO, repository.clone()),
+        (
+            gitgui_protocol::METHOD_GIT_INTEGRATION_INSPECT,
+            repository.clone(),
+        ),
+        (METHOD_GIT_COMMIT_FILES, commit.clone()),
+        (
+            gitgui_protocol::METHOD_GIT_COMMIT_WORKING_TREE_FILES,
+            commit,
+        ),
+        (METHOD_GIT_COMMIT_FILE_DIFF, diff.clone()),
+        (
+            gitgui_protocol::METHOD_GIT_COMMIT_WORKING_TREE_FILE_DIFF,
+            diff,
+        ),
+        (
+            METHOD_GIT_WORKING_TREE_FILE_DIFF,
+            json!({"repositoryId":id,"filePath":"file.txt"}),
+        ),
+        (
+            METHOD_GIT_WORKING_TREE_FILE_DIFF,
+            json!({"repositoryId":id,"filePath":"file.txt","prepareHunks":true}),
+        ),
+        (
+            METHOD_GIT_PREFETCH_COMMIT_FILES,
+            json!({"repositoryId":id,"commitHashes":[head]}),
+        ),
+        (
+            METHOD_GIT_TAG_DETAILS,
+            json!({"repositoryId":id,"name":"parent-tag","expectedObjectId":head}),
+        ),
+        (
+            METHOD_GIT_STASH_FILES,
+            json!({"repositoryId":id,"target":target}),
+        ),
+        (
+            METHOD_GIT_STASH_FILE_DIFF,
+            json!({"repositoryId":id,"target":target,"filePath":"file.txt"}),
+        ),
+    ] {
+        send(&mut client, method, method, params).await;
+        expect_rpc_error(&mut client, error_codes::GIT_OPERATION_FAILED).await;
+    }
+    send(
+        &mut client,
+        "hint",
+        METHOD_GIT_PREFETCH_COMMIT_DIFFS,
+        json!({"repositoryId":id,"targets":[{"commitHash":head,"filePath":"file.txt"}]}),
+    )
+    .await;
+    assert_eq!(receive(&mut client).await["result"]["count"], 0);
+    for save in [false, true] {
+        let removal = action_response(
+            &mut client,
+            "remove",
+            METHOD_GIT_WORKTREE_REMOVE,
+            json!({"repositoryId":id, "worktreePath":linked, "expectedHead":head,
+                "expectedBranch":"linked", "stashBefore":save}),
+        )
+        .await;
+        assert_eq!(
+            removal["error"]["code"],
+            error_codes::GIT_OPERATION_FAILED,
+            "{removal}"
+        );
+        assert!(linked.exists());
+    }
+    let stash = action_response(&mut client, "stash", METHOD_GIT_STASH_PUSH, repository).await;
+    assert_eq!(
+        stash["error"]["code"],
+        error_codes::GIT_OPERATION_FAILED,
+        "{stash}"
+    );
+    assert_eq!(git(path, &["rev-parse", "refs/stash"]), stash_oid);
+    assert_eq!(git(path, &["diff", "--cached", "--name-only"]), "file.txt");
+    close_socket(client, server).await;
 }
 
 #[tokio::test]
@@ -191,9 +364,21 @@ async fn stash_listing_failure_reports_error_and_preserves_applied_mutation() {
         repository.clone(),
     )
     .await;
-    let failed = receive(&mut client).await;
-    assert_eq!(failed["ok"], false, "{failed}");
-    assert_eq!(failed["error"]["code"], error_codes::GIT_OPERATION_FAILED);
+    expect_rpc_error(&mut client, error_codes::GIT_OPERATION_FAILED).await;
+
+    send(
+        &mut client,
+        "branches",
+        METHOD_GIT_BRANCH_LIST,
+        repository.clone(),
+    )
+    .await;
+    let listed = receive(&mut client).await;
+    assert_eq!(listed["ok"], false, "{listed}");
+    assert_eq!(listed["error"]["code"], error_codes::GIT_OPERATION_FAILED);
+    assert!(listed["error"]["details"]
+        .get("mutationSucceeded")
+        .is_none());
 
     // Status remains independently available, and an operation which succeeds
     // before its snapshot fails is explicitly marked as applied.
@@ -231,8 +416,7 @@ async fn stash_listing_failure_reports_error_and_preserves_applied_mutation() {
             .len(),
         1
     );
-    client.close(None).await.unwrap();
-    server.abort();
+    close_socket(client, server).await;
 }
 
 #[tokio::test]
@@ -250,13 +434,9 @@ async fn tag_creation_requires_operate_scope_and_returns_the_reviewed_tag_snapsh
     let (mut reader, _, reader_server) =
         socket(state.clone(), vec![SCOPE_REPOSITORY_READ.into()]).await;
     send(&mut reader, "denied", METHOD_GIT_TAG_CREATE, params.clone()).await;
-    assert_eq!(
-        receive(&mut reader).await["error"]["code"],
-        error_codes::FORBIDDEN
-    );
+    expect_rpc_error(&mut reader, error_codes::FORBIDDEN).await;
     assert!(git(root.path(), &["tag", "--list"]).is_empty());
-    reader.close(None).await.unwrap();
-    reader_server.abort();
+    close_socket(reader, reader_server).await;
 
     let (mut client, _, server) = socket(state, vec![SCOPE_REPOSITORY_OPERATE.into()]).await;
     for target in ["HEAD", &target[..8], "--all"] {
@@ -267,10 +447,7 @@ async fn tag_creation_requires_operate_scope_and_returns_the_reviewed_tag_snapsh
             json!({"repositoryId": id, "name": "bad", "target": target}),
         )
         .await;
-        assert_eq!(
-            receive(&mut client).await["error"]["code"],
-            error_codes::INVALID_PARAMS
-        );
+        expect_rpc_error(&mut client, error_codes::INVALID_PARAMS).await;
     }
     send(&mut client, "create", METHOD_GIT_TAG_CREATE, params.clone()).await;
     let response = receive(&mut client).await;
@@ -290,8 +467,7 @@ async fn tag_creation_requires_operate_scope_and_returns_the_reviewed_tag_snapsh
         git(root.path(), &["rev-parse", "refs/tags/releases/v1.0.0"]),
         target
     );
-    client.close(None).await.unwrap();
-    server.abort();
+    close_socket(client, server).await;
 }
 
 #[tokio::test]
@@ -332,12 +508,8 @@ async fn tag_deletion_is_scoped_and_compares_the_unpeeled_reviewed_object() {
     assert_eq!(reference["target"], head);
     assert_eq!(reference["objectId"], reviewed);
     send(&mut reader, "denied", METHOD_GIT_TAG_DELETE, params.clone()).await;
-    assert_eq!(
-        receive(&mut reader).await["error"]["code"],
-        error_codes::FORBIDDEN
-    );
-    reader.close(None).await.unwrap();
-    reader_server.abort();
+    expect_rpc_error(&mut reader, error_codes::FORBIDDEN).await;
+    close_socket(reader, reader_server).await;
     let (mut client, _, server) = socket(state, vec![SCOPE_REPOSITORY_OPERATE.into()]).await;
     send(
         &mut client,
@@ -346,10 +518,7 @@ async fn tag_deletion_is_scoped_and_compares_the_unpeeled_reviewed_object() {
         json!({"repositoryId": id, "name": "reviewed", "expectedObjectId": "HEAD"}),
     )
     .await;
-    assert_eq!(
-        receive(&mut client).await["error"]["code"],
-        error_codes::INVALID_PARAMS
-    );
+    expect_rpc_error(&mut client, error_codes::INVALID_PARAMS).await;
     git(
         root.path(),
         &["tag", "-f", "-a", "reviewed", "-m", "replacement", &head],
@@ -379,8 +548,7 @@ async fn tag_deletion_is_scoped_and_compares_the_unpeeled_reviewed_object() {
         git(root.path(), &["rev-parse", "refs/heads/reviewed"]),
         head
     );
-    client.close(None).await.unwrap();
-    server.abort();
+    close_socket(client, server).await;
 }
 
 #[tokio::test]
@@ -410,10 +578,7 @@ async fn tag_checkout_and_details_use_explicit_scopes_and_reviewed_objects() {
         METHOD_GIT_TAG_APPLY_FETCH,
     ] {
         send(&mut reader, "denied", method, params.clone()).await;
-        assert_eq!(
-            receive(&mut reader).await["error"]["code"],
-            error_codes::FORBIDDEN
-        );
+        expect_rpc_error(&mut reader, error_codes::FORBIDDEN).await;
     }
     send(
         &mut reader,
@@ -426,8 +591,7 @@ async fn tag_checkout_and_details_use_explicit_scopes_and_reviewed_objects() {
     assert_eq!(response["ok"], true, "{response}");
     assert_eq!(response["result"]["message"], "Release annotation");
     assert_eq!(response["result"]["annotated"], true);
-    reader.close(None).await.unwrap();
-    reader_server.abort();
+    close_socket(reader, reader_server).await;
     let (mut client, _, server) = socket(state, vec![SCOPE_REPOSITORY_OPERATE.into()]).await;
     send(&mut client, "checkout", METHOD_GIT_TAG_CHECKOUT, params).await;
     let response = receive(&mut client).await;
@@ -437,8 +601,7 @@ async fn tag_checkout_and_details_use_explicit_scopes_and_reviewed_objects() {
         fs::read_to_string(root.path().join("file.txt")).unwrap(),
         "after\n"
     );
-    client.close(None).await.unwrap();
-    server.abort();
+    close_socket(client, server).await;
 }
 
 #[tokio::test]
@@ -469,23 +632,16 @@ async fn worktree_removal_is_scoped_and_cleans_its_catalog_entry() {
         params.clone(),
     )
     .await;
-    assert_eq!(
-        receive(&mut reader).await["error"]["code"],
-        error_codes::FORBIDDEN
-    );
+    expect_rpc_error(&mut reader, error_codes::FORBIDDEN).await;
     assert!(linked.exists());
-    reader.close(None).await.unwrap();
-    reader_server.abort();
+    close_socket(reader, reader_server).await;
 
     let (mut client, _, server) =
         socket(state.clone(), vec![SCOPE_REPOSITORY_OPERATE.into()]).await;
     let mut bad = params.clone();
     bad["worktreePath"] = json!("relative/path");
     send(&mut client, "invalid", METHOD_GIT_WORKTREE_REMOVE, bad).await;
-    assert_eq!(
-        receive(&mut client).await["error"]["code"],
-        error_codes::INVALID_PARAMS
-    );
+    expect_rpc_error(&mut client, error_codes::INVALID_PARAMS).await;
     send(&mut client, "remove", METHOD_GIT_WORKTREE_REMOVE, params).await;
     let response = receive(&mut client).await;
     assert_eq!(response["ok"], true, "{response}");
@@ -498,8 +654,46 @@ async fn worktree_removal_is_scoped_and_cleans_its_catalog_entry() {
     assert!(state.repository(&id).await.is_some());
     assert!(!linked.exists());
     assert_eq!(git(root.path(), &["rev-parse", "linked"]), head);
-    client.close(None).await.unwrap();
-    server.abort();
+    close_socket(client, server).await;
+}
+
+#[tokio::test]
+async fn deleted_branch_snapshot_requires_operate_to_restore_the_exact_tip_once() {
+    let root = repository();
+    let path = root.path();
+    git(path, &["branch", "topic"]);
+    let head = git(path, &["rev-parse", "HEAD"]);
+    let state = state(path);
+    let id = state.repositories.read().await[0].summary.id.clone();
+    assert!(state.info.capabilities.iter().any(|c| c == METHOD_GIT_BRANCH_RESTORE));
+    let (mut reader, _, reader_server) =
+        socket(state.clone(), vec![SCOPE_REPOSITORY_READ.into()]).await;
+    let (mut writer, _, writer_server) = socket(state, vec![SCOPE_REPOSITORY_OPERATE.into()]).await;
+    let request = json!({"repositoryId":id, "name":"topic", "expectedTarget":head});
+    let result = action_response(&mut writer, "delete", METHOD_GIT_BRANCH_DELETE, request).await;
+    assert_eq!(result["ok"], true, "{result}");
+    let snapshot = action_response(&mut reader, "review", METHOD_REPOSITORIES_GET_SNAPSHOT,
+        json!({"repositoryId":id})).await;
+    let entry = &snapshot["result"]["snapshot"]["deletedBranches"][0];
+    assert_eq!(entry["name"], "topic", "{snapshot}");
+    assert_eq!(entry["target"], head);
+    let method = METHOD_GIT_BRANCH_RESTORE;
+    let params = json!({"repositoryId":id, "recovery":entry});
+    let denied = action_response(&mut reader, "denied", method, params.clone()).await;
+    assert_eq!(denied["error"]["code"], error_codes::FORBIDDEN);
+    let mut invalid = params.clone();
+    invalid["recovery"]["target"] = json!("HEAD");
+    let refused = action_response(&mut writer, "invalid", method, invalid).await;
+    assert_eq!(refused["error"]["code"], error_codes::INVALID_PARAMS);
+    let restored = action_response(&mut writer, "restore", method, params.clone()).await;
+    assert_eq!(restored["ok"], true, "{restored}");
+    assert!(restored["result"].is_null());
+    let repeated = action_response(&mut writer, "repeat", method, params).await;
+    assert_eq!(repeated["ok"], false, "{repeated}");
+    assert_eq!(git(path, &["rev-parse", "topic"]), head);
+    assert_eq!(git(path, &["branch", "--show-current"]), "main");
+    close_socket(reader, reader_server).await;
+    close_socket(writer, writer_server).await;
 }
 
 #[tokio::test]
@@ -515,19 +709,12 @@ async fn branch_mutations_are_scoped_reviewed_and_require_explicit_force() {
         socket(state.clone(), vec![SCOPE_REPOSITORY_READ.into()]).await;
     for method in [METHOD_GIT_BRANCH_RENAME, METHOD_GIT_BRANCH_DELETE] {
         send(&mut reader, "denied", method, json!({"repositoryId": id, "name": "feature", "newName": "renamed", "expectedTarget": tip})).await;
-        assert_eq!(
-            receive(&mut reader).await["error"]["code"],
-            error_codes::FORBIDDEN
-        );
+        expect_rpc_error(&mut reader, error_codes::FORBIDDEN).await;
     }
-    reader.close(None).await.unwrap();
-    reader_server.abort();
+    close_socket(reader, reader_server).await;
     let (mut client, _, server) = socket(state, vec![SCOPE_REPOSITORY_OPERATE.into()]).await;
     send(&mut client, "invalid", METHOD_GIT_BRANCH_RENAME, json!({"repositoryId": id, "name": "feature", "newName": "renamed", "expectedTarget": "not-an-oid"})).await;
-    assert_eq!(
-        receive(&mut client).await["error"]["code"],
-        error_codes::INVALID_PARAMS
-    );
+    expect_rpc_error(&mut client, error_codes::INVALID_PARAMS).await;
     send(
         &mut client,
         "rename",
@@ -544,10 +731,7 @@ async fn branch_mutations_are_scoped_reviewed_and_require_explicit_force() {
         json!({"repositoryId": id, "name": "renamed", "expectedTarget": tip}),
     )
     .await;
-    assert_eq!(
-        receive(&mut client).await["error"]["code"],
-        error_codes::BRANCH_NOT_MERGED
-    );
+    expect_rpc_error(&mut client, error_codes::BRANCH_NOT_MERGED).await;
     assert_eq!(git(root.path(), &["rev-parse", "renamed"]), tip);
     send(
         &mut client,
@@ -557,6 +741,7 @@ async fn branch_mutations_are_scoped_reviewed_and_require_explicit_force() {
     )
     .await;
     assert_eq!(receive(&mut client).await["ok"], true);
+    assert!(git(root.path(), &["branch", "--list", "renamed"]).is_empty());
     let main = git(root.path(), &["rev-parse", "main"]);
     send(
         &mut client,
@@ -567,8 +752,7 @@ async fn branch_mutations_are_scoped_reviewed_and_require_explicit_force() {
     .await;
     assert_eq!(receive(&mut client).await["ok"], false);
     assert_eq!(git(root.path(), &["branch", "--show-current"]), "main");
-    client.close(None).await.unwrap();
-    server.abort();
+    close_socket(client, server).await;
 }
 
 pub(super) fn git(root: &Path, args: &[&str]) -> String {
@@ -590,6 +774,7 @@ pub(super) fn repository() -> tempfile::TempDir {
     git(root.path(), &["init", "-b", "main"]);
     git(root.path(), &["config", "user.name", "RPC Test"]);
     git(root.path(), &["config", "user.email", "rpc@example.test"]);
+    git(root.path(), &["config", "commit.gpgsign", "false"]);
     fs::write(root.path().join("file.txt"), "before\n").unwrap();
     git(root.path(), &["add", "."]);
     git(root.path(), &["commit", "-m", "Initial"]);
@@ -636,6 +821,33 @@ pub(super) async fn socket(
     (socket, exited, server)
 }
 
+async fn close_socket(mut client: Client, server: JoinHandle<()>) {
+    client.close(None).await.unwrap();
+    server.abort();
+}
+
+async fn wait_for_exit(exited: oneshot::Receiver<()>) {
+    tokio::time::timeout(Duration::from_secs(3), exited)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+async fn expect_rpc_error(client: &mut Client, code: &str) {
+    let reply = receive(client).await;
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["error"]["code"], code, "{reply}");
+}
+
+async fn probe_status(client: &mut Client) {
+    send(client, "probe", METHOD_SERVER_GET_STATUS, json!({})).await;
+    let reply = receive(client).await;
+    assert_eq!(reply["id"], "probe", "{reply}");
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["result"]["ready"], true, "{reply}");
+    assert_eq!(reply["result"]["lifecycle"], "ready", "{reply}");
+}
+
 pub(super) fn state(root: &Path) -> Arc<ServerState> {
     let repositories = build_repository_catalog(&[root.display().to_string()]);
     Arc::new(ServerState::new(
@@ -674,6 +886,33 @@ async fn receive_with_deadline(socket: &mut Client, deadline: Duration) -> Value
 }
 
 #[tokio::test]
+async fn ping_flushes_one_pong_before_the_next_response() {
+    let root = repository();
+    let (mut client, _, server) =
+        socket(state(root.path()), vec![SCOPE_REPOSITORY_READ.into()]).await;
+    client
+        .send(ClientMessage::Ping(vec![1, 2, 3].into()))
+        .await
+        .unwrap();
+    send(&mut client, "probe", METHOD_SERVER_GET_STATUS, json!({})).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        assert_eq!(
+            client.next().await.unwrap().unwrap(),
+            ClientMessage::Pong(vec![1, 2, 3].into())
+        );
+        let ClientMessage::Text(text) = client.next().await.unwrap().unwrap() else {
+            panic!("expected status immediately after the pong");
+        };
+        let response: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(response["id"], "probe");
+        assert_eq!(response["ok"], true);
+    })
+    .await
+    .expect("pong and status");
+    close_socket(client, server).await;
+}
+
+#[tokio::test]
 async fn slow_read_does_not_block_responses_errors_or_cancellation() {
     let root = repository();
     let state = state(root.path());
@@ -705,10 +944,7 @@ async fn slow_read_does_not_block_responses_errors_or_cancellation() {
         json!({"repositoryId": "other", "paths": []}),
     )
     .await;
-    assert_eq!(
-        receive(&mut client).await["error"]["code"],
-        error_codes::FORBIDDEN
-    );
+    expect_rpc_error(&mut client, error_codes::FORBIDDEN).await;
     client
         .send(ClientMessage::Binary(vec![255].into()))
         .await
@@ -733,13 +969,9 @@ async fn slow_read_does_not_block_responses_errors_or_cancellation() {
     assert_eq!(cancelled["id"], "slow");
     assert_eq!(cancelled["error"]["code"], "request_cancelled");
     drop(guard);
-    send(&mut client, "probe", METHOD_SERVER_GET_STATUS, json!({})).await;
-    assert_eq!(receive(&mut client).await["id"], "probe");
+    probe_status(&mut client).await;
     client.close(None).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), exited)
-        .await
-        .unwrap()
-        .unwrap();
+    wait_for_exit(exited).await;
     server.abort();
 }
 
@@ -750,7 +982,14 @@ async fn same_repository_mutations_keep_wire_order() {
     let id = state.repositories.read().await[0].summary.id.clone();
     let lock = state.git_mutation_lock(&id).await;
     let guard = lock.lock().await;
-    let (mut client, exited, server) = socket(state, vec![SCOPE_REPOSITORY_OPERATE.into()]).await;
+    let (mut client, exited, server) = socket(
+        state,
+        vec![
+            SCOPE_REPOSITORY_OPERATE.into(),
+            SCOPE_REPOSITORY_READ.into(),
+        ],
+    )
+    .await;
     send(
         &mut client,
         "stage",
@@ -765,8 +1004,7 @@ async fn same_repository_mutations_keep_wire_order() {
         json!({"repositoryId": id, "paths": ["file.txt"]}),
     )
     .await;
-    send(&mut client, "probe", METHOD_SERVER_GET_STATUS, json!({})).await;
-    assert_eq!(receive(&mut client).await["id"], "probe");
+    probe_status(&mut client).await;
     // A cancellation notification cannot remove a queued mutation.
     client
         .send(ClientMessage::Text(
@@ -784,10 +1022,7 @@ async fn same_repository_mutations_keep_wire_order() {
     }
     assert!(git(root.path(), &["diff", "--cached", "--name-only"]).is_empty());
     client.close(None).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), exited)
-        .await
-        .unwrap()
-        .unwrap();
+    wait_for_exit(exited).await;
     server.abort();
 }
 
@@ -822,10 +1057,7 @@ async fn failed_mutation_releases_its_lane_and_lock() {
         "file.txt"
     );
     client.close(None).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), exited)
-        .await
-        .unwrap()
-        .unwrap();
+    wait_for_exit(exited).await;
     server.abort();
 }
 
@@ -836,7 +1068,15 @@ async fn disconnect_drops_queued_mutations_but_retains_active_worker_lock() {
     let hook = root.path().join(".git/hooks/pre-commit");
     fs::write(
         &hook,
-        "#!/bin/sh\ntouch .git/rpc-entered\nwhile [ ! -f .git/rpc-release ]; do sleep 0.05; done\n",
+        r#"#!/bin/sh
+touch .git/rpc-entered
+remaining=400
+while [ ! -f .git/rpc-release ]; do
+    [ -d .git ] && [ "$remaining" -gt 0 ] || exit 1
+    remaining=$((remaining - 1))
+    sleep 0.05
+done
+"#,
     )
     .unwrap();
     #[cfg(unix)]
@@ -855,8 +1095,14 @@ async fn disconnect_drops_queued_mutations_but_retains_active_worker_lock() {
     let state = state(root.path());
     let id = state.repositories.read().await[0].summary.id.clone();
     let lock = state.git_mutation_lock(&id).await;
-    let (mut client, exited, server) =
-        socket(state.clone(), vec![SCOPE_REPOSITORY_OPERATE.into()]).await;
+    let (mut client, exited, server) = socket(
+        state.clone(),
+        vec![
+            SCOPE_REPOSITORY_OPERATE.into(),
+            SCOPE_REPOSITORY_READ.into(),
+        ],
+    )
+    .await;
     send(
         &mut client,
         "commit",
@@ -878,13 +1124,9 @@ async fn disconnect_drops_queued_mutations_but_retains_active_worker_lock() {
         json!({"repositoryId": id, "name": "must-not-run"}),
     )
     .await;
-    send(&mut client, "probe", METHOD_SERVER_GET_STATUS, json!({})).await;
-    assert_eq!(receive(&mut client).await["id"], "probe");
+    probe_status(&mut client).await;
     client.close(None).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), exited)
-        .await
-        .unwrap()
-        .unwrap();
+    wait_for_exit(exited).await;
     assert!(
         lock.try_lock().is_err(),
         "disconnect must not release a live worker's lock"
@@ -937,11 +1179,375 @@ async fn prefetch_is_bounded_and_validates_the_entire_hint() {
         serde_json::to_value(response).unwrap()["error"]["code"],
         error_codes::INVALID_PARAMS
     );
-    let response = git_prefetch_commit_diffs("bad".into(), json!({"repositoryId": id, "targets": [
-        {"commitHash": hash, "filePath": "file.txt"}, {"commitHash": hash, "filePath": "../outside"}
-    ]}), &state).await;
+    for targets in [
+        json!([{"commitHash": hash, "filePath": "file.txt"}, {"commitHash": hash, "filePath": "../outside"}]),
+        json!([{"commitHash": hash, "filePath": "../outside"}]),
+        json!([{"commitHash": hash, "parentHash": "invalid", "filePath": "file.txt"}]),
+    ] {
+        let response = git_prefetch_commit_diffs(
+            "bad".into(),
+            json!({"repositoryId": id, "targets": targets}),
+            &state,
+        )
+        .await;
+        assert_eq!(
+            serde_json::to_value(response).unwrap()["error"]["code"],
+            error_codes::INVALID_PARAMS
+        );
+    }
+
+    // The same lookup miss is a failed interactive request and a skipped hint.
+    let response = git_commit_file_diff(
+        "direct".into(),
+        json!({"repositoryId": id, "commitHash": hash, "filePath": "missing.txt"}),
+        &state,
+    )
+    .await;
     assert_eq!(
         serde_json::to_value(response).unwrap()["error"]["code"],
         error_codes::INVALID_PARAMS
     );
+    let response = git_prefetch_commit_diffs(
+        "skipped".into(),
+        json!({"repositoryId": id, "targets": [{"commitHash": hash, "filePath": "missing.txt"}]}),
+        &state,
+    )
+    .await;
+    assert_eq!(
+        serde_json::to_value(response).unwrap()["result"],
+        json!({"accepted": true, "count": 0})
+    );
+}
+
+pub(super) async fn action_response(
+    client: &mut Client,
+    id: &str,
+    method: &str,
+    params: Value,
+) -> Value {
+    send(client, id, method, params).await;
+    receive_response(client, id, GIT_FIXTURE_DEADLINE).await
+}
+
+pub(super) async fn receive_response(client: &mut Client, id: &str, deadline: Duration) -> Value {
+    loop {
+        let frame = receive_with_deadline(client, deadline).await;
+        if frame["id"] == id {
+            return frame;
+        }
+        assert_eq!(frame["type"], "event", "{frame}");
+    }
+}
+
+#[tokio::test]
+async fn removing_a_dirty_worktree_saves_only_its_changes() {
+    let root = repository();
+    let parent = tempfile::tempdir().unwrap();
+    let linked = parent.path().join("linked checkout");
+    git(
+        root.path(),
+        &["worktree", "add", "-b", "linked", linked.to_str().unwrap()],
+    );
+    let head = git(&linked, &["rev-parse", "HEAD"]);
+    fs::write(linked.join("file.txt"), "linked edit").unwrap();
+    git(&linked, &["add", "file.txt"]);
+    fs::write(linked.join("new"), "untracked").unwrap();
+    let state = state(root.path());
+    let id = state.repositories.read().await[0].summary.id.clone();
+    let (mut client, _, server) = socket(state, vec![SCOPE_REPOSITORY_OPERATE.into()]).await;
+    let params = json!({
+        "repositoryId": id, "worktreePath": linked, "expectedHead": head,
+        "expectedBranch": "linked", "deleteBranch": false, "stashBefore": true
+    });
+    let result = action_response(&mut client, "remove", METHOD_GIT_WORKTREE_REMOVE, params).await;
+    assert_eq!(result["ok"], true, "{result}");
+    assert!(!linked.exists());
+    assert_eq!(
+        git(root.path(), &["show", "refs/stash^2:file.txt"]),
+        "linked edit"
+    );
+    assert_eq!(git(root.path(), &["show", "refs/stash^3:new"]), "untracked");
+    assert_eq!(
+        fs::read_to_string(root.path().join("file.txt")).unwrap(),
+        "after\n"
+    );
+    close_socket(client, server).await;
+}
+
+#[tokio::test]
+async fn pull_reports_a_completed_fast_forward_separately_from_restoration_conflicts() {
+    let root = repository();
+    let path = root.path();
+    let parent = tempfile::tempdir().unwrap();
+    let upstream = parent.path().join("upstream");
+    git(path, &["worktree", "add", "-b", "upstream", upstream.to_str().unwrap()]);
+    fs::write(upstream.join("file.txt"), "incoming\n").unwrap();
+    git(&upstream, &["commit", "-am", "incoming"]);
+    git(path, &["branch", "--set-upstream-to=upstream", "main"]);
+    let head = git(path, &["rev-parse", "HEAD"]);
+    let target = git(&upstream, &["rev-parse", "HEAD"]);
+    let state = state(path);
+    let id = state.repositories.read().await[0].summary.id.clone();
+    let (mut client, _, server) = socket(state, vec![SCOPE_REPOSITORY_OPERATE.into()]).await;
+    let params = json!({
+        "repositoryId": id, "stashBefore": { "expectedHead": head, "expectedBranch": "main" }
+    });
+    let response = action_response(&mut client, "pull", METHOD_GIT_PULL, params).await;
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(response["result"]["snapshot"]["status"]["headOid"], target);
+    let issue = response["result"]["stashIssue"].as_str().unwrap();
+    assert!(issue.contains("Pull completed"), "{issue}");
+    assert_eq!(git(path, &["show", "refs/stash:file.txt"]), "after");
+    assert!(!git(path, &["ls-files", "-u"]).is_empty());
+    close_socket(client, server).await;
+}
+
+#[tokio::test]
+async fn stash_and_switch_checks_the_source_even_when_two_branches_share_a_tip() {
+    let root = repository();
+    let path = root.path();
+    git(path, &["branch", "topic"]);
+    git(path, &["add", "file.txt"]);
+    fs::write(path.join("new.txt"), "untracked").unwrap();
+    let head = git(path, &["rev-parse", "HEAD"]);
+    let state = state(path);
+    let id = state.repositories.read().await[0].summary.id.clone();
+    assert!(state
+        .info
+        .capabilities
+        .iter()
+        .any(|c| c == gitgui_protocol::CAPABILITY_GIT_STASH_BEFORE));
+    let (mut client, _, server) = socket(state, vec![SCOPE_REPOSITORY_OPERATE.into()]).await;
+    let params = |branch: &str| {
+        json!({
+            "repositoryId": id, "name": "topic", "merge": false,
+            "stashBefore": { "expectedHead": head, "expectedBranch": branch }
+        })
+    };
+    let stale = action_response(
+        &mut client,
+        "stale",
+        METHOD_GIT_BRANCH_SWITCH,
+        params("topic"),
+    )
+    .await;
+    assert_eq!(stale["ok"], false, "{stale}");
+    assert!(git(path, &["stash", "list"]).is_empty());
+    assert_eq!(git(path, &["show", ":file.txt"]), "after");
+    let switched = action_response(
+        &mut client,
+        "switch",
+        METHOD_GIT_BRANCH_SWITCH,
+        params("main"),
+    )
+    .await;
+    assert_eq!(switched["ok"], true, "{switched}");
+    assert_eq!(
+        switched["result"]["snapshot"]["status"]["currentBranch"],
+        "topic"
+    );
+    assert_eq!(
+        switched["result"]["snapshot"]["stashes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(git(path, &["status", "--porcelain"]).is_empty());
+    assert_eq!(git(path, &["show", "stash@{0}^2:file.txt"]), "after");
+    assert_eq!(git(path, &["show", "stash@{0}^3:new.txt"]), "untracked");
+    let empty = action_response(
+        &mut client,
+        "noop",
+        METHOD_GIT_STASH_PUSH,
+        json!({"repositoryId": id}),
+    )
+    .await;
+    assert_eq!(empty["result"]["noChanges"], true, "{empty}");
+    assert_eq!(
+        empty["result"]["snapshot"]["stashes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    close_socket(client, server).await;
+}
+
+#[tokio::test]
+async fn merge_can_stash_temporarily_and_restore_staging_over_rpc() {
+    let root = repository();
+    let path = root.path();
+    git(path, &["switch", "-c", "topic"]);
+    fs::write(path.join("topic.txt"), "integrated").unwrap();
+    git(path, &["add", "topic.txt"]);
+    git(path, &["commit", "-m", "Unrelated change"]);
+    let topic = git(path, &["rev-parse", "HEAD"]);
+    git(path, &["switch", "main"]);
+    git(path, &["add", "file.txt"]);
+    fs::write(path.join("file.txt"), "unstaged").unwrap();
+    let state = state(path);
+    let id = state.repositories.read().await[0].summary.id.clone();
+    let (mut client, _, server) = socket(
+        state,
+        vec![
+            SCOPE_REPOSITORY_OPERATE.into(),
+            SCOPE_REPOSITORY_READ.into(),
+        ],
+    )
+    .await;
+    let review = action_response(
+        &mut client,
+        "review",
+        gitgui_protocol::METHOD_GIT_INTEGRATION_REVIEW,
+        json!({"repositoryId": id, "targetRef": "refs/heads/topic"}),
+    )
+    .await;
+    let params = |stash: bool| json!({"repositoryId": id, "review": review["result"], "action": "merge", "autoStash": stash});
+    let blocked = action_response(
+        &mut client,
+        "normal",
+        gitgui_protocol::METHOD_GIT_INTEGRATION_START,
+        params(false),
+    )
+    .await;
+    assert_eq!(blocked["ok"], false);
+    let merged = action_response(
+        &mut client,
+        "protected",
+        gitgui_protocol::METHOD_GIT_INTEGRATION_START,
+        params(true),
+    )
+    .await;
+    assert_eq!(merged["ok"], true, "{merged}");
+    assert!(merged["result"]["failure"].is_null(), "{merged}");
+    assert!(merged["result"]["stashIssue"].is_null(), "{merged}");
+    assert_eq!(git(path, &["branch", "--show-current"]), "main");
+    assert_eq!(git(path, &["merge-base", "HEAD", &topic]), topic);
+    assert_eq!(git(path, &["show", "HEAD:topic.txt"]), "integrated");
+    assert!(git(path, &["stash", "list"]).is_empty());
+    assert_eq!(git(path, &["show", ":file.txt"]), "after");
+    assert_eq!(
+        fs::read_to_string(path.join("file.txt")).unwrap(),
+        "unstaged"
+    );
+    close_socket(client, server).await;
+}
+
+#[tokio::test]
+async fn stage_all_and_commit_refuses_to_expand_a_partial_selection() {
+    let root = repository();
+    let path = root.path();
+    fs::write(path.join("untracked.txt"), "new").unwrap();
+    let state = state(path);
+    let id = state.repositories.read().await[0].summary.id.clone();
+    let (mut client, _, server) = socket(state, vec![SCOPE_REPOSITORY_OPERATE.into()]).await;
+    let params = json!({"repositoryId": id, "summary": "Everything", "stageAll": true});
+    git(path, &["add", "file.txt"]);
+    let refused = action_response(&mut client, "refuse", METHOD_GIT_COMMIT, params.clone()).await;
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(git(path, &["diff", "--cached", "--name-only"]), "file.txt");
+    git(path, &["restore", "--staged", "file.txt"]);
+    let committed = action_response(&mut client, "commit", METHOD_GIT_COMMIT, params).await;
+    assert_eq!(committed["ok"], true, "{committed}");
+    assert_eq!(git(path, &["log", "-1", "--format=%s"]), "Everything");
+    assert_eq!(git(path, &["show", "HEAD:untracked.txt"]), "new");
+    assert!(git(path, &["status", "--porcelain"]).is_empty());
+    close_socket(client, server).await;
+}
+
+#[tokio::test]
+async fn conflict_review_is_read_only_and_resolving_requires_the_current_revision() {
+    use gitgui_protocol::{
+        METHOD_GIT_CONFLICT_RESOLVE as RESOLVE, METHOD_GIT_CONFLICT_REVIEW as REVIEW,
+    };
+    let root = repository();
+    let path = root.path();
+    git(path, &["config", "core.autocrlf", "false"]);
+    git(path, &["config", "rerere.enabled", "false"]);
+    let parent = tempfile::tempdir().unwrap();
+    let other = parent.path().join("other");
+    git(
+        path,
+        &["worktree", "add", "-b", "other", other.to_str().unwrap()],
+    );
+    fs::write(other.join("file.txt"), "incoming\n").unwrap();
+    git(&other, &["commit", "-am", "incoming"]);
+    git(path, &["commit", "-am", "local"]);
+    fs::write(path.join("draft.txt"), "private draft").unwrap();
+    let state = state(path);
+    let id = state.repositories.read().await[0].summary.id.clone();
+    let (mut client, _, server) = socket(
+        state.clone(),
+        vec![
+            SCOPE_REPOSITORY_OPERATE.into(),
+            SCOPE_REPOSITORY_READ.into(),
+        ],
+    )
+    .await;
+    let (mut reader, _, reader_server) = socket(state, vec![SCOPE_REPOSITORY_READ.into()]).await;
+    let review = action_response(
+        &mut client,
+        "prepare",
+        gitgui_protocol::METHOD_GIT_INTEGRATION_REVIEW,
+        json!({"repositoryId": id, "targetRef": "refs/heads/other"}),
+    )
+    .await;
+    let started = action_response(&mut client, "start", gitgui_protocol::METHOD_GIT_INTEGRATION_START,
+        json!({"repositoryId": id, "review": review["result"], "action": "merge", "autoStash": true})).await;
+    assert_eq!(started["result"]["state"]["kind"], "merge", "{started}");
+    assert!(!path.join("draft.txt").exists());
+    let params = json!({"repositoryId": id, "filePath": "file.txt"});
+    let read = action_response(&mut reader, "review", REVIEW, params.clone()).await;
+    assert_eq!(read["ok"], true, "{read}");
+    assert_eq!(read["result"]["base"], "before\n");
+    assert_eq!(read["result"]["ours"], "after\n");
+    assert_eq!(read["result"]["theirs"], "incoming\n");
+    assert_eq!(read["result"]["markerSize"], 7);
+    let mut resolution = json!({"repositoryId": id, "filePath": "file.txt",
+        "revision": read["result"]["revision"], "choice": "edited", "content": "combined\n"});
+    let denied = action_response(&mut reader, "deny", RESOLVE, resolution.clone()).await;
+    assert_eq!(denied["error"]["code"], error_codes::FORBIDDEN);
+    let invalid = action_response(
+        &mut client,
+        "escape",
+        REVIEW,
+        json!({"repositoryId":id, "filePath":"../file.txt"}),
+    )
+    .await;
+    assert_eq!(invalid["error"]["code"], error_codes::INVALID_PARAMS);
+    fs::write(path.join("file.txt"), "external edit\n").unwrap();
+    let stale = action_response(&mut client, "stale", RESOLVE, resolution.clone()).await;
+    assert_eq!(stale["ok"], false, "{stale}");
+    assert_eq!(
+        fs::read_to_string(path.join("file.txt")).unwrap(),
+        "external edit\n"
+    );
+    let fresh = action_response(&mut client, "reload", REVIEW, params).await;
+    resolution["revision"] = fresh["result"]["revision"].clone();
+    let resolved = action_response(&mut client, "resolve", RESOLVE, resolution.clone()).await;
+    assert_eq!(resolved["ok"], true, "{resolved}");
+    assert!(git(path, &["ls-files", "-u"]).is_empty());
+    assert_eq!(git(path, &["show", ":file.txt"]), "combined");
+    let repeated = action_response(&mut client, "duplicate", RESOLVE, resolution).await;
+    assert_eq!(repeated["ok"], false);
+    let finished = action_response(
+        &mut client,
+        "continue",
+        gitgui_protocol::METHOD_GIT_INTEGRATION_RECOVER,
+        json!({"repositoryId": id, "kind":"merge", "action":"continue"}),
+    )
+    .await;
+    assert_eq!(finished["ok"], true, "{finished}");
+    assert!(finished["result"]["failure"].is_null(), "{finished}");
+    assert_eq!(git(path, &["show", "HEAD:file.txt"]), "combined");
+    assert_eq!(
+        fs::read_to_string(path.join("draft.txt")).unwrap(),
+        "private draft"
+    );
+    assert!(git(path, &["stash", "list"]).is_empty());
+    reader.close(None).await.unwrap();
+    client.close(None).await.unwrap();
+    reader_server.abort();
+    server.abort();
 }

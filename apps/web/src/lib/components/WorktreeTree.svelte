@@ -1,11 +1,15 @@
 <script lang="ts">
   import { FileTree } from "@pierre/trees";
   import { onMount } from "svelte";
-  import type { CommitInfo, WorktreeInfo } from "$lib/types/repository";
+  import type { CommitInfo, WorktreeInfo } from "@gitgui/contracts";
   import TreeDetailsHoverCard from "./TreeDetailsHoverCard.svelte";
   import WorktreeHoverDetails from "./WorktreeHoverDetails.svelte";
   import { dismissContextMenu, showContextMenu } from "$lib/contextMenu";
   import { worktreeMenuItems } from "$lib/workspace/worktree-menu";
+  import {
+    getExpandedPaths, getTreeHeight, highlightMenuRow, normalizePath,
+    treeBaseCSS, treeFileRow, treeKeyboardRow, treeTruncationCSS,
+  } from "./sidebar-tree";
 
   type Props = {
     worktrees: WorktreeInfo[];
@@ -68,7 +72,7 @@
       return;
     }
 
-    tree = new FileTree({
+    const currentTree = new FileTree({
       id: treeId,
       paths: treePaths,
       initialExpansion: "open",
@@ -101,61 +105,11 @@
           white-space: nowrap;
         }
 
-        [data-file-tree-virtualized-scroll="true"] {
-          scrollbar-gutter: auto;
-        }
-
-        [data-type="item"][data-item-focused="true"]::before,
-        [data-type="item"]:focus-visible::before {
-          outline: none;
-        }
-
-        [data-item-section="content"] {
-          flex: 1 1 auto;
-          min-width: 0;
-          white-space: nowrap;
-        }
-
-        [data-item-section="content"] > [data-truncate-group-container="middle"] {
-          display: block;
-          min-width: 0;
-          max-width: 100%;
-          overflow: hidden;
-          text-overflow: ellipsis;
-          white-space: nowrap !important;
-        }
-
-        [data-item-section="content"] > [data-truncate-group-container="middle"] > div,
-        [data-item-section="content"] > [data-truncate-group-container="middle"] [data-truncate-container],
-        [data-item-section="content"] > [data-truncate-group-container="middle"] [data-truncate-grid],
-        [data-item-section="content"] > [data-truncate-group-container="middle"] [data-truncate-grid] > div:not([data-truncate-marker-cell]):not([data-truncate-fill]) {
-          display: contents;
-        }
-
-        [data-item-section="content"] > [data-truncate-group-container="middle"] [data-truncate-content="visible"] {
-          display: inline;
-          direction: ltr;
-          white-space: nowrap !important;
-        }
-
-        [data-item-section="content"] > [data-truncate-group-container="middle"] [data-truncate-content="visible"] > span {
-          unicode-bidi: normal;
-        }
-
-        [data-item-section="content"] > [data-truncate-group-container="middle"] [data-truncate-content="overflow"],
-        [data-item-section="content"] > [data-truncate-group-container="middle"] [data-truncate-marker-cell],
-        [data-item-section="content"] > [data-truncate-group-container="middle"] [data-truncate-fill] {
-          display: none;
-        }
+        ${treeBaseCSS}
+        ${treeTruncationCSS}
 
         [data-item-section="decoration"] > span {
-          opacity: 0;
-          transition: color .12s, opacity .12s;
-        }
-
-        [data-type="item"]:hover [data-item-section="decoration"] > span,
-        [data-item-section="decoration"] > span:has([data-icon-name="gitgui-current-worktree"]) {
-          opacity: 1;
+          transition: color .12s;
         }
 
         [data-type="item"]:hover [data-item-section="decoration"] {
@@ -164,14 +118,15 @@
       `,
       renderRowDecoration,
     });
-    tree.render({ fileTreeContainer: host });
-    syncTreeHeight(tree);
-    const unsubscribe = tree.subscribe(() => syncTreeHeight(tree!));
+    tree = currentTree;
+    currentTree.render({ fileTreeContainer: host });
+    treeHeight = getTreeHeight(currentTree);
+    const unsubscribe = currentTree.subscribe(() => { treeHeight = getTreeHeight(currentTree); });
 
     return () => {
       dismissContextMenu(contextMenuOwner);
       unsubscribe();
-      tree?.cleanUp();
+      currentTree.cleanUp();
       tree = null;
     };
   });
@@ -190,13 +145,8 @@
     currentTree.resetPaths(treePaths, {
       initialExpandedPaths: expandedPaths,
     });
-    syncTreeHeight(currentTree);
     lastTreeSignature = signature;
   });
-
-  function syncTreeHeight(currentTree: FileTree) {
-    treeHeight = Math.max(1, currentTree.getVisibleCount()) * currentTree.getItemHeight();
-  }
 
   function renderRowDecoration({ item, row }: { item: { path: string }; row: { kind: string } }) {
     if (row.kind !== "file") {
@@ -215,15 +165,8 @@
   }
 
   function handleTreeDoubleClick(event: MouseEvent) {
-    const eventPath = event.composedPath();
-    const item = eventPath.find(
-      (value) => value instanceof Element && value.getAttribute("data-type") === "item",
-    );
-    if (
-      event.button !== 0 ||
-      !(item instanceof Element) ||
-      item.getAttribute("data-item-type") !== "file"
-    ) {
+    const item = treeFileRow(event.composedPath());
+    if (event.button !== 0 || !item) {
       return;
     }
 
@@ -237,23 +180,12 @@
     onSwitchWorktree?.(worktree.path);
   }
 
-  function contextRow(event: Event) {
-    return event.composedPath().find((value): value is HTMLElement => value instanceof HTMLElement && value.getAttribute("data-type") === "item" && value.getAttribute("data-item-type") === "file");
-  }
-
   function openContextMenu(row: HTMLElement, position: { x: number; y: number }) {
     const worktree = worktreeByPath.get(normalizePath(row.getAttribute("data-item-path") ?? ""));
     if (!worktree) return;
     const key = contextKey;
     const menu = showContextMenu(worktreeMenuItems(worktree, { canRename: canRenameBranch, canRemove: canRemoveWorktree, canDeleteBranch, canOpenInNewTab: Boolean(onOpenWorktreeInNewTab) }), position, contextMenuOwner, { width: 320 });
-    // Keep the menu target visible through refreshes and virtualized row replacements.
-    const treePath = row.dataset.itemPath ?? "";
-    const highlight = document.createElement("style");
-    highlight.textContent = `[data-type="item"][data-item-path="${CSS.escape(treePath)}"] {
-      background-color: var(--trees-bg-muted);
-      --truncate-marker-background-overlay-color: var(--trees-bg-muted);
-    }`;
-    host?.shadowRoot?.appendChild(highlight);
+    const highlight = highlightMenuRow(host, row.dataset.itemPath ?? "");
 
     void menu.then((selected) => {
       highlight.remove();
@@ -266,7 +198,7 @@
   }
 
   function handleContextMenu(event: MouseEvent) {
-    const row = contextRow(event);
+    const row = treeFileRow(event.composedPath());
     if (!row) return;
     event.preventDefault();
     openContextMenu(row, { x: event.clientX, y: event.clientY });
@@ -274,7 +206,7 @@
 
   function handleContextKey(event: KeyboardEvent) {
     if ((event.key === "Enter" || event.key === " ") && !event.repeat && !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey) {
-      const row = contextRow(event) ?? host?.shadowRoot?.querySelector<HTMLElement>('[data-item-focused="true"][data-item-type="file"]');
+      const row = treeKeyboardRow(event, host);
       const worktree = row && worktreeByPath.get(normalizePath(row.getAttribute("data-item-path") ?? ""));
       if (!worktree || !onSwitchWorktree) return;
       event.preventDefault();
@@ -283,7 +215,7 @@
       return;
     }
     if (event.key !== "ContextMenu" && event.key !== "Apps" && !(event.shiftKey && event.key === "F10")) return;
-    const row = contextRow(event) ?? host?.querySelector<HTMLElement>('[data-item-focused="true"][data-item-type="file"]');
+    const row = treeKeyboardRow(event, host);
     if (!row) return;
     event.preventDefault();
     event.stopPropagation();
@@ -291,29 +223,19 @@
     openContextMenu(row, { x: rect.left, y: rect.bottom });
   }
 
-  function normalizePath(path: string) {
-    return path.replace(/\/$/, "");
-  }
-
-  function getExpandedPaths(currentTree: FileTree) {
-    const visibleCount = currentTree.getVisibleCount();
-    if (!visibleCount) {
-      return [];
-    }
-
-    return currentTree
-      .getVisibleRows(0, visibleCount - 1)
-      .filter((row) => row.kind === "directory" && row.isExpanded)
-      .map((row) => row.path);
-  }
-
   function createEntries(currentWorktrees: WorktreeInfo[]): WorktreeEntry[] {
+    // Pierre cannot use the same path for a branch row and a synthetic folder.
+    const branchRoots = new Set(currentWorktrees.map(({ branch }) => branch?.split("/", 1)[0]));
+    let detachedFolder = "detached";
+    for (let suffix = 2; branchRoots.has(detachedFolder); suffix++) {
+      detachedFolder = `detached-${suffix}`;
+    }
     const usedPaths = new Set<string>();
 
     return [...currentWorktrees]
       .sort((left, right) => worktreeLabel(left).localeCompare(worktreeLabel(right)))
       .map((worktree) => {
-        const basePath = worktree.branch ?? `detached/${pathBasename(worktree.path) || "worktree"}`;
+        const basePath = worktree.branch ?? `${detachedFolder}/${pathBasename(worktree.path) || "worktree"}`;
         let path = basePath;
         let suffix = 2;
         while (usedPaths.has(path)) {

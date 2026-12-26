@@ -78,9 +78,8 @@ impl WorkGate {
     }
     pub async fn drained(&self) {
         loop {
+            // notify_waiters broadcasts to futures created before the count check.
             let changed = self.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
             if self
                 .activity
                 .lock()
@@ -108,6 +107,11 @@ pub struct Input {
     command: Option<String>,
 }
 
+const MALFORMED_INPUT: Input = Input {
+    id: String::new(),
+    command: None,
+};
+
 #[derive(Serialize)]
 struct Reply<'a> {
     id: &'a str,
@@ -125,16 +129,7 @@ pub fn read_line(reader: &mut impl BufRead, limit: usize) -> io::Result<Option<V
     loop {
         let available = reader.fill_buf()?;
         if available.is_empty() {
-            return if overflow {
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "input line too long",
-                ))
-            } else if line.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(line))
-            };
+            break;
         }
         let end = available.iter().position(|b| *b == b'\n').map(|n| n + 1);
         let count = end.unwrap_or(available.len());
@@ -143,20 +138,22 @@ pub fn read_line(reader: &mut impl BufRead, limit: usize) -> io::Result<Option<V
                 line.extend_from_slice(&available[..count]);
             } else {
                 overflow = true;
-                line.clear();
             }
         }
         reader.consume(count);
         if end.is_some() {
-            return if overflow {
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "input line too long",
-                ))
-            } else {
-                Ok(Some(line))
-            };
+            break;
         }
+    }
+    if overflow {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "input line too long",
+        ))
+    } else if line.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(line))
     }
 }
 
@@ -172,10 +169,7 @@ fn parse(line: &[u8]) -> Input {
                 command: Some(command.command),
             }
         }
-        _ => Input {
-            id: String::new(),
-            command: None,
-        },
+        _ => MALFORMED_INPUT,
     }
 }
 
@@ -186,10 +180,7 @@ pub fn read_input(mut reader: impl BufRead, sender: mpsc::Sender<Input>) {
         let input = match read_line(&mut reader, MAX_LINE_BYTES) {
             Ok(Some(line)) => parse(&line),
             Ok(None) => return,
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => Input {
-                id: String::new(),
-                command: None,
-            },
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => MALFORMED_INPUT,
             Err(_) => return,
         };
         if sender.blocking_send(input).is_err() {
@@ -268,8 +259,8 @@ mod tests {
     use super::run;
     use super::*;
     use crate::*;
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::{connect_async, tungstenite::Message};
+    use futures_util::StreamExt;
+    use tokio_tungstenite::connect_async;
 
     struct Output {
         buffer: Vec<u8>,
@@ -402,28 +393,32 @@ mod tests {
         task.abort();
     }
 
+    #[test]
+    fn bounded_lines_consume_overflow_and_handle_unterminated_eof() {
+        let mut reader = io::BufReader::with_capacity(2, &b"1234\n123\nlast"[..]);
+        assert_eq!(
+            read_line(&mut reader, 4).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(read_line(&mut reader, 4).unwrap().unwrap(), b"123\n");
+        assert_eq!(read_line(&mut reader, 4).unwrap().unwrap(), b"last");
+        assert!(read_line(&mut reader, 4).unwrap().is_none());
+        let mut reader = io::BufReader::with_capacity(2, &b"12345"[..]);
+        assert_eq!(
+            read_line(&mut reader, 4).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(read_line(&mut reader, 4).unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn malformed_unknown_and_oversized_input_is_bounded_and_recovers() {
         let mut bytes = vec![b'x'; MAX_LINE_BYTES * 4];
         bytes.extend_from_slice(b"\n{bad}\n{\"id\":\"unknown\",\"command\":\"other\"}\n{\"id\":\"ok\",\"command\":\"resume\"}\n");
-        let (tx, rx) = mpsc::channel(16);
+        let (tx, mut output, task) = controller(state(), Duration::from_secs(1));
         std::thread::spawn(move || read_input(io::Cursor::new(bytes), tx))
             .join()
             .unwrap();
-        let (output_tx, mut output) = mpsc::unbounded_channel();
-        let state = state();
-        let task = tokio::spawn(async move {
-            run(
-                &state,
-                rx,
-                Output {
-                    buffer: Vec::new(),
-                    tx: output_tx,
-                },
-                Duration::from_secs(1),
-            )
-            .await;
-        });
         for id in ["", "", "unknown"] {
             let response = response(&mut output).await;
             assert_eq!(response["id"], id);
@@ -442,12 +437,7 @@ mod tests {
     #[tokio::test]
     async fn disconnected_mutation_drains_and_admission_is_hostwide() {
         let root = tempfile::tempdir().unwrap();
-        assert!(std::process::Command::new("git")
-            .args(["init", "--quiet"])
-            .current_dir(root.path())
-            .status()
-            .unwrap()
-            .success());
+        rpc_tests::git(root.path(), &["init", "--quiet"]);
         std::fs::write(root.path().join("file.txt"), "content").unwrap();
         let server = start(ServerConfig {
             repository_paths: vec![root.path().display().to_string()],
@@ -464,7 +454,13 @@ mod tests {
         first.next().await.unwrap().unwrap();
         let (mut second, _) = connect_async(&url).await.unwrap();
         second.next().await.unwrap().unwrap();
-        first.send(Message::Text(json!({"id":"slow", "method":METHOD_GIT_STAGE, "params":{"repositoryId":id,"paths":["file.txt"]}}).to_string().into())).await.unwrap();
+        rpc_tests::send(
+            &mut first,
+            "slow",
+            METHOD_GIT_STAGE,
+            json!({"repositoryId": id, "paths": ["file.txt"]}),
+        )
+        .await;
         // The dispatcher has cloned the repository lock and is waiting on it.
         // Watcher work can also hold host permits, so count alone is insufficient.
         wait_until(|| Arc::strong_count(&mutation) >= 4).await;
@@ -481,26 +477,13 @@ mod tests {
             ("mutation", METHOD_GIT_STAGE),
             ("catalog", METHOD_REPOSITORIES_REMOVE),
         ] {
-            second
-                .send(Message::Text(
-                    json!({"id":id,"method":method,"params":{}})
-                        .to_string()
-                        .into(),
-                ))
-                .await
-                .unwrap();
-            loop {
-                let frame = tokio::time::timeout(Duration::from_secs(5), second.next())
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .unwrap();
-                let value: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
-                if value["id"] == id {
-                    assert_eq!(value["error"]["code"], error_codes::SERVER_BUSY);
-                    break;
-                }
-            }
+            let value = tokio::time::timeout(
+                Duration::from_secs(5),
+                rpc_tests::action_response(&mut second, id, method, json!({})),
+            )
+            .await
+            .unwrap();
+            assert_eq!(value["error"]["code"], error_codes::SERVER_BUSY);
         }
         drop(lock);
         assert_eq!(response(&mut output).await["ok"], true);

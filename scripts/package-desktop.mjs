@@ -39,9 +39,7 @@ async function main() {
   await mkdir(dirname(output), { recursive: true });
   await mkdir(output);
   for (const directory of ["apps/desktop/dist", "packages/ssh/dist", "packages/contracts/dist"]) {
-    const path = resolve(root, directory);
-    if (path !== join(root, ...directory.split("/"))) throw new Error("Invalid build output path");
-    await rm(path, { recursive: true, force: true });
+    await rm(join(root, directory), { recursive: true, force: true });
   }
   run(process.execPath, [join(root, "scripts/prepare-gitgui-server.mjs"), "--release"]);
   run(process.execPath, [process.env.npm_execpath, "run", "build"]);

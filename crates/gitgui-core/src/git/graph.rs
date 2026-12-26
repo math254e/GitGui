@@ -6,6 +6,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 const INDEX_NODE: &str = "__gitgui_index__";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(test, derive(PartialEq))]
 #[serde(rename_all = "camelCase")]
 pub struct CommitGraph {
     pub commits: Vec<GraphCommit>,
@@ -15,6 +16,7 @@ pub struct CommitGraph {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(test, derive(PartialEq))]
 #[serde(rename_all = "camelCase")]
 pub struct GraphCommit {
     pub hash: String,
@@ -23,6 +25,7 @@ pub struct GraphCommit {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(test, derive(PartialEq))]
 #[serde(rename_all = "camelCase")]
 pub struct GraphEdge {
     pub from: String,
@@ -37,6 +40,13 @@ pub enum GraphEdgeType {
     Merge,
 }
 
+pub(super) fn index_commits(commits: &[CommitInfo]) -> HashMap<&str, &CommitInfo> {
+    commits
+        .iter()
+        .map(|commit| (commit.hash.as_str(), commit))
+        .collect()
+}
+
 /// Produces a deterministic temporal topological order.
 ///
 /// Recent commits are considered first, but children are always emitted before
@@ -45,11 +55,8 @@ pub enum GraphEdgeType {
 pub(crate) fn sort_commits(mut commits: Vec<CommitInfo>) -> Vec<CommitInfo> {
     commits.sort_by(compare_commits);
 
-    let commit_by_hash: HashMap<&str, &CommitInfo> = commits
-        .iter()
-        .map(|commit| (commit.hash.as_str(), commit))
-        .collect();
-    let children = build_children(&commits);
+    let commit_by_hash = index_commits(&commits);
+    let children = build_children(&commits, &commit_by_hash);
     let mut sorted = Vec::with_capacity(commits.len());
     let mut seen = HashSet::with_capacity(commits.len());
 
@@ -62,9 +69,7 @@ pub(crate) fn sort_commits(mut commits: Vec<CommitInfo>) -> Vec<CommitInfo> {
 
         while let Some((hash, expanded)) = stack.pop() {
             if expanded {
-                if let Some(commit) = commit_by_hash.get(hash) {
-                    sorted.push((*commit).clone());
-                }
+                sorted.push(commit_by_hash[hash].clone());
                 continue;
             }
 
@@ -91,11 +96,8 @@ pub(crate) fn sort_commits(mut commits: Vec<CommitInfo>) -> Vec<CommitInfo> {
 /// semantics. Empty lane slots are retained and reused; active lanes never
 /// shift merely because another branch ends.
 pub(crate) fn build_commit_graph(commits: &[CommitInfo], head_hash: Option<&str>) -> CommitGraph {
-    let children = build_children(commits);
-    let commit_by_hash: HashMap<&str, &CommitInfo> = commits
-        .iter()
-        .map(|commit| (commit.hash.as_str(), commit))
-        .collect();
+    let commit_by_hash = index_commits(commits);
+    let children = build_children(commits, &commit_by_hash);
     let row_by_hash: HashMap<&str, usize> = commits
         .iter()
         .enumerate()
@@ -104,18 +106,10 @@ pub(crate) fn build_commit_graph(commits: &[CommitInfo], head_hash: Option<&str>
     let head_hash = head_hash.filter(|hash| row_by_hash.contains_key(*hash));
     let mut positions: HashMap<String, (usize, usize)> = HashMap::with_capacity(commits.len());
     let mut graph_commits = Vec::with_capacity(commits.len());
-    let mut branches: Vec<Option<String>> = if head_hash.is_some() {
-        vec![Some(INDEX_NODE.to_string())]
-    } else {
-        Vec::new()
-    };
+    // Reserve lane zero for the index until the visible HEAD replaces it.
+    let mut lane_in_use = vec![true; usize::from(head_hash.is_some())];
     let mut active_nodes: HashMap<String, HashSet<usize>> = HashMap::new();
     let mut expirations: BinaryHeap<Reverse<(usize, String)>> = BinaryHeap::new();
-
-    if let Some(head_hash) = head_hash {
-        active_nodes.insert(INDEX_NODE.to_string(), HashSet::new());
-        expirations.push(Reverse((row_by_hash[head_hash], INDEX_NODE.to_string())));
-    }
 
     for (index, commit) in commits.iter().enumerate() {
         let row = index + 1;
@@ -124,26 +118,10 @@ pub(crate) fn build_commit_graph(commits: &[CommitInfo], head_hash: Option<&str>
             .get(commit_hash)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let branch_children: Vec<&str> = child_hashes
+        let (branch_children, merge_children): (Vec<_>, Vec<_>) = child_hashes
             .iter()
             .map(String::as_str)
-            .filter(|child_hash| {
-                commit_by_hash
-                    .get(child_hash)
-                    .and_then(|child| child.parents.first())
-                    .is_some_and(|first_parent| first_parent == commit_hash)
-            })
-            .collect();
-        let merge_children: Vec<&str> = child_hashes
-            .iter()
-            .map(String::as_str)
-            .filter(|child_hash| {
-                commit_by_hash
-                    .get(child_hash)
-                    .and_then(|child| child.parents.first())
-                    .is_some_and(|first_parent| first_parent != commit_hash)
-            })
-            .collect();
+            .partition(|child| commit_by_hash[*child].parents[0] == commit_hash);
         let forbidden_lanes =
             forbidden_lanes_for_merge_children(&merge_children, &positions, &active_nodes);
 
@@ -162,16 +140,14 @@ pub(crate) fn build_commit_graph(commits: &[CommitInfo], head_hash: Option<&str>
         };
 
         let lane = if let Some((_, replace_lane)) = commit_to_replace {
-            branches[replace_lane] = Some(commit_hash.to_string());
+            lane_in_use[replace_lane] = true;
             replace_lane
-        } else if let Some(child_hash) = child_hashes.first() {
-            let near_lane = positions
-                .get(child_hash)
-                .map(|(_, lane)| *lane)
-                .unwrap_or(0);
-            insert_commit_near_lane(&mut branches, commit_hash, near_lane, &forbidden_lanes)
         } else {
-            insert_commit_near_lane(&mut branches, commit_hash, 0, &HashSet::new())
+            let near_lane = child_hashes
+                .first()
+                .and_then(|hash| positions.get(hash))
+                .map_or(0, |(_, lane)| *lane);
+            insert_commit_near_lane(&mut lane_in_use, near_lane, &forbidden_lanes)
         };
 
         while let Some(Reverse((remove_row, node_hash))) = expirations.peek() {
@@ -211,12 +187,12 @@ pub(crate) fn build_commit_graph(commits: &[CommitInfo], head_hash: Option<&str>
             }
 
             if let Some((_, child_lane)) = positions.get(*child_hash) {
-                branches[*child_lane] = None;
+                lane_in_use[*child_lane] = false;
             }
         }
 
         if commit.parents.is_empty() {
-            branches[lane] = None;
+            lane_in_use[lane] = false;
         }
 
         positions.insert(commit_hash.to_string(), (row, lane));
@@ -233,7 +209,7 @@ pub(crate) fn build_commit_graph(commits: &[CommitInfo], head_hash: Option<&str>
     CommitGraph {
         commits: graph_commits,
         edges,
-        width: branches.len().max(1),
+        width: lane_in_use.len().max(1),
         head_lane,
     }
 }
@@ -245,12 +221,10 @@ fn compare_commits(first: &CommitInfo, second: &CommitInfo) -> std::cmp::Orderin
         .then_with(|| first.hash.cmp(&second.hash))
 }
 
-fn build_children(commits: &[CommitInfo]) -> HashMap<String, Vec<String>> {
-    let known_hashes: HashSet<&str> = commits.iter().map(|commit| commit.hash.as_str()).collect();
-    let commit_by_hash: HashMap<&str, &CommitInfo> = commits
-        .iter()
-        .map(|commit| (commit.hash.as_str(), commit))
-        .collect();
+fn build_children(
+    commits: &[CommitInfo],
+    commit_by_hash: &HashMap<&str, &CommitInfo>,
+) -> HashMap<String, Vec<String>> {
     let mut children: HashMap<String, Vec<String>> = commits
         .iter()
         .map(|commit| (commit.hash.clone(), Vec::new()))
@@ -258,11 +232,8 @@ fn build_children(commits: &[CommitInfo]) -> HashMap<String, Vec<String>> {
 
     for commit in commits {
         for parent_hash in &commit.parents {
-            if known_hashes.contains(parent_hash.as_str()) {
-                children
-                    .entry(parent_hash.clone())
-                    .or_default()
-                    .push(commit.hash.clone());
+            if let Some(child_hashes) = children.get_mut(parent_hash) {
+                child_hashes.push(commit.hash.clone());
             }
         }
     }
@@ -301,34 +272,28 @@ fn forbidden_lanes_for_merge_children(
 }
 
 fn insert_commit_near_lane(
-    branches: &mut Vec<Option<String>>,
-    commit_hash: &str,
+    lane_in_use: &mut Vec<bool>,
     lane: usize,
     forbidden_lanes: &HashSet<usize>,
 ) -> usize {
-    if branches.is_empty() {
-        branches.push(Some(commit_hash.to_string()));
-        return 0;
-    }
-
     let mut distance = 1;
 
-    while lane >= distance || lane + distance < branches.len() {
+    while lane >= distance || lane + distance < lane_in_use.len() {
         let right_lane = lane + distance;
 
-        if right_lane < branches.len()
-            && branches[right_lane].is_none()
+        if right_lane < lane_in_use.len()
+            && !lane_in_use[right_lane]
             && !forbidden_lanes.contains(&right_lane)
         {
-            branches[right_lane] = Some(commit_hash.to_string());
+            lane_in_use[right_lane] = true;
             return right_lane;
         }
 
         if lane >= distance {
             let left_lane = lane - distance;
 
-            if branches[left_lane].is_none() && !forbidden_lanes.contains(&left_lane) {
-                branches[left_lane] = Some(commit_hash.to_string());
+            if !lane_in_use[left_lane] && !forbidden_lanes.contains(&left_lane) {
+                lane_in_use[left_lane] = true;
                 return left_lane;
             }
         }
@@ -336,8 +301,8 @@ fn insert_commit_near_lane(
         distance += 1;
     }
 
-    branches.push(Some(commit_hash.to_string()));
-    branches.len() - 1
+    lane_in_use.push(true);
+    lane_in_use.len() - 1
 }
 
 fn build_graph_edges(
@@ -347,10 +312,6 @@ fn build_graph_edges(
     let mut edges = Vec::new();
 
     for commit in commits {
-        if !positions.contains_key(&commit.hash) {
-            continue;
-        }
-
         for (parent_index, parent_hash) in commit.parents.iter().enumerate() {
             if !positions.contains_key(parent_hash) {
                 continue;
@@ -372,17 +333,27 @@ fn build_graph_edges(
 }
 
 #[cfg(test)]
+pub(super) fn commit(hash: &str, parents: &[&str], timestamp: i64) -> CommitInfo {
+    CommitInfo {
+        hash: hash.to_string(),
+        parents: parents.iter().map(|parent| parent.to_string()).collect(),
+        author: "Test Author".to_string(),
+        timestamp,
+        message: format!("Commit {hash}"),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn commit(hash: &str, parents: &[&str], timestamp: i64) -> CommitInfo {
-        CommitInfo {
-            hash: hash.to_string(),
-            parents: parents.iter().map(|parent| parent.to_string()).collect(),
-            author: "Test Author".to_string(),
-            timestamp,
-            message: format!("Commit {hash}"),
-        }
+    fn diamond() -> Vec<CommitInfo> {
+        vec![
+            commit("a", &[], 1),
+            commit("b", &["a"], 2),
+            commit("c", &["a"], 3),
+            commit("m", &["b", "c"], 4),
+        ]
     }
 
     fn graph_commit<'a>(graph: &'a CommitGraph, hash: &str) -> &'a GraphCommit {
@@ -495,12 +466,7 @@ mod tests {
 
     #[test]
     fn places_branch_in_second_lane_and_rejoins_after_merge() {
-        let commits = sort_commits(vec![
-            commit("a", &[], 1),
-            commit("b", &["a"], 2),
-            commit("c", &["a"], 3),
-            commit("m", &["b", "c"], 4),
-        ]);
+        let commits = sort_commits(diamond());
         let graph = build_commit_graph(&commits, Some("m"));
 
         assert_eq!(graph_commit(&graph, "m").lane, 0);
@@ -513,12 +479,7 @@ mod tests {
 
     #[test]
     fn marks_first_parent_edges_as_normal_and_other_parent_edges_as_merge() {
-        let commits = sort_commits(vec![
-            commit("a", &[], 1),
-            commit("b", &["a"], 2),
-            commit("c", &["a"], 3),
-            commit("m", &["b", "c"], 4),
-        ]);
+        let commits = sort_commits(diamond());
         let graph = build_commit_graph(&commits, Some("m"));
 
         assert_eq!(
@@ -542,7 +503,9 @@ mod tests {
     #[test]
     fn reuses_empty_lanes_without_shifting_active_lanes() {
         let commits = sort_commits(vec![
-            commit("a", &[], 1),
+            commit("root", &[], -1),
+            commit("side", &["root"], 0),
+            commit("a", &["root"], 1),
             commit("b", &["a"], 2),
             commit("c", &["a"], 3),
             commit("d", &["b"], 4),
@@ -556,6 +519,9 @@ mod tests {
         assert_eq!(graph_commit(&graph, "d").lane, 0);
         assert_eq!(graph_commit(&graph, "c").lane, 1);
         assert_eq!(graph_commit(&graph, "a").lane, 0);
+        assert_eq!(graph_commit(&graph, "side").lane, 1);
+        assert_eq!(graph_commit(&graph, "root").lane, 0);
+        assert_eq!(graph.width, 2);
         assert_graph_invariants(&commits, &graph);
     }
 
@@ -581,12 +547,7 @@ mod tests {
 
     #[test]
     fn output_is_stable_for_permuted_input() {
-        let first = vec![
-            commit("a", &[], 1),
-            commit("b", &["a"], 2),
-            commit("c", &["a"], 3),
-            commit("m", &["b", "c"], 4),
-        ];
+        let first = diamond();
         let second = vec![
             first[2].clone(),
             first[0].clone(),

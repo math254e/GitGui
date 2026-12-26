@@ -8,7 +8,9 @@
  * - T3 Code talks to its own `HttpApi` groups; the GitGui server speaks plain
  *   JSON over a fixed REST surface, so the group client is replaced by a
  *   request/response helper that decodes one schema per endpoint.
- * - The request deadline includes success/error body decoding.
+ * - Only request execution maps HttpClient errors. The deadline covers the
+ *   request and both body decoders. Success JSON and schema errors retain
+ *   their original cause under RemoteEnvironmentAuthInvalidJsonError.
  * - Error bodies are schema-decoded; missing optional auth reasons are omitted.
  * - Environment HTTP requests reject redirects so discovery and bearer tokens
  *   cannot leave the endpoint selected and identity-checked by the client.
@@ -22,7 +24,6 @@ import {
   EnvironmentRequestInvalidError,
   EnvironmentResourceNotFoundError,
   EnvironmentScopeRequiredError,
-  isEnvironmentHttpCommonError,
   type EnvironmentHttpCommonError,
 } from "@gitgui/contracts/environment";
 import * as Data from "effect/Data";
@@ -32,7 +33,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { FetchHttpClient, HttpClient, HttpClientError } from "effect/http";
+import { FetchHttpClient, type HttpClient, type HttpClientError } from "effect/http";
 import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
@@ -187,6 +188,25 @@ const decodeErrorBody = (
     Effect.catch(() => Effect.succeed(null)),
   );
 
+const invalidResponse = (requestUrl: string, cause: unknown) =>
+  new RemoteEnvironmentAuthInvalidJsonError({
+    message: `Remote environment endpoint returned an invalid response from ${requestUrl}.`,
+    cause,
+  });
+
+const mapTransportError = (requestUrl: string, cause: HttpClientError.HttpClientError) => {
+  const { response } = cause;
+  if (response !== undefined) {
+    return response.status < 200 || response.status >= 300
+      ? new RemoteEnvironmentAuthUndeclaredStatusError(requestUrl, response.status)
+      : invalidResponse(requestUrl, cause);
+  }
+  return new RemoteEnvironmentAuthFetchError({
+    message: `Failed to fetch remote environment endpoint ${requestUrl} (${String(cause)}).`,
+    cause,
+  });
+};
+
 /**
  * Runs one environment HTTP request and decodes its JSON body.
  *
@@ -208,30 +228,16 @@ export const executeEnvironmentHttpRequest = <S extends Schema.Top>(
   HttpClient.HttpClient | S["DecodingServices"]
 > =>
   request.pipe(
+    Effect.mapError((cause) => mapTransportError(requestUrl, cause)),
     Effect.flatMap((response) =>
       Effect.gen(function* () {
         if (response.status < 200 || response.status >= 300) {
           const body = yield* decodeErrorBody(response);
           return yield* Effect.fail(mapGitGuiErrorStatus(response.status, body));
         }
-        const raw = yield* boundedJson(response).pipe(
-          Effect.catch((cause) =>
-            Effect.fail(
-              new RemoteEnvironmentAuthInvalidJsonError({
-                message: `Remote environment endpoint returned an invalid response from ${requestUrl}.`,
-                cause,
-              }),
-            ),
-          ),
-        );
-        return yield* Schema.decodeUnknownEffect(schema)(raw).pipe(
-          Effect.mapError(
-            (cause) =>
-              new RemoteEnvironmentAuthInvalidJsonError({
-                message: `Remote environment endpoint returned an invalid response from ${requestUrl}.`,
-                cause,
-              }),
-          ),
+        return yield* boundedJson(response).pipe(
+          Effect.flatMap(Schema.decodeUnknownEffect(schema)),
+          Effect.mapError((cause) => invalidResponse(requestUrl, cause)),
         );
       }),
     ),
@@ -242,45 +248,4 @@ export const executeEnvironmentHttpRequest = <S extends Schema.Top>(
         onSome: Effect.succeed,
       }),
     ),
-    Effect.catch((cause) => failRemoteRequest(requestUrl, cause)),
   );
-
-const failRemoteRequest = (
-  requestUrl: string,
-  cause: unknown,
-): Effect.Effect<never, RemoteEnvironmentRequestError> => {
-  if (cause instanceof RemoteEnvironmentAuthTimeoutError || cause instanceof RemoteEnvironmentAuthInvalidJsonError) {
-    return Effect.fail(cause);
-  }
-  if (isEnvironmentHttpCommonError(cause)) {
-    return Effect.fail(cause);
-  }
-  if (Schema.isSchemaError(cause)) {
-    return Effect.fail(
-      new RemoteEnvironmentAuthInvalidJsonError({
-        message: `Remote environment endpoint returned an invalid response from ${requestUrl}.`,
-        cause,
-      }),
-    );
-  }
-  if (HttpClientError.isHttpClientError(cause) && cause.response !== undefined) {
-    const response = cause.response;
-    if (response.status < 200 || response.status >= 300) {
-      return Effect.fail(
-        new RemoteEnvironmentAuthUndeclaredStatusError(requestUrl, response.status),
-      );
-    }
-    return Effect.fail(
-      new RemoteEnvironmentAuthInvalidJsonError({
-        message: `Remote environment endpoint returned an invalid response from ${requestUrl}.`,
-        cause,
-      }),
-    );
-  }
-  return Effect.fail(
-    new RemoteEnvironmentAuthFetchError({
-      message: `Failed to fetch remote environment endpoint ${requestUrl} (${String(cause)}).`,
-      cause,
-    }),
-  );
-};

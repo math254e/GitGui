@@ -2,14 +2,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import RepositoryLocations from "./RepositoryLocations.svelte";
-import { dismissContextMenu } from "$lib/contextMenu";
 
 const menu = vi.hoisted(() => ({ show: vi.fn() }));
 vi.mock("$lib/contextMenu", () => ({ showContextMenu: menu.show, dismissContextMenu: vi.fn() }));
 vi.mock("@lucide/svelte", () => ({ Monitor: () => {}, Server: () => {}, Folder: () => {} }));
 
 let component: ReturnType<typeof mount> | undefined;
-afterEach(async () => { if (component) await unmount(component); component = undefined; dismissContextMenu(); document.body.replaceChildren(); });
+afterEach(async () => { if (component) await unmount(component); component = undefined; document.body.replaceChildren(); });
 
 describe("repository locations", () => {
   it("shows the host path for a local checkout and preserves the remote label and missing state", () => {
@@ -31,18 +30,18 @@ describe("repository locations", () => {
     expect(container.querySelector('[aria-label="Local, D:/work/gitgui"]')).not.toBeNull();
   });
 
-  it("shows a saved disconnected location as not connected and retains its scoped action", () => {
+  it.each([["available", "Not connected"], ["backoff", "Reconnecting"]])("names a saved %s location consistently and retains its scoped action", (status, label) => {
     const container = document.createElement("div"); document.body.append(container);
     const current = { environmentId: "local", repositoryId: "one" };
     const target = { environmentId: "remote", repositoryId: "two" };
     const onSwitch = vi.fn();
     component = mount(RepositoryLocations, { target: container, props: {
       current, sourceTabId: "tab", onSwitch, onOpenInNewTab: vi.fn(),
-      environments: [{ environmentId: "remote", label: "Build host", status: "available", locations: [{ target, path: "/srv/gitgui", missing: false, current: false }] }],
+      environments: [{ environmentId: "remote", label: "Build host", status, locations: [{ target, path: "/srv/gitgui", missing: false, current: false }] }],
     } }); flushSync();
-    expect(container.textContent).toContain("Not connected");
+    expect(container.textContent).toContain(label);
     expect(container.textContent).not.toContain("Connecting");
-    container.querySelector<HTMLButtonElement>('[aria-label="Build host, /srv/gitgui, available"]')!.click();
+    container.querySelector<HTMLButtonElement>(`[aria-label="Build host, /srv/gitgui, ${label}"]`)!.click();
     expect(onSwitch).toHaveBeenCalledWith(target, { tabId: "tab", target: current });
   });
   it("opens the keyboard context menu with the originating tab and checkout", async () => {

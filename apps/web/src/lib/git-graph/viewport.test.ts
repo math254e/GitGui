@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { drawGitGraphCanvas } from "./canvas-renderer";
 import { GraphRenderIndex, visibleRowRange, captureHistoryAnchor, restoreHistoryAnchor } from "./viewport";
-import type { CommitGraph } from "../types/repository";
+import type { CommitGraph } from "@gitgui/contracts";
 
 describe("large history viewport", () => {
   it("bounds row rendering and keeps the full scroll extent", () => {
@@ -23,6 +24,31 @@ describe("large history viewport", () => {
     expect(visible.some(({ edge }) => edge.edgeType === "merge")).toBe(true);
     expect(index.visibleEdges(100_002, 100_020)).toEqual([]);
     expect(new GraphRenderIndex({ commits: [], edges: [], width: 1, headLane: null }, []).visibleEdges(1, 10)).toEqual([]);
+  });
+
+  it("draws one-based rows and merge markers within the graph even when overscan extends further", () => {
+    const graph: CommitGraph = {
+      commits: [
+        { hash: "before", lane: 0, row: 0 }, { hash: "tip", lane: 0, row: 1 },
+        { hash: "merge", lane: 0, row: 2 }, { hash: "after", lane: 0, row: 5 },
+      ],
+      edges: [], headLane: null, width: 1,
+    };
+    const index = new GraphRenderIndex(graph, [
+      { hash: "merge", parents: ["left", "right"], author: "Author", timestamp: 1, message: "Merge" },
+    ]);
+    const arcs: number[][] = [];
+    const context = {
+      setTransform() {}, clearRect() {}, beginPath() {}, setLineDash() {}, fill() {}, stroke() {},
+      arc(_x: number, y: number, radius: number) { arcs.push([y, radius]); },
+    };
+    const canvas = { style: {}, getContext: () => context } as unknown as HTMLCanvasElement;
+    drawGitGraphCanvas(canvas, {
+      graph, index, headHash: null, hasWorkingTreeRow: true, stashHashes: new Set(), selectedHash: null,
+      hoveredHash: null, scrollTop: 0, viewportHeight: 136, width: 92, devicePixelRatio: 1,
+      rowHeight: 34, laneGap: 20, graphPadding: 14, dotRadius: 5, lineWidth: 2, colors: [], surfaceColor: "#fff",
+    });
+    expect(arcs).toEqual([[51, 5], [85, 5], [85, 2]]);
   });
 
   it("preserves the viewed commit and pixel offset across new tips and dirty-row transitions", () => {

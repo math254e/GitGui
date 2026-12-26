@@ -1,12 +1,12 @@
 // Adapted failure boundaries from T3 70cd258d DesktopSshEnvironment.test.ts;
 // sender-bound acquisition IDs and close/reopen are GitGui IPC adaptations.
+// The native modal is replaced by a fixture presenter.
 import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Scope from "effect/Scope";
-import type { BrowserWindow } from "electron";
 import type { SshEnvironmentManager, SshEnvironmentManagerOptions } from "@gitgui/ssh";
 import { SshFailure } from "@gitgui/ssh";
 import { DesktopSshEnvironment } from "./DesktopSshEnvironment.js";
@@ -34,7 +34,7 @@ function fixture() {
     disconnectEnvironment: vi.fn(() => Effect.succeed([])), discoverHosts: vi.fn(() => Effect.succeed([])), close: Effect.void, reopen: Effect.void,
   };
   const initialized = Deferred.makeUnsafe<void>();
-  const service = new DesktopSshEnvironment({ stateDirectory: "unused-fixture", getParent: () => null as BrowserWindow | null,
+  const service = new DesktopSshEnvironment({ stateDirectory: "unused-fixture", getParent: () => null,
     makeManager: input => Effect.sync(() => { options = input; Deferred.doneUnsafe(initialized, Effect.void); return manager; }),
   });
   services.push(service);
@@ -103,7 +103,7 @@ describe("desktop SSH operation ownership", () => {
     const f = fixture(); await f.ready();
     let scope = Scope.makeUnsafe("sequential");
     // This fixture manager models the same operation-scope boundary as the real
-    // manager. The presenter and prompt Deferred registry are the production ones.
+    // manager. The fixture presenter uses the production prompt Deferred registry.
     f.manager.close = Effect.suspend(() => Scope.close(scope, Exit.void));
     // Interrupt the actual request with a scope-owned fiber, as the manager does.
     vi.mocked(f.manager.ensureEnvironment).mockImplementation(() => Effect.gen(function* () {

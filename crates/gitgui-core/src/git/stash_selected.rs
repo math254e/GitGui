@@ -1,9 +1,10 @@
 //! Selected-side snapshots. Trees are built using private indexes; publication
 //! precedes cleanup, and a cleanup failure never removes the saved entry.
 use super::{
-    command::{git_command, GitError},
+    command::{git_command, run_raw, GitError},
+    integration::has_operation_marker,
     repository::StashInfo,
-    stash::STASH_ENCODING_HEADER,
+    stash::{invalid, TreeEntry as Entry, STASH_ENCODING_HEADER},
 };
 use std::{
     collections::{BTreeMap, HashSet},
@@ -11,7 +12,6 @@ use std::{
     io::{Read, Write},
     ops::Range,
     path::{Path, PathBuf},
-    process::Stdio,
 };
 use tempfile::TempDir;
 
@@ -36,11 +36,6 @@ pub struct StashPushSelectedResult {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Entry {
-    mode: String,
-    oid: String,
-}
 type Entries = BTreeMap<Vec<u8>, Entry>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,14 +54,6 @@ struct Selected {
     captured: Content,
 }
 
-fn invalid(message: &str) -> GitError {
-    GitError {
-        message: message.into(),
-        stderr: String::new(),
-        status: None,
-    }
-}
-
 // This is a binary/private-index adapter around the existing installed-Git
 // primitive, not a second executable discovery or global environment policy.
 fn git(
@@ -81,32 +68,13 @@ fn git(
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_LITERAL_PATHSPECS", "1")
         .args(["-c", "core.splitIndex=false"])
-        .args(args)
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .args(args);
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index);
     }
-    let mut child = command
-        .spawn()
-        .map_err(|_| invalid("Could not start Git for selected stash"))?;
-    let written = if let Some(input) = input {
-        child
-            .stdin
-            .take()
-            .ok_or_else(|| invalid("Git input unavailable"))?
-            .write_all(input)
-    } else {
-        Ok(())
-    };
-    let output = child
-        .wait_with_output()
-        .map_err(|_| invalid("Could not finish selected stash Git operation"))?;
+    let (output, written) =
+        run_raw(command, input).map_err(|_| invalid("Could not start Git for selected stash"))?;
+    let output = output.map_err(|_| invalid("Could not finish selected stash Git operation"))?;
     if !output.status.success() || written.is_err() {
         return Err(invalid(
             "Git could not complete the selected stash operation",
@@ -126,10 +94,10 @@ fn text(
         .map_err(|_| invalid("Git returned invalid object metadata"))
 }
 
-fn validate_path(root: &Path, path: &str) -> Result<(), GitError> {
+/// Validate live path syntax without consulting the filesystem.
+pub fn validate_live_path(path: &str) -> Result<(), GitError> {
     if path.is_empty()
         || path.contains('\0')
-        || path.starts_with('/')
         || (cfg!(windows) && path.contains('\\'))
         || path
             .split('/')
@@ -158,6 +126,11 @@ fn validate_path(root: &Path, path: &str) -> Result<(), GitError> {
     {
         return Err(invalid("Selected path is unsafe on this platform"));
     }
+    Ok(())
+}
+
+pub(super) fn validate_path(root: &Path, path: &str) -> Result<(), GitError> {
+    validate_live_path(path)?;
     let mut parent = root.to_path_buf();
     let parts = path.split('/').collect::<Vec<_>>();
     for part in &parts[..parts.len() - 1] {
@@ -172,12 +145,12 @@ fn validate_path(root: &Path, path: &str) -> Result<(), GitError> {
 }
 
 #[cfg(windows)]
-fn is_reparse(meta: &fs::Metadata) -> bool {
+pub(super) fn is_reparse(meta: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     meta.file_attributes() & 0x400 != 0
 }
 #[cfg(not(windows))]
-fn is_reparse(_: &fs::Metadata) -> bool {
+pub(super) fn is_reparse(_: &fs::Metadata) -> bool {
     false
 }
 
@@ -207,7 +180,7 @@ fn capture(root: &Path, path: &str) -> Result<Content, GitError> {
     #[cfg(unix)]
     let executable = {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.permissions().mode() & 0o100 != 0
     };
     #[cfg(not(unix))]
     let executable = false;
@@ -470,25 +443,12 @@ fn stash_push_selected_inner(
             return Err(invalid("Selected paths must be unique"));
         }
     }
-    for marker in [
-        "MERGE_HEAD",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-        "rebase-merge",
-        "rebase-apply",
-        "sequencer",
-    ] {
-        let location = text(
-            &root,
-            None,
-            &["rev-parse", "--path-format=absolute", "--git-path", marker],
-            None,
-        )?;
-        if Path::new(&location).exists() {
-            return Err(invalid(
-                "Finish the in-progress Git operation before selected stashing",
-            ));
-        }
+    if has_operation_marker(&root, false)
+        .map_err(|_| invalid("Cannot inspect in-progress Git operation"))?
+    {
+        return Err(invalid(
+            "Finish the in-progress Git operation before selected stashing",
+        ));
     }
     let head = text(
         &root,
@@ -513,9 +473,19 @@ fn stash_push_selected_inner(
         &git(&root, None, &["ls-tree", "-r", "-z", &head], None)?,
         false,
     )?;
-    let filemode = text(&root, None, &["config", "--bool", "core.filemode"], None)
-        .unwrap_or_else(|_| "false".into())
-        == "true";
+    let filemode = text(
+        &root,
+        None,
+        &[
+            "config",
+            "--bool",
+            "--default",
+            "true",
+            "--get",
+            "core.filemode",
+        ],
+        None,
+    )? == "true";
     // Sparse and intent-to-add entries have semantics not represented by just a
     // stage-zero blob. Refuse them rather than materializing or dropping them.
     let flags = git(&root, None, &["ls-files", "-v", "-z"], None)?;
@@ -526,39 +496,26 @@ fn stash_push_selected_inner(
             ));
         }
     }
-    let raw_index_diff = git(
-        &root,
-        None,
-        &[
-            "diff",
-            "--raw",
-            "--no-abbrev",
-            "--no-renames",
-            "--ita-visible-in-index",
-            "--cached",
-            "-z",
-            &head,
-        ],
-        None,
-    )?;
+    let index_diff = |visibility: &str| {
+        git(
+            &root,
+            None,
+            &[
+                "diff",
+                "--raw",
+                "--no-abbrev",
+                "--no-renames",
+                visibility,
+                "--cached",
+                "-z",
+                &head,
+            ],
+            None,
+        )
+    };
     // An intent-to-add blob is omitted by write-tree; reject using Git's explicit
     // visible/invisible distinction, including an empty-file intent-to-add.
-    let hidden_ita = git(
-        &root,
-        None,
-        &[
-            "diff",
-            "--raw",
-            "--no-abbrev",
-            "--no-renames",
-            "--ita-invisible-in-index",
-            "--cached",
-            "-z",
-            &head,
-        ],
-        None,
-    )?;
-    if raw_index_diff != hidden_ita {
+    if index_diff("--ita-visible-in-index")? != index_diff("--ita-invisible-in-index")? {
         return Err(invalid(
             "Selected stashing does not support intent-to-add entries",
         ));
@@ -691,15 +648,19 @@ fn stash_push_selected_inner(
                 set_entry(&root, &snapshot, &s.path, s.work.as_ref(), head.len())?;
             }
         }
-        let untracked_index = temp.path().join("untracked");
-        git(
-            &root,
-            Some(&untracked_index),
-            &["read-tree", "--empty"],
-            None,
-        )?;
-        for s in &selected {
-            if s.index.is_none() && s.work.is_some() {
+        let mut untracked_files = selected
+            .iter()
+            .filter(|s| s.index.is_none() && s.work.is_some())
+            .peekable();
+        if untracked_files.peek().is_some() {
+            let untracked_index = temp.path().join("untracked");
+            git(
+                &root,
+                Some(&untracked_index),
+                &["read-tree", "--empty"],
+                None,
+            )?;
+            for s in untracked_files {
                 set_entry(
                     &root,
                     &untracked_index,
@@ -708,11 +669,6 @@ fn stash_push_selected_inner(
                     head.len(),
                 )?;
             }
-        }
-        if selected
-            .iter()
-            .any(|s| s.index.is_none() && s.work.is_some())
-        {
             untracked = Some(commit(
                 &root,
                 &tree(&root, &untracked_index)?,
@@ -1120,7 +1076,10 @@ fn replace_checked(
     let backup = backup_dir.path().join("original");
     let moved = *expected != Content::Missing;
     #[cfg(unix)]
-    let previous_permissions = fs::symlink_metadata(&full).ok().map(|m| m.permissions());
+    let previous_permissions = fs::symlink_metadata(&full)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.permissions());
     if moved {
         fs::rename(&full, &backup).map_err(|_| invalid("Selected file changed before cleanup"))?;
         let relative_backup = relative_path(root, &backup);
@@ -1218,8 +1177,16 @@ mod tests {
     struct Repo(TempDir);
     impl Repo {
         fn new() -> Self {
+            Self::init(&mut git_command())
+        }
+        fn init(command: &mut std::process::Command) -> Self {
             let r = Self(tempfile::tempdir().unwrap());
-            r.git(&["init", "-q"]);
+            assert!(command
+                .current_dir(r.0.path())
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success());
             for (key, value) in [
                 ("user.name", "Selected fixture"),
                 ("user.email", "selected@example.invalid"),
@@ -1258,6 +1225,15 @@ mod tests {
         }
         fn read(&self, path: &str) -> String {
             fs::read_to_string(self.0.path().join(path)).unwrap()
+        }
+        fn selected_bytes(&self, revision: &str) -> Vec<u8> {
+            git(
+                self.0.path(),
+                None,
+                &["show", &format!("{revision}:selected")],
+                None,
+            )
+            .unwrap()
         }
         fn push(&self, source: StashSelectionSource, paths: &[&str]) -> StashPushSelectedResult {
             stash_push_selected(
@@ -1431,16 +1407,7 @@ mod tests {
         assert_eq!(r.read("safe"), "safe staged\n");
         let saved = result.stash.unwrap();
         assert_eq!(r.git(&["rev-parse", &saved.selector]), saved.hash);
-        assert_eq!(
-            git(
-                r.0.path(),
-                None,
-                &["show", &format!("{}:selected", saved.hash)],
-                None
-            )
-            .unwrap(),
-            staged.as_bytes()
-        );
+        assert_eq!(r.selected_bytes(&saved.hash), staged.as_bytes());
         assert_eq!(
             r.git(&["rev-parse", &format!("{}^{{tree}}", saved.hash)]),
             r.git(&["rev-parse", &format!("{}^2^{{tree}}", saved.hash)])
@@ -1480,12 +1447,9 @@ mod tests {
                 "{result:?}"
             );
             assert_eq!(r.read("selected"), unstaged(&original));
-            assert_eq!(r.git(&["show", ":selected"]), original);
+            assert_eq!(r.selected_bytes(""), original.as_bytes());
             let saved = result.stash.unwrap();
-            assert_eq!(
-                r.git(&["show", &format!("{}:selected", saved.hash)]),
-                staged
-            );
+            assert_eq!(r.selected_bytes(&saved.hash), staged.as_bytes());
             r.assert_unrelated(&saved.hash);
         }
     }
@@ -1565,16 +1529,7 @@ mod tests {
             .copied()
             .filter(|b| *b != b'\r')
             .collect::<Vec<_>>();
-        assert_eq!(
-            git(
-                r.0.path(),
-                None,
-                &["show", &format!("{}:selected", saved.hash)],
-                None
-            )
-            .unwrap(),
-            canonical
-        );
+        assert_eq!(r.selected_bytes(&saved.hash), canonical);
     }
 
     #[test]
@@ -1618,16 +1573,7 @@ mod tests {
                 if unstaged { work } else { original }
             );
             let saved = result.stash.unwrap();
-            assert_eq!(
-                git(
-                    r.0.path(),
-                    None,
-                    &["show", &format!("{}:selected", saved.hash)],
-                    None
-                )
-                .unwrap(),
-                staged
-            );
+            assert_eq!(r.selected_bytes(&saved.hash), staged);
         }
     }
 
@@ -1800,11 +1746,16 @@ mod tests {
     #[test]
     fn literal_option_wildcard_and_unicode_paths_are_not_expanded() {
         let r = Repo::new();
-        let paths = ["-option", "[literal]", "unicode-æ-猫 space", ":(glob)*"];
-        let supported = paths
-            .into_iter()
-            .filter(|p| fs::write(r.0.path().join(p), b"saved\n").is_ok())
-            .collect::<Vec<_>>();
+        let supported = [
+            "-option",
+            "[literal]",
+            "unicode-æ-猫 space",
+            #[cfg(not(windows))]
+            ":(glob)*",
+        ];
+        for path in &supported {
+            r.write(path, "saved\n");
+        }
         r.write("other new", "keep\n");
         let result = r.push(StashSelectionSource::Unstaged, &supported);
         assert_eq!(
@@ -1825,7 +1776,7 @@ mod tests {
         for path in &supported {
             r.write(path, "staged literal\n");
         }
-        let mut add = vec!["add", "--"];
+        let mut add = vec!["--literal-pathspecs", "add", "--"];
         add.extend(supported.iter().copied());
         r.git(&add);
         let result = r.push(StashSelectionSource::Staged, &supported);
@@ -1974,17 +1925,20 @@ mod tests {
     #[test]
     fn unsupported_intent_to_add_and_in_progress_operations_are_refused() {
         let r = Repo::new();
-        r.write("new", "new\n");
-        r.git(&["add", "-N", "--", "new"]);
-        assert!(stash_push_selected(
-            r.root(),
-            StashSelectionSource::Unstaged,
-            &["new".into()],
-            None
-        )
-        .is_err());
-        assert_eq!(r.git(&["stash", "list"]), "");
-        r.git(&["reset", "--", "new"]);
+        for value in ["", "new\n"] {
+            r.write("new", value);
+            r.git(&["add", "-N", "--", "new"]);
+            let error = stash_push_selected(
+                r.root(),
+                StashSelectionSource::Unstaged,
+                &["new".into()],
+                None,
+            )
+            .unwrap_err();
+            assert!(error.message.contains("intent-to-add"));
+            assert_eq!(r.git(&["stash", "list"]), "");
+            r.git(&["reset", "--", "new"]);
+        }
         r.write("selected", "changed\n");
         fs::write(
             r.0.path().join(".git/MERGE_HEAD"),
@@ -2133,7 +2087,8 @@ mod tests {
 
     #[test]
     fn failed_publication_leaves_index_worktree_and_existing_lock_unchanged() {
-        let r = Repo::new();
+        // Only the files backend observes the loose lock injected here.
+        let r = Repo::init(git_command().env("GIT_DEFAULT_REF_FORMAT", "files"));
         r.write("selected", "changed\n");
         let before = r.index();
         let lock = r.0.path().join(".git/refs/stash.lock");
@@ -2181,9 +2136,8 @@ mod tests {
         .is_err());
         let oid = r.git(&["rev-parse", "HEAD:selected"]);
         let stages = format!(
-            "0 {}\tselected\0\x31\x30\x30\x36\x34\x34 {} 1\tselected\0",
-            "0".repeat(40),
-            oid
+            "0 {}\tselected\x00100644 {oid} 1\tselected\0",
+            "0".repeat(oid.len()),
         );
         git(
             r.0.path(),
@@ -2348,6 +2302,119 @@ mod tests {
         )
         .is_err());
         assert_eq!(r.git(&["stash", "list"]), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_operation_marker_blocks_selection_but_bisect_alone_does_not() {
+        let r = Repo::new();
+        let marker = r.0.path().join(".git/MERGE_HEAD");
+        std::os::unix::fs::symlink("missing", &marker).unwrap();
+        r.write("selected", "edited\n");
+        let err = stash_push_selected(
+            r.root(),
+            StashSelectionSource::Unstaged,
+            &["selected".into()],
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.message, "Cannot inspect in-progress Git operation");
+        assert_eq!(r.read("selected"), "edited\n");
+        assert_eq!(r.git(&["stash", "list"]), "");
+        fs::remove_file(marker).unwrap();
+        r.write(".git/BISECT_START", "main\n");
+        assert_eq!(
+            r.push(StashSelectionSource::Unstaged, &["selected"])
+                .outcome,
+            StashPushSelectedOutcome::Success
+        );
+    }
+
+    #[test]
+    fn invalid_filemode_configuration_cannot_publish_or_clean() {
+        let r = Repo::new();
+        r.write("selected", "edited\n");
+        let index = r.index();
+        r.git(&["config", "core.filemode", "invalid"]);
+        assert!(stash_push_selected(
+            r.root(),
+            StashSelectionSource::Unstaged,
+            &["selected".into()],
+            None
+        )
+        .is_err());
+        r.git(&["config", "core.filemode", "false"]);
+        assert_eq!(r.read("selected"), "edited\n");
+        assert_eq!(r.index(), index);
+        assert_eq!(r.git(&["stash", "list"]), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unset_filemode_saves_owner_execute_changes_and_explicit_false_ignores_them() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = Repo::new();
+        let path = r.0.path().join("selected");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        r.git(&["config", "core.filemode", "false"]);
+        assert_eq!(
+            r.push(StashSelectionSource::Unstaged, &["selected"])
+                .outcome,
+            StashPushSelectedOutcome::NoChanges
+        );
+        r.git(&["config", "--unset", "core.filemode"]);
+        let result = r.push(StashSelectionSource::Unstaged, &["selected"]);
+        assert_eq!(result.outcome, StashPushSelectedOutcome::Success);
+        let saved = result.stash.unwrap();
+        assert!(r
+            .git(&["ls-tree", &saved.hash, "--", "selected"])
+            .starts_with("100755"));
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o100, 0);
+        r.git(&["stash", "apply", &saved.hash]);
+        assert_ne!(fs::metadata(path).unwrap().permissions().mode() & 0o100, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_owner_execute_bits_do_not_change_the_saved_git_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = Repo::new();
+        r.git(&["config", "core.filemode", "true"]);
+        let path = r.0.path().join("selected");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o655)).unwrap();
+        assert_eq!(
+            r.push(StashSelectionSource::Unstaged, &["selected"])
+                .outcome,
+            StashPushSelectedOutcome::NoChanges
+        );
+        r.write("selected", "edited\n");
+        let result = r.push(StashSelectionSource::Unstaged, &["selected"]);
+        assert_eq!(result.outcome, StashPushSelectedOutcome::Success);
+        let saved = result.stash.unwrap();
+        assert!(r
+            .git(&["ls-tree", &saved.hash, "--", "selected"])
+            .starts_with("100644"));
+        r.git(&["stash", "apply", &saved.hash]);
+        assert_eq!(r.read("selected"), "edited\n");
+        assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o100, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_over_a_symlink_uses_fresh_regular_file_permissions() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let r = Repo::new();
+        let path = r.0.path().join("selected");
+        let regular_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        fs::remove_file(&path).unwrap();
+        symlink("other", &path).unwrap();
+        let result = r.push(StashSelectionSource::Unstaged, &["selected"]);
+        assert_eq!(result.outcome, StashPushSelectedOutcome::Success);
+        let restored = fs::symlink_metadata(&path).unwrap();
+        assert!(restored.is_file());
+        assert_eq!(restored.permissions().mode() & 0o777, regular_mode);
+        assert_eq!(r.read("selected"), "A\n");
+        assert_eq!(r.read("other"), "original\n");
     }
 
     #[cfg(unix)]

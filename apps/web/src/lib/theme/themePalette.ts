@@ -23,10 +23,7 @@ export * from "./types";
 
 const THEME_COLOR_ROLE_SET: ReadonlySet<string> = new Set(THEME_COLOR_ROLES);
 const RESERVED_THEME_IDS = new Set(["system", "light", "dark", DEFAULT_THEME_ID]);
-const customThemeListeners = new Set<() => void>();
 let customThemeCache: ReadonlyArray<ThemeDefinition> | null = null;
-
-type Rgb = Readonly<{ r: number; g: number; b: number }>;
 
 const REFERENCE_GRAPH_COLORS: Readonly<
   Record<ThemeAppearance, Readonly<Record<GraphThemeColorRole, string>>>
@@ -55,37 +52,6 @@ const REFERENCE_GRAPH_COLORS: Readonly<
   },
 };
 
-function clamp(value: number, min = 0, max = 1): number {
-  return Math.min(max, Math.max(min, value));
-}
-
-function parseHexColor(value: string): Rgb {
-  const hex = value.slice(1);
-  const expanded = hex.length <= 4 ? hex.split("").map((part) => part + part).join("") : hex;
-  return {
-    r: Number.parseInt(expanded.slice(0, 2), 16),
-    g: Number.parseInt(expanded.slice(2, 4), 16),
-    b: Number.parseInt(expanded.slice(4, 6), 16),
-  };
-}
-
-function rgbToHex({ r, g, b }: Rgb): string {
-  return `#${[r, g, b]
-    .map((channel) => Math.round(clamp(channel / 255) * 255).toString(16).padStart(2, "0"))
-    .join("")}`;
-}
-
-function mixHex(first: string, second: string, amount: number): string {
-  const a = parseHexColor(first);
-  const b = parseHexColor(second);
-  const ratio = clamp(amount);
-  return rgbToHex({
-    r: a.r + (b.r - a.r) * ratio,
-    g: a.g + (b.g - a.g) * ratio,
-    b: a.b + (b.b - a.b) * ratio,
-  });
-}
-
 function gitColors(appearance: ThemeAppearance) {
   return appearance === "light"
     ? { diffAddition: "#047857", diffDeletion: "#b91c1c", statusModified: "#8c5c00", statusRenamed: "#6d28d9" }
@@ -101,129 +67,20 @@ function searchColors(appearance: ThemeAppearance) {
   };
 }
 
-function createGraphColors(
-  appearance: ThemeAppearance,
-): Readonly<Record<GraphThemeColorRole, string>> {
-  return REFERENCE_GRAPH_COLORS[appearance];
-}
-
 /** Boost weak lanes on tinted surfaces without changing stored/import defaults. */
 function builtInGraphColors(appearance: ThemeAppearance): Readonly<Record<GraphThemeColorRole, string>> {
   return {
-    ...createGraphColors(appearance),
+    ...REFERENCE_GRAPH_COLORS[appearance],
     ...(appearance === "light"
       ? { graphLane8: "#8c731a", graphLane9: "#487c27" }
       : { graphLane3: "#b781ed", graphLane4: "#de58cf", graphLane6: "#f06b78" }),
   };
 }
 
-function channelToLinear(channel: number): number {
-  const normalized = channel / 255;
-  return normalized <= 0.03928
-    ? normalized / 12.92
-    : Math.pow((normalized + 0.055) / 1.055, 2.4);
-}
-
-function relativeLuminance(value: string): number {
-  const { r, g, b } = parseHexColor(value);
-  return 0.2126 * channelToLinear(r) + 0.7152 * channelToLinear(g) + 0.0722 * channelToLinear(b);
-}
-
-function readableForeground(background: string): string {
-  const luminance = relativeLuminance(background);
-  const lightContrast = 1.05 / (luminance + 0.05);
-  const darkContrast = (luminance + 0.05) / 0.05;
-  return lightContrast >= darkContrast ? "#ffffff" : "#17191c";
-}
-
-function createThemeColors(
-  appearance: ThemeAppearance,
-  canvas: string,
-  accent: string,
-): ThemeColors {
-  const isLight = appearance === "light";
-  const white = "#ffffff";
-  const black = "#111418";
-  const text = isLight ? readableForeground(canvas) : "#f7f8fa";
-  const surface = isLight ? mixHex(canvas, white, 0.46) : mixHex(canvas, white, 0.08);
-  const raised = isLight ? mixHex(canvas, white, 0.74) : mixHex(canvas, white, 0.13);
-  const mutedSurface = isLight ? mixHex(canvas, text, 0.07) : mixHex(canvas, white, 0.18);
-  const secondary = isLight ? mixHex(canvas, accent, 0.14) : mixHex(canvas, white, 0.11);
-  const accentSurface = isLight ? mixHex(canvas, accent, 0.12) : mixHex(canvas, accent, 0.25);
-  const error = isLight ? "#b42318" : "#f97066";
-  const warning = isLight ? "#b54708" : "#f6c344";
-  const update = isLight ? accent : mixHex(accent, white, 0.1);
-
-  return {
-    ...createGraphColors(appearance),
-    ...gitColors(appearance),
-    ...searchColors(appearance),
-    canvas,
-    chrome: canvas,
-    toolbar: canvas,
-    toolbarForeground: text,
-    toolbarBorder: isLight ? mixHex(canvas, text, 0.12) : mixHex(canvas, white, 0.14),
-    toolbarControl: isLight ? mixHex(canvas, accent, 0.08) : mixHex(canvas, white, 0.1),
-    toolbarControlForeground: text,
-    toolbarControlHover: isLight ? mixHex(canvas, accent, 0.15) : mixHex(canvas, accent, 0.3),
-    surface,
-    surfaceRaised: raised,
-    surfaceOverlay: isLight ? white : mixHex(canvas, black, 0.45),
-    text,
-    textMuted: isLight ? mixHex(text, canvas, 0.48) : mixHex(text, canvas, 0.36),
-    border: isLight ? mixHex(canvas, text, 0.12) : mixHex(canvas, white, 0.15),
-    input: isLight ? mixHex(canvas, accent, 0.08) : mixHex(canvas, white, 0.1),
-    focus: accent,
-    accent,
-    accentForeground: readableForeground(accent),
-    secondary,
-    secondaryForeground: readableForeground(secondary),
-    muted: mutedSurface,
-    mutedForeground: isLight ? mixHex(text, canvas, 0.34) : mixHex(text, canvas, 0.42),
-    placeholder: isLight ? mixHex(text, canvas, 0.58) : mixHex(text, canvas, 0.54),
-    secondaryLabel: isLight ? mixHex(text, canvas, 0.3) : mixHex(text, canvas, 0.26),
-    iconMuted: isLight ? mixHex(text, canvas, 0.4) : mixHex(text, canvas, 0.34),
-    error,
-    errorForeground: readableForeground(error),
-    errorSurface: isLight ? mixHex(canvas, error, 0.1) : mixHex(canvas, error, 0.22),
-    warning,
-    warningForeground: readableForeground(warning),
-    warningSurface: isLight ? mixHex(canvas, warning, 0.1) : mixHex(canvas, warning, 0.2),
-    update,
-    updateForeground: readableForeground(update),
-    updateSurface: isLight ? mixHex(canvas, update, 0.1) : mixHex(canvas, update, 0.22),
-    accentSurface,
-    accentSurfaceForeground: readableForeground(accentSurface),
-    messageSurface: isLight ? mixHex(canvas, accent, 0.1) : mixHex(canvas, accent, 0.17),
-    messageForeground: text,
-    messageAction: accent,
-    messageActionForeground: readableForeground(accent),
-    messageActionHover: isLight ? mixHex(accent, black, 0.12) : mixHex(accent, white, 0.12),
-    codeBackground: isLight ? mixHex(canvas, text, 0.05) : mixHex(canvas, black, 0.08),
-    codeForeground: isLight ? mixHex(text, accent, 0.18) : mixHex(text, accent, 0.22),
-    sidebar: isLight ? mixHex(canvas, accent, 0.035) : mixHex(canvas, black, 0.12),
-    sidebarForeground: text,
-    sidebarMutedForeground: isLight ? mixHex(text, canvas, 0.42) : mixHex(text, canvas, 0.4),
-    sidebarControlSurface: isLight ? mixHex(canvas, accent, 0.07) : mixHex(canvas, white, 0.1),
-    sidebarRowHover: isLight ? mixHex(canvas, accent, 0.08) : mixHex(canvas, white, 0.09),
-    sidebarRowActive: isLight ? mixHex(canvas, accent, 0.12) : mixHex(canvas, white, 0.13),
-    sidebarRowSelected: accentSurface,
-    sidebarBorder: isLight ? mixHex(canvas, text, 0.1) : mixHex(canvas, white, 0.14),
-    terminalBackground: isLight ? mixHex(canvas, text, 0.08) : mixHex(canvas, black, 0.2),
-    terminalForeground: isLight ? mixHex(text, accent, 0.1) : mixHex(text, accent, 0.16),
-    terminalCursor: accent,
-    terminalSelection: isLight ? mixHex(canvas, accent, 0.2) : mixHex(canvas, accent, 0.32),
-    terminalScrollbar: isLight ? mixHex(canvas, text, 0.2) : mixHex(canvas, white, 0.2),
-    terminalScrollbarHover: isLight ? mixHex(canvas, text, 0.3) : mixHex(canvas, white, 0.3),
-  };
-}
-
-const LEGACY_T3_CHAT_THEME: ThemeDefinition = {
-  id: "t3-chat",
-  label: "T3 Chat",
-  appearance: "light",
-  colors: {
-    ...createGraphColors("light"),
+// Partial v1 files and stored themes inherit the original T3 Chat colors.
+const DEFAULT_THEME_COLORS: Readonly<Record<ThemeAppearance, ThemeColors>> = {
+  light: {
+    ...REFERENCE_GRAPH_COLORS.light,
     ...gitColors("light"),
     ...searchColors("light"),
     canvas: "#fdf7fd",
@@ -284,75 +141,69 @@ const LEGACY_T3_CHAT_THEME: ThemeDefinition = {
     terminalScrollbar: "#e7c1dc",
     terminalScrollbarHover: "#eaa7cb",
   },
-  variants: {
-    dark: {
-      ...createGraphColors("dark"),
-      ...gitColors("dark"),
-      ...searchColors("dark"),
-      canvas: "#1f1a24",
-      chrome: "#1f1a24",
-      toolbar: "#1f1a24",
-      toolbarForeground: "#f9f8fb",
-      toolbarBorder: "#27242c",
-      toolbarControl: "#362d3d",
-      toolbarControlForeground: "#d4c7e1",
-      toolbarControlHover: "#463753",
-      surface: "#29232d",
-      surfaceRaised: "#2c2631",
-      surfaceOverlay: "#100a0e",
-      text: "#f9f8fb",
-      textMuted: "#e7d0dd",
-      border: "#27242c",
-      input: "#302029",
-      focus: "#db2777",
-      accent: "#a3004c",
-      accentForeground: "#fbd0e8",
-      secondary: "#362d3d",
-      secondaryForeground: "#d4c7e1",
-      muted: "#423a45",
-      mutedForeground: "#e7d0dd",
-      placeholder: "#968d9f",
-      secondaryLabel: "#e7d0dd",
-      iconMuted: "#d4c7e1",
-      error: "#9d174d",
-      errorForeground: "#fbd0e8",
-      errorSurface: "#331a2b",
-      warning: "#f59e0b",
-      warningForeground: "#fbbf24",
-      warningSurface: "#412f20",
-      update: "#a3004c",
-      updateForeground: "#fbd0e8",
-      updateSurface: "#37152b",
-      accentSurface: "#463753",
-      accentSurfaceForeground: "#f8f1f5",
-      messageSurface: "#2b2431",
-      messageForeground: "#f2ebfa",
-      messageAction: "#a3004c",
-      messageActionForeground: "#fbd0e8",
-      messageActionHover: "#a2004c",
-      codeBackground: "#1f1a24",
-      codeForeground: "#d8c3ef",
-      sidebar: "#171018",
-      sidebarForeground: "#f4f4f5",
-      sidebarMutedForeground: "#e7d0dd",
-      sidebarControlSurface: "#261922",
-      sidebarRowHover: "#261922",
-      sidebarRowActive: "#261922",
-      sidebarRowSelected: "#261922",
-      sidebarBorder: "#322028",
-      terminalBackground: "#1f1a24",
-      terminalForeground: "#f9f8fb",
-      terminalCursor: "#db2777",
-      terminalSelection: "#362d3d",
-      terminalScrollbar: "#302029",
-      terminalScrollbarHover: "#423a45",
-    },
+  dark: {
+    ...REFERENCE_GRAPH_COLORS.dark,
+    ...gitColors("dark"),
+    ...searchColors("dark"),
+    canvas: "#1f1a24",
+    chrome: "#1f1a24",
+    toolbar: "#1f1a24",
+    toolbarForeground: "#f9f8fb",
+    toolbarBorder: "#27242c",
+    toolbarControl: "#362d3d",
+    toolbarControlForeground: "#d4c7e1",
+    toolbarControlHover: "#463753",
+    surface: "#29232d",
+    surfaceRaised: "#2c2631",
+    surfaceOverlay: "#100a0e",
+    text: "#f9f8fb",
+    textMuted: "#e7d0dd",
+    border: "#27242c",
+    input: "#302029",
+    focus: "#db2777",
+    accent: "#a3004c",
+    accentForeground: "#fbd0e8",
+    secondary: "#362d3d",
+    secondaryForeground: "#d4c7e1",
+    muted: "#423a45",
+    mutedForeground: "#e7d0dd",
+    placeholder: "#968d9f",
+    secondaryLabel: "#e7d0dd",
+    iconMuted: "#d4c7e1",
+    error: "#9d174d",
+    errorForeground: "#fbd0e8",
+    errorSurface: "#331a2b",
+    warning: "#f59e0b",
+    warningForeground: "#fbbf24",
+    warningSurface: "#412f20",
+    update: "#a3004c",
+    updateForeground: "#fbd0e8",
+    updateSurface: "#37152b",
+    accentSurface: "#463753",
+    accentSurfaceForeground: "#f8f1f5",
+    messageSurface: "#2b2431",
+    messageForeground: "#f2ebfa",
+    messageAction: "#a3004c",
+    messageActionForeground: "#fbd0e8",
+    messageActionHover: "#a2004c",
+    codeBackground: "#1f1a24",
+    codeForeground: "#d8c3ef",
+    sidebar: "#171018",
+    sidebarForeground: "#f4f4f5",
+    sidebarMutedForeground: "#e7d0dd",
+    sidebarControlSurface: "#261922",
+    sidebarRowHover: "#261922",
+    sidebarRowActive: "#261922",
+    sidebarRowSelected: "#261922",
+    sidebarBorder: "#322028",
+    terminalBackground: "#1f1a24",
+    terminalForeground: "#f9f8fb",
+    terminalCursor: "#db2777",
+    terminalSelection: "#362d3d",
+    terminalScrollbar: "#302029",
+    terminalScrollbarHover: "#423a45",
   },
-  sidebarArtwork: true,
 };
-
-const GITKRAKEN_LIGHT_BASE = createThemeColors("light", "#f1f3f5", "#008ba6");
-const GITKRAKEN_DARK_BASE = createThemeColors("dark", "#181a1f", "#00a8c6");
 
 /** Cool layered charcoal palette based on GitKraken Desktop's default theme. */
 export const GITKRAKEN_THEME: ThemeDefinition = {
@@ -360,8 +211,9 @@ export const GITKRAKEN_THEME: ThemeDefinition = {
   label: "GitKraken",
   appearance: "light",
   colors: {
-    ...GITKRAKEN_LIGHT_BASE,
     ...builtInGraphColors("light"),
+    ...gitColors("light"),
+    ...searchColors("light"),
     canvas: "#f1f3f5",
     chrome: "#e4e7ea",
     toolbar: "#eaecf0",
@@ -387,6 +239,15 @@ export const GITKRAKEN_THEME: ThemeDefinition = {
     placeholder: "#7e8590",
     secondaryLabel: "#626974",
     iconMuted: "#747b86",
+    error: "#b42318",
+    errorForeground: "#9d2318",
+    errorSurface: "#ebdedf",
+    warning: "#b54708",
+    warningForeground: "#973909",
+    warningSurface: "#ebe2dd",
+    update: "#008ba6",
+    updateForeground: "#17191c",
+    updateSurface: "#d9e9ed",
     accentSurface: "#d1edf2",
     accentSurfaceForeground: "#12424c",
     messageSurface: "#edf1f4",
@@ -413,8 +274,9 @@ export const GITKRAKEN_THEME: ThemeDefinition = {
   },
   variants: {
     dark: {
-      ...GITKRAKEN_DARK_BASE,
       ...builtInGraphColors("dark"),
+      ...gitColors("dark"),
+      ...searchColors("dark"),
       canvas: "#181a1f",
       chrome: "#2a2d34",
       toolbar: "#30333a",
@@ -444,7 +306,7 @@ export const GITKRAKEN_THEME: ThemeDefinition = {
       errorForeground: "#ffffff",
       errorSurface: "#43242c",
       warning: "#f2a33c",
-      warningForeground: "#201408",
+      warningForeground: "#f2a33c",
       warningSurface: "#443621",
       update: "#37c879",
       updateForeground: "#071b10",
@@ -518,27 +380,23 @@ export const T3_CODE_THEME: ThemeDefinition = adaptUpstreamTheme({
     },
   },
 });
-export const T3_CHAT_THEME = adaptUpstreamTheme(upstream.T3_CHAT_THEME);
-export const GROVE_THEME = adaptUpstreamTheme(upstream.GROVE_THEME);
-export const OCEAN_THEME = adaptUpstreamTheme(upstream.OCEAN_THEME);
-export const EMBER_THEME = adaptUpstreamTheme(upstream.EMBER_THEME);
-export const IRIS_THEME = adaptUpstreamTheme(upstream.IRIS_THEME);
 
 export const BUILT_IN_THEMES: ReadonlyArray<ThemeDefinition> = [
-  T3_CODE_THEME, T3_CHAT_THEME, GROVE_THEME, OCEAN_THEME, EMBER_THEME, IRIS_THEME, GITKRAKEN_THEME,
+  T3_CODE_THEME,
+  ...upstream.BUILT_IN_THEMES.map(adaptUpstreamTheme),
+  GITKRAKEN_THEME,
 ];
 
-const DEFAULT_THEME_COLORS: Readonly<Record<ThemeAppearance, ThemeColors>> = {
-  light: LEGACY_T3_CHAT_THEME.colors,
-  dark: LEGACY_T3_CHAT_THEME.variants!.dark!,
-};
+// New themes cannot claim the historical GitKraken alias or built-in ids.
+// Older stored libraries still accept records created before those reservations.
+function checkNewThemeId(id: string): void {
+  if (id === "ember" || RESERVED_THEME_IDS.has(id) || BUILT_IN_THEMES.some((theme) => theme.id === id)) {
+    throw new Error(`The theme id "${id}" is reserved.`);
+  }
+}
 
 export function getDefaultThemeColors(appearance: ThemeAppearance): ThemeColors {
   return DEFAULT_THEME_COLORS[appearance];
-}
-
-export function getThemeColorVariable(role: ThemeColorRole): string {
-  return APP_THEME_VARIABLES[role];
 }
 
 export function isThemeAppearance(value: unknown): value is ThemeAppearance {
@@ -598,10 +456,6 @@ export function toCanonicalThemeColor(value: unknown): string | null {
     : null;
 }
 
-export function isThemeColor(value: unknown): value is string {
-  return toCanonicalThemeColor(value) !== null;
-}
-
 function parseThemeCollection(value: unknown): ThemeCollection | undefined {
   if (!isRecord(value) || typeof value.id !== "string" || !isThemeLabel(value.label)) {
     return undefined;
@@ -610,8 +464,7 @@ function parseThemeCollection(value: unknown): ThemeCollection | undefined {
   return { id: value.id, label: value.label.trim() };
 }
 
-function parseThemeColorOverrides(value: unknown, strict = true): ThemeColorOverrides {
-  if (!isRecord(value)) throw new Error("Theme colors must be an object.");
+function parseThemeColorOverrides(value: Record<string, unknown>, strict: boolean): ThemeColorOverrides {
   const overrides: Partial<Record<ThemeColorRole, string>> = {};
 
   for (const [role, color] of Object.entries(value)) {
@@ -664,21 +517,19 @@ function parseStoredTheme(value: unknown): ThemeDefinition | null {
     if (Object.keys(parsed).length > 0) variants = parsed;
   }
 
+  const collection = parseThemeCollection(value.collection);
   return {
     id: value.id,
     label: value.label.trim(),
     appearance: value.appearance,
     colors,
     ...(variants ? { variants } : {}),
-    ...(parseThemeCollection(value.collection)
-      ? { collection: parseThemeCollection(value.collection) }
-      : {}),
+    ...(collection ? { collection } : {}),
     ...(value.managed === true ? { managed: true } : {}),
   };
 }
 
-function parseStoredThemes(value: unknown): ReadonlyArray<ThemeDefinition> {
-  if (!Array.isArray(value)) return [];
+function parseStoredThemes(value: readonly unknown[]): ReadonlyArray<ThemeDefinition> {
   const themes: ThemeDefinition[] = [];
   for (const item of value) {
     const theme = parseStoredTheme(item);
@@ -687,50 +538,25 @@ function parseStoredThemes(value: unknown): ReadonlyArray<ThemeDefinition> {
   return themes;
 }
 
-function readStoredThemeLibrary(): { raw: ReadonlyArray<unknown>; themes: ReadonlyArray<ThemeDefinition> } {
-  if (typeof window === "undefined") return { raw: [], themes: [] };
+function readStoredThemeLibrary(): ReadonlyArray<ThemeDefinition> {
+  if (typeof window === "undefined") return [];
   try {
     const value = window.localStorage.getItem(CUSTOM_THEMES_STORAGE_KEY);
-    if (!value) return { raw: [], themes: [] };
+    if (!value) return [];
     const parsed: unknown = JSON.parse(value);
-    return Array.isArray(parsed)
-      ? { raw: parsed, themes: parseStoredThemes(parsed) }
-      : { raw: [], themes: [] };
+    return Array.isArray(parsed) ? parseStoredThemes(parsed) : [];
   } catch {
-    return { raw: [], themes: [] };
+    return [];
   }
 }
 
-function getCustomThemeLibrary(): ReadonlyArray<ThemeDefinition> {
-  if (customThemeCache === null) customThemeCache = readStoredThemeLibrary().themes;
+export function getCustomThemes(): ReadonlyArray<ThemeDefinition> {
+  if (customThemeCache === null) customThemeCache = readStoredThemeLibrary();
   return customThemeCache;
 }
 
-function notifyCustomThemes(): void {
-  customThemeCache = null;
-  for (const listener of customThemeListeners) listener();
-}
-
 export function invalidateCustomThemes(): void {
-  notifyCustomThemes();
-}
-
-export function getCustomThemes(): ReadonlyArray<ThemeDefinition> {
-  return getCustomThemeLibrary();
-}
-
-export function subscribeToCustomThemes(listener: () => void): () => void {
-  customThemeListeners.add(listener);
-  if (typeof window === "undefined") return () => customThemeListeners.delete(listener);
-
-  const handleStorage = (event: StorageEvent) => {
-    if (event.key === CUSTOM_THEMES_STORAGE_KEY || event.key === null) notifyCustomThemes();
-  };
-  window.addEventListener("storage", handleStorage);
-  return () => {
-    customThemeListeners.delete(listener);
-    window.removeEventListener("storage", handleStorage);
-  };
+  customThemeCache = null;
 }
 
 function writeStoredThemeLibrary(themes: ReadonlyArray<ThemeDefinition>): void {
@@ -738,7 +564,6 @@ function writeStoredThemeLibrary(themes: ReadonlyArray<ThemeDefinition>): void {
   const serialized = themes.map((theme) => canonicalizeThemeDefinition(theme));
   window.localStorage.setItem(CUSTOM_THEMES_STORAGE_KEY, JSON.stringify(serialized));
   customThemeCache = serialized;
-  for (const listener of customThemeListeners) listener();
 }
 
 function canonicalizeThemeDefinition(theme: ThemeDefinition): ThemeDefinition {
@@ -786,9 +611,7 @@ export function parseThemeFile(value: unknown): ThemeDefinition {
   if (!isThemeId(id)) {
     throw new Error("Theme ids may only contain lowercase letters, numbers, and hyphens.");
   }
-  if (RESERVED_THEME_IDS.has(id) || BUILT_IN_THEMES.some((theme) => theme.id === id)) {
-    throw new Error(`The theme id "${id}" is reserved.`);
-  }
+  checkNewThemeId(id);
 
   const colors = mergeThemeColors(appearance, value.colors, true);
   if (!colors) throw new Error("Theme files need a colors object.");
@@ -839,45 +662,29 @@ export function serializeThemeFile(theme: ThemeDefinition): string {
 }
 
 export function installCustomTheme(theme: ThemeDefinition): ThemeDefinition {
-  if (RESERVED_THEME_IDS.has(theme.id) || BUILT_IN_THEMES.some((item) => item.id === theme.id)) {
-    throw new Error(`The theme id "${theme.id}" is reserved.`);
-  }
+  checkNewThemeId(theme.id);
   const canonical = canonicalizeThemeDefinition(theme);
-  const current = getCustomThemeLibrary();
+  const current = getCustomThemes();
   if (current.some((item) => item.id === canonical.id)) {
-    throw new Error(`A theme named "${canonical.label}" is already installed.`);
+    throw new Error(`A theme with the id "${canonical.id}" is already installed.`);
   }
   writeStoredThemeLibrary([...current, canonical]);
   return canonical;
 }
 
-export function updateCustomTheme(theme: ThemeDefinition): ThemeDefinition {
-  if (RESERVED_THEME_IDS.has(theme.id) || BUILT_IN_THEMES.some((item) => item.id === theme.id)) {
-    throw new Error(`The theme id "${theme.id}" is reserved.`);
-  }
-  const canonical = canonicalizeThemeDefinition(theme);
-  const current = getCustomThemeLibrary();
-  const index = current.findIndex((item) => item.id === canonical.id);
-  if (index === -1) throw new Error(`The theme "${canonical.label}" is not installed.`);
-  const next = [...current];
-  next[index] = canonical;
-  writeStoredThemeLibrary(next);
-  return canonical;
-}
-
 export function removeCustomTheme(themeId: string): void {
-  const current = getCustomThemeLibrary();
+  const current = getCustomThemes();
   writeStoredThemeLibrary(current.filter((theme) => theme.id !== themeId));
 }
 
 export function getThemeDefinition(themeId: string): ThemeDefinition | null {
   // A pre-existing imported theme may already use the newly added Ember id.
   if (themeId === "t3-ember") {
-    const custom = getCustomThemeLibrary().find((theme) => theme.id === themeId);
+    const custom = getCustomThemes().find((theme) => theme.id === themeId);
     if (custom) return custom;
   }
   return BUILT_IN_THEMES.find((theme) => theme.id === themeId) ??
-    getCustomThemeLibrary().find((theme) => theme.id === themeId) ??
+    getCustomThemes().find((theme) => theme.id === themeId) ??
     null;
 }
 
@@ -886,14 +693,6 @@ export function getThemeColorsForMode(
   appearance: ThemeAppearance,
 ): ThemeColors | null {
   return appearance === theme.appearance ? theme.colors : theme.variants?.[appearance] ?? null;
-}
-
-export function getThemeModes(theme: ThemeDefinition): ReadonlyArray<ThemeAppearance> {
-  return (["light", "dark"] as const).filter((appearance) => getThemeColorsForMode(theme, appearance));
-}
-
-export function isKnownThemePreference(themeId: string): boolean {
-  return getThemeDefinition(themeId) !== null;
 }
 
 export function parseThemeHalves(raw: string | null): ThemeHalves | null {
@@ -928,30 +727,21 @@ export function resolveThemeHalf(
   return themeId;
 }
 
-export function resolveThemeAppearance(
+export function resolveThemeSelection(
   themeId: string,
   systemDark: boolean,
   appearanceMode: ThemePreferenceMode = "system",
   halves: ThemeHalves | null = null,
-): ThemeAppearance {
+): { resolvedThemeId: string; resolvedAppearance: ThemeAppearance } {
   const systemAppearance: ThemeAppearance = systemDark ? "dark" : "light";
   const requested = appearanceMode === "system" ? systemAppearance : appearanceMode;
-  const halfThemeId = resolveThemeHalf(themeId, halves, requested);
-  const definition = getThemeDefinition(halfThemeId);
-  if (!definition) return "light";
-  return getThemeColorsForMode(definition, requested) ? requested : definition.appearance;
-}
-
-export function resolveDesktopTheme(
-  themeId: string,
-  appearanceMode: ThemePreferenceMode = "system",
-  halves: ThemeHalves | null = null,
-): ThemePreferenceMode {
-  if (appearanceMode !== "system") return resolveThemeAppearance(themeId, false, appearanceMode, halves);
-  const definition = getThemeDefinition(themeId);
-  const hasLight = Boolean(halves?.light || definition && getThemeColorsForMode(definition, "light"));
-  const hasDark = Boolean(halves?.dark || definition && getThemeColorsForMode(definition, "dark"));
-  return hasLight && hasDark ? "system" : definition?.appearance ?? "light";
+  // Falling back to a single-appearance theme must not switch to the other half.
+  const resolvedThemeId = resolveThemeHalf(themeId, halves, requested);
+  const definition = getThemeDefinition(resolvedThemeId);
+  const resolvedAppearance = definition && getThemeColorsForMode(definition, requested)
+    ? requested
+    : definition?.appearance ?? "light";
+  return { resolvedThemeId, resolvedAppearance };
 }
 
 function removeThemeVariables(root: HTMLElement): void {
@@ -960,10 +750,8 @@ function removeThemeVariables(root: HTMLElement): void {
     "--app-theme-accent-hover",
     "--app-theme-border-subtle",
     "--app-theme-control-hover",
-    "--app-theme-dialog-shadow",
     "--app-theme-error-border",
     "--app-theme-focus-ring",
-    "--app-theme-overlay",
     "--app-theme-success",
     "--app-theme-success-surface",
     "--app-theme-text-placeholder",
@@ -977,9 +765,9 @@ function removeThemeVariables(root: HTMLElement): void {
 }
 
 /**
- * GitGui has a few older component aliases in addition to T3's canonical
- * roles. Keep those aliases derived from the active palette so custom themes
- * recolor the existing shell consistently during the migration.
+ * A v1 color may reference a compatibility alias with a fallback, e.g.
+ * diffAddition: var(--app-theme-success, #228844). Write the authored value
+ * to the alias too, so the static CSS alias can't form a cycle with the role.
  */
 function applyCompatibilityThemeVariables(root: HTMLElement, colors: ThemeColors): void {
   root.style.setProperty("--app-scrollbar-thumb", colors.terminalScrollbar);
@@ -988,20 +776,12 @@ function applyCompatibilityThemeVariables(root: HTMLElement, colors: ThemeColors
   root.style.setProperty("--app-theme-border-subtle", `color-mix(in srgb, oklch(from ${colors.border} l 0 h) 55%, transparent)`);
   root.style.setProperty("--app-theme-control-hover", colors.toolbarControlHover);
   root.style.setProperty(
-    "--app-theme-dialog-shadow",
-    "0 16px 48px rgb(0 0 0 / 24%)",
-  );
-  root.style.setProperty(
     "--app-theme-error-border",
     `color-mix(in srgb, ${colors.error} 35%, transparent)`,
   );
   root.style.setProperty(
     "--app-theme-focus-ring",
     `color-mix(in srgb, ${colors.focus} 25%, transparent)`,
-  );
-  root.style.setProperty(
-    "--app-theme-overlay",
-    "rgb(0 0 0 / 48%)",
   );
   root.style.setProperty("--app-theme-success", colors.diffAddition);
   root.style.setProperty("--app-theme-success-surface", `color-mix(in srgb, ${colors.diffAddition} 12%, ${colors.canvas})`);

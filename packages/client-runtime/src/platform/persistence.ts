@@ -9,6 +9,8 @@
  *   The client owns its tabs and recents in the browser, and that state is
  *   cleared by the client, not by the connection runtime.
  * - Registration storage separates secrets; removal clears its credential.
+ * - Target storage identifies the registration that supplied the shared
+ *   credential, independently of the current route order.
  * - Registration can stage a disabled record before SSH claim and activation;
  *   Electron commits the record and protected credential atomically.
  * - Removal documents partial commit: failures require authoritative durable
@@ -44,6 +46,7 @@ export class ConnectionTargetStore extends Context.Service<
   {
     readonly list: Effect.Effect<ReadonlyArray<ConnectionTarget>, ConnectionPersistenceError>;
     readonly listDisabled: Effect.Effect<ReadonlyArray<EnvironmentId>, ConnectionPersistenceError>;
+    readonly listCredentialSources: Effect.Effect<ReadonlyMap<EnvironmentId, string>, ConnectionPersistenceError>;
   }
 >()("@gitgui/client-runtime/platform/persistence/ConnectionTargetStore") {}
 

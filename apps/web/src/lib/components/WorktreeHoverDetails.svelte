@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { CommitInfo, WorktreeInfo } from "$lib/types/repository";
+  import type { CommitInfo, WorktreeInfo } from "@gitgui/contracts";
   let { worktree, commit }: { worktree: WorktreeInfo; commit?: CommitInfo } = $props();
   const name = $derived(worktree.path.split(/[\\/]/).filter(Boolean).at(-1) ?? worktree.path);
   const head = $derived(worktree.headOid && !/^0+$/.test(worktree.headOid) ? worktree.headOid : null);

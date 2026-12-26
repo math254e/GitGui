@@ -78,20 +78,20 @@
   --app-theme-terminal-scrollbar-hover: #bdbdbd;
 
   /* Compatibility aliases for existing controls. */
-  --app-scrollbar-thumb: #d6d6d6;
-  --app-scrollbar-thumb-hover: #bdbdbd;
-  --app-theme-accent-hover: #3160db;
-  --app-theme-border-subtle: color-mix(in srgb, oklch(from #e4e4e7 l 0 h) 55%, transparent);
-  --app-theme-control-hover: #f4f4f5;
+  --app-scrollbar-thumb: var(--app-theme-terminal-scrollbar);
+  --app-scrollbar-thumb-hover: var(--app-theme-terminal-scrollbar-hover);
+  --app-theme-accent-hover: var(--app-theme-message-action-hover);
+  --app-theme-border-subtle: color-mix(in srgb, oklch(from var(--app-theme-border) l 0 h) 55%, transparent);
+  --app-theme-control-hover: var(--app-theme-toolbar-control-hover);
   --app-theme-dialog-shadow: 0 16px 48px rgb(0 0 0 / 24%);
-  --app-theme-error-border: color-mix(in srgb, #fb2c36 35%, transparent);
-  --app-theme-focus-ring: color-mix(in srgb, #1b4ed8 25%, transparent);
+  --app-theme-error-border: color-mix(in srgb, var(--app-theme-error) 35%, transparent);
+  --app-theme-focus-ring: color-mix(in srgb, var(--app-theme-focus) 25%, transparent);
   --app-theme-overlay: rgb(0 0 0 / 48%);
-  --app-theme-success: #047857;
-  --app-theme-success-surface: color-mix(in srgb, #047857 12%, #fcfcfc);
-  --app-theme-text-placeholder: #71717b;
-  --app-theme-text-secondary: #27272a;
-  --app-theme-text-subtle: #71717b;
+  --app-theme-success: var(--app-theme-diff-addition);
+  --app-theme-success-surface: color-mix(in srgb, var(--app-theme-diff-addition) 12%, var(--app-theme-canvas));
+  --app-theme-text-placeholder: var(--app-theme-placeholder);
+  --app-theme-text-secondary: var(--app-theme-secondary-foreground);
+  --app-theme-text-subtle: var(--app-theme-secondary-label);
 }
 
 :root.dark,
@@ -172,20 +172,4 @@
   --app-theme-terminal-selection-background: #343a47;
   --app-theme-terminal-scrollbar: #222222;
   --app-theme-terminal-scrollbar-hover: #363636;
-
-  /* Compatibility aliases for existing controls. */
-  --app-scrollbar-thumb: #222222;
-  --app-scrollbar-thumb-hover: #363636;
-  --app-theme-accent-hover: #3061d9;
-  --app-theme-border-subtle: color-mix(in srgb, oklch(from #141414 l 0 h) 55%, transparent);
-  --app-theme-control-hover: #141414;
-  --app-theme-dialog-shadow: 0 16px 48px rgb(0 0 0 / 24%);
-  --app-theme-error-border: color-mix(in srgb, #fb414a 35%, transparent);
-  --app-theme-focus-ring: color-mix(in srgb, #346bf1 25%, transparent);
-  --app-theme-overlay: rgb(0 0 0 / 48%);
-  --app-theme-success: #6ee7b7;
-  --app-theme-success-surface: color-mix(in srgb, #6ee7b7 12%, #000000);
-  --app-theme-text-placeholder: #a3a3a3;
-  --app-theme-text-secondary: #f5f5f5;
-  --app-theme-text-subtle: #a3a3a3;
 }

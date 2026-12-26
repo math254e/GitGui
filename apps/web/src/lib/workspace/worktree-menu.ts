@@ -1,5 +1,5 @@
 import type { ContextMenuItem } from "$lib/contextMenu";
-import type { WorktreeInfo } from "$lib/types/repository";
+import type { WorktreeInfo } from "@gitgui/contracts";
 
 export function removableWorktree(worktree: WorktreeInfo): boolean {
   return worktree.isMain === false && !worktree.current && Boolean(worktree.headOid);

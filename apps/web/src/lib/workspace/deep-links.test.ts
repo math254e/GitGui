@@ -2,15 +2,11 @@ import { describe, expect, it } from "vitest";
 import { resolveDeepLinkTarget } from "./deep-links";
 
 describe("deep link targets", () => {
-  it("opens a repository", () => {
-    expect(resolveDeepLinkTarget("gitgui://repo/repo-4f1a5a9c10c8f782")).toBe(
-      "/repo/repo-4f1a5a9c10c8f782",
-    );
-  });
-
   it("opens an explicitly scoped repository without choosing a host for old links", () => {
     expect(resolveDeepLinkTarget("gitgui://repo/remote/repo-1")).toBe("/repo/remote/repo-1");
+    expect(resolveDeepLinkTarget("gitgui://repo/same")).toBe("/repo/same");
     expect(resolveDeepLinkTarget("gitgui://repo/repo-1")).toBe("/repo/repo-1");
+    expect(resolveDeepLinkTarget("gitgui://repo/repo-4f1a5a9c10c8f782")).toBe("/repo/repo-4f1a5a9c10c8f782");
     expect(resolveDeepLinkTarget("gitgui://repo/host%2Fone/repo%25two")).toBe("/repo/host%2Fone/repo%25two");
   });
 

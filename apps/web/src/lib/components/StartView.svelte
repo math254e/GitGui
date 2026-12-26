@@ -1,11 +1,8 @@
 <script lang="ts">
-  import { CloudDownload, FolderOpen, PlusSquare, Search, X } from "@lucide/svelte";
-  import { displayHostPath } from "$lib/display-host-path";
+  import type { ScopedRepositoryRef } from "@gitgui/client-runtime/workspace";
+  import { CloudDownload, FolderOpen, PlusSquare } from "@lucide/svelte";
   import { connectionStatusLabel } from "./connection-status";
-  import GroupedRepositoriesHome, {
-    type GroupedRepository,
-    type GroupedRepositoryTarget,
-  } from "./GroupedRepositoriesHome.svelte";
+  import GroupedRepositoriesHome, { type GroupedRepository } from "./GroupedRepositoriesHome.svelte";
 
   type Repository = {
     repositoryId: string;
@@ -14,26 +11,31 @@
     missing?: boolean;
   };
 
-  type Props = {
-    repositories: Repository[];
+  type FlatHome = {
+    repositories: readonly Repository[];
+    onChooseRepository: () => void;
+    onCreateRepository: () => void;
+    onOpenRepository: (repositoryId: string) => void;
+    onRemoveRepository: (repositoryId: string) => void | Promise<void>;
+  };
+
+  type GroupedHome = {
+    groupedRepositories: readonly GroupedRepository[];
+    onOpenScopedRepository: (target: ScopedRepositoryRef) => void;
+  };
+
+  type Props = (FlatHome & Partial<GroupedHome> | GroupedHome & Partial<FlatHome>) & {
     loading: boolean;
     error: string;
     connectionError?: boolean;
-    onChooseRepository: () => void;
-    onCreateRepository: () => void;
-    onRemoveRepository: (repositoryId: string) => void | Promise<void>;
     canCreateRepository?: boolean;
     canOpenRepository?: boolean;
     canRemoveRepository?: boolean;
     openUnavailableReason?: string;
     createUnavailableReason?: string;
     removeUnavailableReason?: string;
-    onOpenRepository: (repositoryId: string) => void;
     onRetryConnection?: () => void;
-    /** When supplied with onOpenScopedRepository, replaces the legacy flat list. */
-    groupedRepositories?: readonly GroupedRepository[];
-    onOpenScopedRepository?: (target: GroupedRepositoryTarget) => void;
-    onRemoveScopedRepository?: (target: GroupedRepositoryTarget) => void | Promise<void>;
+    onRemoveScopedRepository?: (target: ScopedRepositoryRef) => void | Promise<void>;
     environments?: readonly { id: string; label: string; primary: boolean; canOpen?: boolean; canCreate: boolean; openReason?: string; createReason?: string }[];
     onChooseRepositoryForEnvironment?: (environmentId: string) => void;
     onCreateRepositoryForEnvironment?: (environmentId: string) => void;
@@ -67,7 +69,6 @@
     onRetryEnvironmentCatalog,
   }: Props = $props();
 
-  let search = $state("");
   let operationEnvironmentId = $state("");
   const canCreateHere = $derived(environments === undefined ? canCreateRepository : environments.find((entry) => entry.id === operationEnvironmentId)?.canCreate === true);
   const operationEnvironment = $derived(environments?.find((entry) => entry.id === operationEnvironmentId));
@@ -79,17 +80,23 @@
       operationEnvironmentId = environments?.find((entry) => entry.primary)?.id ?? environments?.[0]?.id ?? "";
     }
   });
-  const filteredRepos = $derived(
-    repositories.filter((repo) => {
-      const query = search.trim().toLowerCase();
 
-      if (!query) {
-        return true;
-      }
-
-      return repo.title.toLowerCase().includes(query) || repo.root.toLowerCase().includes(query) || displayHostPath(repo.root).toLowerCase().includes(query);
-    }),
-  );
+  // Flat adapters own the environment. Only the repository ID leaves this view.
+  const flatRepositories = $derived<GroupedRepository[]>((repositories ?? []).map((repo) => ({
+    groupId: repo.repositoryId,
+    title: repo.title,
+    locations: [{
+      target: { environmentId: "", repositoryId: repo.repositoryId },
+      environmentLabel: "",
+      path: repo.root,
+      missing: repo.missing,
+      openTitle: repo.missing ? "Directory missing. Restore it and select this repository to retry, or remove it from GitGui." : undefined,
+      removeAvailability: {
+        allowed: canRemoveRepository && !loading,
+        reason: !canRemoveRepository ? removeUnavailableReason : loading ? "Please wait." : "",
+      },
+    }],
+  })));
 </script>
 
 <section class="h-full min-h-0 overflow-auto bg-[var(--app-theme-canvas)] text-[var(--app-theme-text)]">
@@ -106,7 +113,7 @@
         type="button"
         disabled={loading || !canOpenHere}
         title={canOpenHere ? "Open a repository path" : openReason}
-        onclick={() => onChooseRepositoryForEnvironment && operationEnvironmentId ? onChooseRepositoryForEnvironment(operationEnvironmentId) : onChooseRepository()}
+        onclick={() => onChooseRepositoryForEnvironment && operationEnvironmentId ? onChooseRepositoryForEnvironment(operationEnvironmentId) : onChooseRepository?.()}
       >
         <FolderOpen aria-hidden="true" class="text-[var(--app-theme-text-muted)]" size={16} />
         {loading ? "Opening" : "Open"}
@@ -127,7 +134,7 @@
         type="button"
         disabled={!canCreateHere || loading}
         title={canCreateHere ? "Create a repository" : createReason}
-        onclick={() => onCreateRepositoryForEnvironment && operationEnvironmentId ? onCreateRepositoryForEnvironment(operationEnvironmentId) : onCreateRepository()}
+        onclick={() => onCreateRepositoryForEnvironment && operationEnvironmentId ? onCreateRepositoryForEnvironment(operationEnvironmentId) : onCreateRepository?.()}
       >
         <PlusSquare aria-hidden="true" class="text-[var(--app-theme-text-muted)]" size={16} />
         Create
@@ -181,63 +188,11 @@
         onRemoveLocation={onRemoveScopedRepository}
       />
     {:else}
-    <div class="relative mt-4">
-      <Search
-        aria-hidden="true"
-        class="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-[var(--app-theme-text-subtle)]"
-        size={16}
+      <GroupedRepositoriesHome
+        repositories={flatRepositories}
+        onOpenLocation={({ repositoryId }) => onOpenRepository?.(repositoryId)}
+        onRemoveLocation={({ repositoryId }) => onRemoveRepository?.(repositoryId)}
       />
-      <label class="sr-only" for="repository-search">Search repositories</label>
-      <input
-        id="repository-search"
-        class="h-9 w-full rounded-sm border border-[var(--app-theme-input)] bg-[var(--app-theme-canvas)] pr-3 pl-8 text-sm text-[var(--app-theme-text)] outline-none placeholder:text-[var(--app-theme-placeholder)] focus:border-[var(--app-theme-focus)] focus:ring-2 focus:ring-[var(--app-theme-focus-ring)]"
-        bind:value={search}
-        placeholder="Search repositories"
-      />
-    </div>
-
-    <section class="mt-6">
-      <h2 class="mb-2 text-[18px] font-medium text-[var(--app-theme-text)]">All repositories</h2>
-
-      {#if filteredRepos.length}
-        <ul class="space-y-1">
-          {#each filteredRepos as repo (repo.repositoryId)}
-            <li>
-              <div class="group relative grid min-w-0 grid-cols-[1fr] items-center gap-2 border-b border-[var(--app-theme-border-subtle)] pr-9 transition-colors hover:bg-[var(--app-theme-sidebar-row-hover)]">
-                <button
-                  class="grid min-h-10 min-w-0 w-full grid-cols-[minmax(0,auto)_1fr] items-center gap-4 px-2 py-1 text-left leading-5 focus-visible:outline-2 focus-visible:outline-inset focus-visible:outline-[var(--app-theme-focus)]"
-                  type="button"
-                  title={repo.missing ? "Directory missing. Restore it and select this repository to retry, or remove it from GitGui." : undefined}
-                  onclick={() => onOpenRepository(repo.repositoryId)}
-                >
-                  <span class="flex min-w-0 items-center gap-2">
-                    <span class="truncate text-sm font-semibold text-[var(--app-theme-text)]">{repo.title}</span>
-                    {#if repo.missing}
-                      <span class="shrink-0 rounded-sm border border-[var(--app-theme-error-border)] bg-[var(--app-theme-error-surface)] px-1.5 text-xs font-medium leading-5 text-[var(--app-theme-error-foreground)]">Missing</span>
-                    {/if}
-                  </span>
-                  <span class="truncate font-mono text-xs text-[var(--app-theme-text-secondary)]">{displayHostPath(repo.root)}</span>
-                </button>
-                <button
-                  class="absolute right-1 top-1/2 inline-flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-sm text-[var(--app-theme-error-foreground)] opacity-100 transition-colors hover:bg-[var(--app-theme-error-surface)] focus-visible:outline-2 focus-visible:outline-[var(--app-theme-focus)] aria-disabled:cursor-not-allowed aria-disabled:opacity-40 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
-                  type="button"
-                  aria-label={`Remove ${repo.title} from GitGui${!canRemoveRepository ? `. ${removeUnavailableReason}` : loading ? ". Please wait." : ""}`}
-                  title={canRemoveRepository ? "Remove from GitGui (files stay on disk)" : removeUnavailableReason}
-                  aria-disabled={loading || !canRemoveRepository}
-                  onclick={() => { if (!loading && canRemoveRepository) void onRemoveRepository(repo.repositoryId); }}
-                >
-                  <X aria-hidden="true" size={16} />
-                </button>
-              </div>
-            </li>
-          {/each}
-        </ul>
-      {:else if repositories.length}
-        <p class="py-3 text-sm text-[var(--app-theme-text-secondary)]">No repositories match your search.</p>
-      {:else}
-        <p class="py-3 text-sm text-[var(--app-theme-text-secondary)]">No repositories are configured on this server.</p>
-      {/if}
-    </section>
     {/if}
   </div>
 </section>

@@ -1,26 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MemoryStorage, json as response, testDescriptor as descriptor } from "./connection.test-support";
 import * as Effect from "effect/Effect";
 import { EnvironmentId } from "@gitgui/contracts/environment";
-import { PrimaryConnectionRegistration } from "@gitgui/client-runtime/connection/catalog";
-import { PrimaryConnectionTarget } from "@gitgui/client-runtime/connection/model";
-import * as EnvironmentRegistry from "@gitgui/client-runtime/connection/registry";
 import { PrimaryEnvironmentAuth } from "@gitgui/client-runtime/platform/capabilities";
 import { ApplicationWorkspaceMetadataAdapter } from "../client-runtime/application-workspace-metadata";
 import { ApplicationWorkspace } from "../client-runtime/application-workspace";
 import { createCatalogBackend, type WebConnectionOptions } from "./platform";
 import { WebApplicationRuntime } from "./runtime";
 
-function memoryStorage(): Storage {
-  const values = new Map<string, string>();
-  return { get length() { return values.size; }, clear: () => values.clear(), key: (i) => [...values.keys()][i] ?? null,
-    getItem: (key) => values.get(key) ?? null, setItem: (key, value) => { values.set(key, value); }, removeItem: (key) => { values.delete(key); } };
-}
 const first = EnvironmentId.make("environment-first");
 const second = EnvironmentId.make("environment-second");
 const primary = EnvironmentId.make("environment-primary");
-const descriptor = (environmentId: string) => ({ schemaVersion: 1, environmentId, label: environmentId, serverVersion: "0.1.0", protocolVersion: 2,
-  platform: "linux", architecture: "x64", capabilities: [], auth: { bootstrapMethods: ["pairing"], sessionMethods: ["bearer"], required: true }, endpoints: [] });
-const response = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
 let options: WebConnectionOptions;
 let runtime: WebApplicationRuntime | undefined;
 let application: ApplicationWorkspace | undefined;
@@ -33,7 +23,7 @@ beforeEach(() => {
   vi.stubGlobal("navigator", { onLine: true });
   vi.stubGlobal("history", { state: null, replaceState: () => undefined });
   tickets = [];
-  options = { desktop: null, storage: memoryStorage(), fetchFn: vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+  options = { desktop: null, storage: new MemoryStorage(), fetchFn: vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : input.toString());
     const id = url.hostname === "b.test" ? second : url.hostname === "primary.test" ? primary : first;
     const authorization = new Headers(input instanceof Request ? input.headers : init?.headers).get("authorization") ?? "";
@@ -89,13 +79,6 @@ describe("browser re-pair with actual registry and storage", () => {
   it("re-pairs a disconnected platform primary and lets its real supervisor retry", async () => {
     runtime = new WebApplicationRuntime(options, { tabOwnership: "external" });
     await runtime.start();
-    const managed = runtime["runtime"];
-    await managed.runPromise(Effect.gen(function* () {
-      const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
-      yield* registry.registerPlatform(new PrimaryConnectionRegistration({ target: new PrimaryConnectionTarget({
-        environmentId: primary, label: "Primary", httpBaseUrl: "https://primary.test/", wsBaseUrl: "wss://primary.test/",
-      }) }));
-    }));
     await phase(primary, "blocked");
     await runtime.addDirect("https://primary.test/", { kind: "pairing", token: "fresh-grant" });
     await vi.waitFor(() => expect(tickets).toContain(`Bearer new-${primary}`), { timeout: 4000 });
@@ -117,22 +100,16 @@ describe("browser re-pair with actual registry and storage", () => {
       if (url.pathname === "/api/auth/session") return rejectNarrow && authorization === "Bearer narrow-session"
         ? response({ error: "unauthorized" }, 401)
         : response({ environmentId: primary, sessionId: "session", scopes: ["repository:read"], expiresAtUnixMs: Date.now() + 3600_000 });
-      if (url.pathname === "/api/auth/websocket-ticket") return response({ error: "unavailable" }, 503);
+      if (url.pathname === "/api/auth/websocket-ticket") { tickets.push(authorization); return response({ error: "unavailable" }, 503); }
       throw new Error(`Unexpected path ${url.pathname}`);
     }) };
     runtime = new WebApplicationRuntime(options, { tabOwnership: "external" });
-    const managed = runtime["runtime"];
-    const read = Effect.gen(function* () { return yield* (yield* PrimaryEnvironmentAuth).bearerToken; });
-    await managed.runPromise(read);
-    await managed.runPromise(Effect.gen(function* () {
-      const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
-      yield* registry.registerPlatform(new PrimaryConnectionRegistration({ target: new PrimaryConnectionTarget({
-        environmentId: primary, label: "Primary", httpBaseUrl: "https://primary.test/", wsBaseUrl: "wss://primary.test/",
-      }) }));
-    }));
+    await runtime.start();
+    await vi.waitFor(() => expect(tickets).toContain("Bearer admin-session"), { timeout: 4000 });
     await runtime.addDirect("https://primary.test/", { kind: "pairing", token: "narrow-pairing" });
     rejectNarrow = true;
-    await expect(managed.runPromise(read)).rejects.toMatchObject({ reason: "authentication" });
+    const read = Effect.flatMap(PrimaryEnvironmentAuth, (auth) => auth.bearerToken);
+    await expect(runtime["runtime"].runPromise(read)).rejects.toMatchObject({ reason: "authentication" });
     expect(exchanges).toBe(2); // Initial bootstrap plus explicit pairing; no fallback.
   });
 });

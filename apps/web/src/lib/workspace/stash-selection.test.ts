@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { StashInfo } from "../types/repository";
+import type { StashInfo } from "@gitgui/contracts";
 import { captureStashActionContext, reconcileSelectedStash, stashContextPaths } from "./stash-selection";
 
 const stash: StashInfo = {

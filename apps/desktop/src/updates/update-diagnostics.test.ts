@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { DesktopUpdates, type UpdateEngine, type UpdateEngineEvents, type UpdateLifecycle } from "./desktop-updates.js";
+import { updateHarness } from "../../test/update-harness.js";
+import type { DesktopUpdates, UpdateEngine, UpdateLifecycle } from "./desktop-updates.js";
 import type { UpdateDiagnostic, UpdateDiagnosticSink } from "./update-diagnostics.js";
 
 // Based on T3 DesktopUpdates.test.ts's bounded updater failure context test.
@@ -13,21 +14,11 @@ function harness(overrides: Partial<UpdateEngine> = {}, lifecycleOverrides: Part
   diagnostics?: UpdateDiagnosticSink) {
   vi.useFakeTimers();
   const records: UpdateDiagnostic[] = [];
-  let events!: UpdateEngineEvents;
-  const engine: UpdateEngine = {
-    configure: vi.fn(), subscribe: (callbacks) => { events = callbacks; return vi.fn(); },
-    check: vi.fn(async () => events.available({ version: "1.2.0" })),
-    download: vi.fn(async () => events.downloaded({ version: "1.2.0" })),
-    install: vi.fn(), cancelDownload: vi.fn(), ...overrides,
-  };
-  const lifecycle: UpdateLifecycle = {
-    stopForInstall: vi.fn(async () => {}), recoverFromInstall: vi.fn(async () => {}), ...lifecycleOverrides,
-  };
-  const updates = new DesktopUpdates(engine, lifecycle, { currentVersion: "1.1.0",
-    releaseBaseUrl: "https://updates.test/releases", diagnostics: diagnostics ?? ((record) => records.push(record)) });
-  services.push(updates);
-  updates.start();
-  return { updates, engine, lifecycle, records, get events() { return events; } };
+  const fixture = updateHarness(overrides, lifecycleOverrides, {
+    diagnostics: diagnostics ?? ((record) => records.push(record)),
+  });
+  services.push(fixture.updates);
+  return { ...fixture, records };
 }
 
 function expectConfidential(h: ReturnType<typeof harness>) {
@@ -196,12 +187,9 @@ describe("bounded updater diagnostics", () => {
 
   it("emits bounded diagnostics through the default desktop sink without configuration", async () => {
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
-    const engine = { configure() {}, subscribe: () => () => {}, check: async () => { throw failure; },
-      download: async () => {}, install() {}, cancelDownload() {} };
-    const updates = new DesktopUpdates(engine, { stopForInstall: async () => {}, recoverFromInstall: async () => {} },
-      { currentVersion: "1.1.0", releaseBaseUrl: "https://updates.test" });
+    const { updates } = updateHarness({ check: async () => { throw failure; } });
     services.push(updates);
-    updates.start(); await updates.check();
+    await updates.check();
     expect(log).toHaveBeenCalledExactlyOnceWith("[gitgui-updates]", {
       component: "desktop-updates", channel: "latest", operation: "check", errorTag: "ElectronUpdaterCheckForUpdatesError",
     });

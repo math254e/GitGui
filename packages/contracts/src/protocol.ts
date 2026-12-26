@@ -32,6 +32,8 @@ export const WS_METHOD_NAMES = [
   "git.stage",
   "git.unstage",
   "git.commit",
+  "git.conflict.review",
+  "git.conflict.resolve",
   "git.hunk_preview",
   "git.apply_hunks",
   "git.discard_preview",
@@ -61,6 +63,7 @@ export const WS_METHOD_NAMES = [
   "git.commit.checkout",
   "git.branch.rename",
   "git.branch.delete",
+  "git.branch.restore",
   "git.worktree.remove",
   "git.worktree.create",
   "git.stash.push",
@@ -85,33 +88,33 @@ export const STASH_FEATURE_METHOD_NAMES = [
   "git.stash.file_diff",
 ] as const;
 
-export type GitIntegrationKind = "merge" | "rebase" | "unknown";
+export type GitIntegrationKind = "merge" | "rebase" | "cherryPick" | "revert" | "unknown";
 
 export type GitIntegrationState = { kind: GitIntegrationKind, unresolvedPaths: Array<string>, };
 
 export type GitIntegrationReview = { currentRef: string, headOid: string,
 /**
- * Literal branch ref or full commit object ID for rebase.
+ * Literal branch ref or full commit object ID for a commit action.
  */
 targetRef: string, targetOid: string, };
 
-export type GitIntegrationAction = "merge" | "rebase";
+export type GitIntegrationAction = "merge" | "rebase" | "cherryPick" | "revert";
 
 export type GitIntegrationRecovery = "continue" | "abort" | "skip";
 
 export type GitIntegrationReviewParams = { repositoryId: string,
 /**
- * Literal branch ref or full commit object ID for rebase.
+ * Literal branch ref or full commit object ID for a commit action.
  */
 targetRef: string, };
 
-export type GitIntegrationStartParams = { repositoryId: string, review: GitIntegrationReview, action: GitIntegrationAction, };
+export type GitIntegrationStartParams = { repositoryId: string, review: GitIntegrationReview, action: GitIntegrationAction, autoStash?: boolean, };
 
 export type GitIntegrationRecoverParams = { repositoryId: string, kind: GitIntegrationKind, action: GitIntegrationRecovery, };
 
 export type GitIntegrationFailure = { message: string, stderr: string, status: number | null, };
 
-export type GitIntegrationOutcome = { state: GitIntegrationState | null, failure: GitIntegrationFailure | null, };
+export type GitIntegrationOutcome = { state: GitIntegrationState | null, failure: GitIntegrationFailure | null, stashIssue?: string, };
 
 export type GitRewritePushReview = { currentRef: string, localOid: string, remote: string, destinationRef: string, remoteOid: string, destinationFingerprint: string, commitsRemoved: number | null, };
 
@@ -670,6 +673,10 @@ export type GitCommitParams = {
  */
 repositoryId: string,
 /**
+ * Explicit shortcut, only when the index has no staged changes.
+ */
+stageAll?: boolean,
+/**
  * The commit title or summary line.
  */
 summary: string,
@@ -683,6 +690,14 @@ export type GitCommitResult = { repository: RepositorySummary, snapshot: Reposit
  * Object ID of the newly created commit.
  */
 commitHash: string, };
+
+export type GitConflictChoice = "edited" | "ours" | "theirs" | "delete";
+
+export type GitConflictReviewParams = { repositoryId: string, filePath: string, };
+
+export type GitConflictReview = { revision: string, base: string | null, ours: string | null, theirs: string | null, worktree: string | null, binary: boolean, hasOurs: boolean, hasTheirs: boolean, markerSize: number, };
+
+export type GitConflictResolveParams = { repositoryId: string, filePath: string, revision: string, choice: GitConflictChoice, content?: string, };
 
 export type GitHunk = { id: number, header: string, patch: string, };
 
@@ -724,9 +739,23 @@ export type GitBranchSyncParams = { repositoryId: string, branchRef: string, exp
 
 export type GitFetchResult = { repository: RepositorySummary, snapshot: RepositorySnapshot, remote?: string, tagConflicts?: Array<GitTagFetchConflict>, };
 
-export type GitPullResult = { repository: RepositorySummary, snapshot: RepositorySnapshot, };
+export type GitStashBefore = { expectedHead: string, expectedBranch: string | null, };
 
-export type GitPushResult = { repository: RepositorySummary, snapshot: RepositorySnapshot, tagError?: string, };
+export type GitPullParams = { repositoryId: string, stashBefore?: GitStashBefore, };
+
+export type GitCommitCheckoutParams = { repositoryId: string, commitHash: string, stashBefore?: GitStashBefore, };
+
+export type GitPullResult = { repository: RepositorySummary, snapshot: RepositorySnapshot,
+/**
+ * Pull completed, but restoring the temporary stash requires attention.
+ */
+stashIssue?: string, };
+
+export type GitPushResult = { repository: RepositorySummary, snapshot: RepositorySnapshot, tagError?: string,
+/**
+ * Local branch rejected because the configured upstream has new commits.
+ */
+rejectedUpstream?: string, };
 
 export type GitBranchListParams = { repositoryId: string, };
 
@@ -746,7 +775,7 @@ startPoint?: string,
 /**
  * Whether to switch to the new branch after creating it.
  */
-checkout: boolean, };
+checkout: boolean, stashBefore?: GitStashBefore, };
 
 export type GitBranchCreateResult = { repository: RepositorySummary, snapshot: RepositorySnapshot, };
 
@@ -762,7 +791,7 @@ export type GitTagDeleteParams = { repositoryId: string, name: string, expectedO
 
 export type GitTagDeleteResult = { repository: RepositorySummary, snapshot: RepositorySnapshot, };
 
-export type GitTagTargetParams = { repositoryId: string, name: string, expectedObjectId: string, };
+export type GitTagTargetParams = { repositoryId: string, name: string, expectedObjectId: string, stashBefore?: GitStashBefore, };
 
 export type GitTagMutationResult = { repository: RepositorySummary, snapshot: RepositorySnapshot, };
 
@@ -776,7 +805,7 @@ export type GitBranchSwitchParams = { repositoryId: string, name: string,
 /**
  * Attempt to carry local changes across the branch switch.
  */
-merge: boolean, };
+merge: boolean, stashBefore?: GitStashBefore, };
 
 export type GitBranchSwitchResult = { repository: RepositorySummary, snapshot: RepositorySnapshot, };
 
@@ -788,11 +817,19 @@ export type GitBranchDeleteParams = { repositoryId: string, name: string, expect
  */
 force: boolean, };
 
+export type DeletedBranch = { name: string, target: string, deletedAtMs: number, worktreePaths: Array<string>, };
+
+export type GitBranchRestoreParams = { repositoryId: string, recovery: DeletedBranch, };
+
 export type GitWorktreeRemoveParams = { repositoryId: string, worktreePath: string, expectedHead: string, expectedBranch: string | null, deleteBranch: boolean,
 /**
  * Permits unmerged branch deletion, never forced worktree removal.
  */
-forceBranchDeletion: boolean, };
+forceBranchDeletion: boolean,
+/**
+ * Save staged, unstaged and untracked changes before non-forced removal.
+ */
+stashBefore?: boolean, };
 
 export type GitWorktreeCreateParams = { repositoryId: string,
 /**
@@ -816,7 +853,7 @@ message?: string,
  */
 includeUntracked: boolean, };
 
-export type GitStashPushResult = { repository: RepositorySummary, snapshot: RepositorySnapshot, };
+export type GitStashPushResult = { noChanges?: boolean, repository: RepositorySummary, snapshot: RepositorySnapshot, };
 
 export type GitStashPopParams = { repositoryId: string, };
 
@@ -1026,7 +1063,11 @@ stashes: Array<StashInfo>,
 /**
  * Git worktrees attached to this repository.
  */
-worktrees: Array<WorktreeInfo>, };
+worktrees: Array<WorktreeInfo>,
+/**
+ * Unexpired GitGui deletions with no current branch of the same name.
+ */
+deletedBranches?: Array<DeletedBranch>, };
 
 export type CommitInfo = { hash: string, parents: Array<string>, author: string, timestamp: number, message: string, };
 
@@ -1092,6 +1133,10 @@ export type GraphEdge = { from: string, to: string, edgeType: GraphEdgeType, };
 export type GraphEdgeType = "normal" | "merge";
 
 export type CommitRef = { name: string, shortName: string, target: string,
+/**
+ * Full upstream ref for a local tracking branch.
+ */
+upstream?: string,
 /**
  * Literal tag object ID before peeling. Omitted for branches and older servers.
  */

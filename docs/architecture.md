@@ -96,6 +96,23 @@ Copy T3 Code's concepts, terminology, layering, and infrastructure where they ap
 - serving the hosted client when configured;
 - readiness, health, version, and capability reporting.
 
+Embedded and foreground servers share listener binding, readiness and graceful
+shutdown. The embedded handle requests shutdown when dropped. The foreground
+process also owns signal handling, readiness output and desktop control. On
+Linux a managed SSH host retains its ownership guard while workers, watchers
+and sockets drain. Discovery reports the actual bound address and the active
+authentication policy, including policy restored from disk.
+
+Only a missing `repositories.json` starts an empty catalog. If the file cannot
+be read or validated, startup stops before merging command-line repositories.
+Repair or restore the existing catalog before restarting. Repeated paths keep
+their registered IDs.
+
+Repository workers confirm that Git's canonical top level matches the registered
+checkout after acquiring the operation lock. This includes cache-backed reads.
+If a nested checkout loses its Git metadata, operations fail before they can
+target the parent. External changes between subprocesses are still possible.
+
 ### Rust Git core
 
 `gitgui-core` owns:
@@ -376,6 +393,18 @@ deep links over the narrow preload bridge, and owns update checks and
 installation. Packaged builds enable updates only when
 `GITGUI_UPDATE_FEED_URL` is a credential-free HTTPS URL. The renderer receives
 typed update state and cannot configure arbitrary feeds.
+
+Main queues the latest 32 validated links in order until the main frame has
+loaded and the workspace has subscribed. Preload signals the first subscription
+and last removal through a private, origin-checked channel. Full navigation,
+renderer loss or a new window resets readiness. Either load completion or a
+new subscription can flush the queue.
+
+Ordinary quit closes updates and waits for backend shutdown and SSH disposal
+to settle once. Repeated quit or activation events cannot bypass this cleanup.
+Update installation has its own prepared handoff. After acknowledging shutdown,
+the exact child must exit with code zero and no signal. A failed exit cancels
+preparation and enters recovery. Ordinary restarts still accept signal exits.
 
 The desktop backend manager owns the exact server child. It publishes a local
 connection only after receiving the child's ready address and fetching its

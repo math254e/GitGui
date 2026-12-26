@@ -39,15 +39,16 @@ support primary and multi-route renaming without replacing supervisors, rewritin
 registrations or introducing a server RPC. Electron persists these presentation
 preferences through its narrow bridge, alongside its existing catalog and protected
 credentials. See [connection-runtime.md](./connection-runtime.md#environment-names)
-for fallback, legacy-label handling and persistence limitations. No vendored body,
-manifest hash, upstream snapshot, Effect or @effect/vitest pin changes for naming.
+for fallback, legacy-label handling and persistence limitations. The SSH manifest
+records the label-aware onboarding implementation at its original upstream pin.
 
 `crates/gitgui-core/src/git/repository_identity.rs` separately translates the
 same checkout's `apps/server/src/project/RepositoryIdentityResolver.ts` and
 `packages/shared/src/git.ts` remote selection and normalization rules to Rust.
-It returns only safe comparison keys and rejects unsupported URL forms instead
-of preserving their raw text. Its bounded Git reader is not yet connected to
-the server catalog; the runtime snapshot and Effect pins are unchanged.
+It returns only safe comparison keys and rejects unsupported URL forms. The
+server catalog samples metadata paths before discovery. Linked or separate Git
+directories may require one additional bounded pass. If paths or stamps change
+again, the result stays stale. Stable lookups keep the one-minute TTL.
 
 `apps/web/src/lib/connection/environment-workspace.ts` is a GitGui-owned
 Promise adapter informed by the same inspected checkout's
@@ -62,10 +63,12 @@ listeners and resetting event sequence state. GitGui's legacy tab projection and
 external-coordinator mode are domain integration, not copied T3 product behavior.
 No vendored implementation, manifest hash, snapshot or dependency pin changes.
 
-The check requires the checkout to be at the pinned commit, rejects dirty
-upstream file contents, compares verbatim bodies, and verifies SHA-256 hashes
-of both the upstream and GitGui versions of every adapted file. Updating a
-hash records a reviewed adaptation; it does not establish behavioral parity.
+The check requires the pinned commit and compares the upstream checkout to
+the exact committed bytes. On GitGui targets it normalizes CRLF to LF before
+checking headers, comparing verbatim bodies and hashing adaptations. Both the
+upstream and adapted SHA-256 digests must match. Unknown modes fail even when
+recording adaptations. A digest records reviewed content. Behavioral changes
+also require focused tests.
 The checks themselves have isolated fixture tests in
 `scripts/vendor-t3code.test.mjs`, included in `npm test`.
 
@@ -88,11 +91,22 @@ connection-runtime and RPC protocol sources. Only the reviewed local
 Effect and @effect/vitest pins remain unchanged because this checkout differs
 from the recorded snapshot. Transport/session/retry behavior is unchanged.
 
+The adapted `rpc/protocol.ts` registry includes `git.conflict.review` and
+`git.conflict.resolve`. Rust defines their payloads, reads unmerged Git index
+stages and checks the reviewed revision before staging the result. The promise
+facade calls these methods through the existing session. Only the local registry
+hash changes for this addition.
+
 The GitGui RPC registry also includes reviewed local branch rename/delete
 methods. Their parameters come from Rust and include the expected branch tip;
 mutation outcomes return before repository refresh. This extends the existing
 GitGui method-table divergence in `rpc/protocol.ts` without changing session,
 connection, or retry ownership.
+
+The same registry adds `git.branch.restore` for a reviewed recovery entry
+from a repository snapshot. The Rust server checks the recorded deletion
+time, full tip, missing destination and affected worktrees. Only the adapted
+method table and its local manifest hash change in the vendored runtime.
 
 The adapted RPC table also exposes branch-targeted pull and push, with the
 local branch ref and expected tip defined in the Rust protocol. The existing
@@ -106,6 +120,10 @@ the server has already removed without changing the connection runtime.
 The same table includes `git.worktree.create` for a branch ref or commit ID;
 Rust chooses the sibling path and returns a repository snapshot.
 It also includes `git.commit.checkout` for detached checkout of a full commit ID.
+The adapted RPC table uses separate generated pull and commit-checkout input
+types so the caller can opt in to stashing against a reviewed checkout.
+The Rust contracts also carry optional integration stash and stage-all commit
+flags. These capabilities are GitGui domain behavior and use the same session.
 
 Issue #4 extends the adapted `rpc/session.ts` request lifetime: interruption and
 timeout notify capable Rust servers using the generated `CancelRequest`, pending
@@ -193,24 +211,29 @@ diagnostic and enter ordinary owned-resource shutdown. The existing profile,
 credentials and server identity paths are preserved. This prevents a secondary
 development launch from continuing against an installed app's shared profile.
 
+Quit permission follows T3's desktop lifecycle separately from cleanup state.
+GitGui suppresses repeated quit events until updates, backend shutdown and SSH
+disposal settle. The updater still needs a private Rust shutdown acknowledgement
+and a clean exit from the exact child. The isolated SSH password prompt and
+its parent use the same cancellation callback with independent registrations.
+
 ### Remote reliability and separately pinned SSH sources
 
 The SSH/primitives, Electron prompt/service and shared onboarding additions are
 adapted from `70cd258d8aac43ea57494527b00bf36de3efa6c0`. Their source/test inventory
 and reviewed adaptation hashes live in `scripts/t3code-ssh-sources.json`, checked
 by `node scripts/vendor-t3code-ssh.mjs`. This is independent of the original
-client-runtime snapshot above. The current upstream uses Effect beta.103;
+client-runtime snapshot above. The SSH reference uses Effect beta.103.
 GitGui retains `effect`, `@effect/vitest` and Node platform packages at 4.0.5.
 [Compatibility probes](ssh-source-compatibility.md) establish scoped process,
 HTTP and prompt behavior under those pins. There is no downgrade or bulk runtime
 resynchronization, and stable import/API translations are recorded adaptations.
 
-The original runtime commit is absent from the current reference checkout's
-object database; a fetch of that exact object timed out. Full `vendor:sync`
-against that snapshot could therefore not be repeated. Its commit and upstream
-hashes are retained. The eight runtime files changed for reliability have
-reviewed current target hashes, recorded separately in the manifest's
-`reliabilityAdaptationReview`; this does not certify unavailable upstream bytes.
+Use a checkout at each recorded commit. Run the runtime check at `1688f965`.
+Pass the SSH manifest and the checkout at `70cd258d` as the two arguments to
+`node scripts/vendor-t3code-ssh.mjs`. The `files` entries record current digests.
+The separate `reliabilityAdaptationReview` and `sessionScopeAdaptationReview`
+sections preserve the earlier review history.
 
 The existing runtime files keep their original source headers and snapshot.
 Their new divergences are: scoped SSH gateway calls and explicit ownership
@@ -227,6 +250,34 @@ same-user exact-instance control sockets and SQLite auth are GitGui translations
 and ownership corrections, not claimed upstream guarantees. See
 [the host contract](ssh-host-runner.md), [auth translation](ssh-auth.md) and
 [the runtime transaction](connection-runtime.md#desktop-managed-ssh-acquisition).
+
+The SSH pin also includes a local backport of the directive tokenizer and
+quoted Include regression from T3 commit
+`46aa37b1068c4ed7e5386049693a8519268f8207`. GitGui keeps its public resolver
+signature and validates destinations before launching OpenSSH. See
+[SSH primitives](ssh-primitives.md) for parsing and askpass behavior and
+[the SSH manager](ssh-manager.md) for admission generation checks, journal
+recovery and retirement of failed forwards.
+
+### Route policy and establishment deadlines
+
+GitGui pairs one grant per environment. `platform/persistence.ts` supplies the
+source connection ID from the saved registration independently of route order.
+`connection/catalog.ts` carries it, and `routes.ts` and `driver.ts` enforce the
+same transport policy on preflight and connection. The registry prunes stale
+learned routes and claims replacements before closing the old supervisor.
+A failed replacement write restores its previous configuration. The profile,
+credential and catalog stores keep their shared permit until an admitted
+storage operation settles, including rollback.
+
+An aggregate deadline would interrupt a desktop SSH prompt. The driver
+therefore bounds each route separately and leaves SSH preparation and claim
+to the manager. The supervisor alone retries, retaining per-route prompt
+blocks across sessions. Explicit retry clears those blocks. `resolver.ts`
+keeps a refreshed fallback SSH credential local to that session when another
+route owns the saved grant. `model.ts` and `errors.ts` share state and failure
+metadata without inventing trace IDs. See [connection attempts](connection-runtime.md#one-transport-retry-owner)
+for budgets, gating and fallback behavior.
 
 ### GitGui has no relay
 
@@ -256,8 +307,10 @@ route, or a learned route that the server advertises.
   are gone from the platform capabilities.
 - The client owner parameters, which hashed a cloud account, are gone.
 
-GitGui's desktop shell owns a bootstrap credential and exchanges it for a
-scoped bearer session through `POST /oauth/token`.
+Electron creates the bootstrap grant, delivers it to Rust through an inherited
+pipe and provides it to the renderer through the desktop bridge. The renderer's
+platform adapter exchanges it at `POST /oauth/token` and supplies the bearer
+through `PrimaryEnvironmentAuth`. Electron protects saved credentials.
 
 ### The GitGui server is Rust and speaks the GitGui envelope
 
@@ -265,13 +318,15 @@ T3 Code's server is TypeScript and speaks `effect/rpc`. GitGui's server is
 Rust and speaks the GitGui JSON envelope: `welcome`, `response`, and `event`
 messages, with requests addressed by `id`, `method`, and `params`.
 
-- `rpc/protocol.ts` declares the method registry and the payload and result of
-  every method instead of an `effect/rpc` group. The method names come from
-  the Rust protocol crate, which publishes them as `WS_METHOD_NAMES`; the
-  generator writes them into the contract, and a test fails when the typed
-  table and the registry drift apart. So a method, its payload, and its result
-  are checked against the server's own definitions, which is what `effect/rpc`
-  gives T3 Code.
+- `rpc/protocol.ts` re-exports the Rust-generated `WS_METHOD_NAMES` tuple.
+  A bidirectional compile-time check verifies exact key agreement with the
+  independent typed payload and result table. Server capabilities determine
+  which methods are available.
+- `rpc/session.ts` enforces a single welcome, increasing event sequences and
+  explicit success results. It normalizes the two historical empty-object
+  responses for `git.amend` and `git.apply_hunks` to null. A malformed matching
+  reply fails its caller and closes the session without losing the first
+  failure reason. See [session behavior](connection-runtime.md#the-gitgui-envelope).
 - The GitGui-owned `git.tag.create` method in `rpc/protocol.ts` takes a full
   reviewed commit ID and returns a repository snapshot. Its promise adapter
   uses the same session call as other Git mutations; no transport change is needed.
@@ -302,7 +357,15 @@ session owns it, and the rules are:
   refuses new requests instead of registering them.
 - Opening the socket and completing the handshake are separate stages. The
   welcome has its own deadline, so a server that accepts the socket and never
-  greets cannot hang the connection.
+  greets cannot hang the connection. GitGui settles the waiting welcome on
+  socket termination, corresponding to T3's race with disconnection.
+- GitGui checks identity and protocol in the JSON welcome, server information
+  and status replies. It checks capabilities before using them and requires
+  a ready lifecycle for probes. T3 uses typed configuration and probe RPCs.
+  GitGui maps permission, authentication and incompatible control RPC errors
+  to blocked connections using the Rust envelope codes. A malformed status
+  reply, invalid JSON frame or invalid event sequence blocks the session,
+  while a busy or stopping server can retry.
 - A blocked session stays blocked. The first reason to end the session wins,
   so the socket close that follows a deliberate rejection does not turn it into
   a transient failure.
@@ -369,10 +432,17 @@ The session-scope availability adaptation preserves the pinned runtime snapshot
 and Effect versions. It translates T3's authenticated session-state reader and
 current-session command boundary to GitGui's repository-management scopes:
 
-- `authorization/service.ts` reads `/api/auth/session` with the current bearer
-  after identity verification on every preparation, validates the returned
-  environment ID, and retains an immutable copy of scopes only. Descriptor
-  caching never caches the grant; the scope fetch uses `cache: "no-store"`.
+- `environment/descriptor.ts` and `authorization/service.ts` perform fresh
+  discovery on every authorization attempt. A LAN address can change hosts
+  inside the upstream cache window. Identity and protocol checks precede any
+  bearer use. Both discovery and `/api/auth/session` bypass the HTTP cache.
+  Authorization checks the session identity and returns an immutable scope
+  copy. The resolver reuses the verified descriptor for that attempt only,
+  fetching one if another implementation omits it.
+- `authorization/remote.ts` omits Authorization for an empty bearer and
+  forwards explicit ticket deadlines, including zero. `rpc/http.ts` keeps
+  transport failures distinct from HTTP status and decoding failures. Both
+  success and error bodies have a 256 KiB limit and a shared request deadline.
 - `connection/model.ts` adds optional secret-free `sessionScopes` to prepared
   connections; `connection/resolver.ts` preserves it through bearer and SSH
   brokers (the primary broker already spreads the authorization result).
@@ -387,10 +457,6 @@ them on session loss. Action-specific UI combines the grant with connection stat
 and server capabilities. Registered repository and known worktree selection keep
 their existing read-only snapshot path. This divergence is needed because GitGui
 ordinary pairing lacks catalog management even when the server advertises it.
-The target hashes for the five changed vendored files are recorded separately
-under `sessionScopeAdaptationReview` in the vendoring manifest, retaining original
-upstream hashes. Full original-snapshot verification has the same unavailable
-checkout limitation described above.
 
 These adapters have no vendored counterpart. Browser primary discovery retains
 its fragment credential in the lifetime of the application layer after stripping

@@ -16,14 +16,22 @@
  * - The welcome has its own deadline. Opening the socket and completing the
  *   application handshake are separate stages, and a server that accepts the
  *   socket but never greets must not hang the connection.
+ * - Socket termination settles a pending welcome immediately. GitGui checks
+ *   the JSON welcome, server info and health reply against the prepared
+ *   environment and blocks incompatible replies, missing control methods
+ *   and control RPC permission failures. Valid unready replies can retry.
+ *   Invalid JSON envelopes, repeated welcomes, missing success results and
+ *   non-increasing event sequences are protocol failures.
+ * - Released servers return {} for git.apply_hunks and git.amend. The session
+ *   exposes null for these two void results, as declared by the method table.
  * - Every request removes its pending entry on every exit, including a
  *   timeout, an interruption, and a failed write, and a closing session
  *   refuses new requests. Registration and cleanup are uninterruptible.
  * - Abandoned requests send a capability-gated cancellation notification,
  *   translating Effect RPC interruption to the Rust envelope. The server
  *   enforces read-only cancellation.
- * - A blocked session stays blocked. A later socket close does not turn a
- *   deliberate rejection into a transient failure.
+ * - A blocked session stays blocked. Setup and probe calls that encounter a
+ *   closing session preserve the first termination reason.
  * - The event stream is lossless and ordered, and the server's monotonic event
  *   sequence is watched, so a missing event is detected instead of silently
  *   leaving the client with a hole.
@@ -173,14 +181,6 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
       socketLayer.pipe(
         Layer.provide(Layer.succeed(Socket.WebSocketConstructor, webSocketConstructor)),
       ),
-    ).pipe(
-      Effect.mapError(
-        () =>
-          new ConnectionTransientError({
-            reason: "transport",
-            detail: `${connection.label} could not establish a WebSocket connection.`,
-          }),
-      ),
     );
     const socket = Context.get(socketContext, Socket.Socket);
     const reader = yield* socket.reader.pipe(
@@ -194,7 +194,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     );
     const writer = yield* socket.writer;
 
-    const welcome = yield* Deferred.make<WelcomeMessage, ConnectionBlockedError>();
+    const welcome = yield* Deferred.make<WelcomeMessage, ConnectionAttemptError>();
     /** The reason the session ended. The first reason wins. */
     const terminated = yield* Deferred.make<never, ConnectionAttemptError>();
     /** Set once the session starts closing, so no new request is accepted. */
@@ -211,6 +211,72 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     let requestCounter = 0;
     let supportsCancellation = false;
 
+    const validationError = (value: unknown, kind: "handshake" | "health") => {
+      if (!isRecord(value) || typeof value["environment_id"] !== "string"
+        || typeof value["protocol_version"] !== "number"
+        || (kind === "handshake" && (!Array.isArray(value["capabilities"])
+          || !value["capabilities"].every((item) => typeof item === "string")))
+        || (kind === "health" && (typeof value["ready"] !== "boolean"
+          || typeof value["lifecycle"] !== "string"
+          || !["starting", "ready", "stopping", "stopped", "failed"].includes(value["lifecycle"])))) {
+        return new ConnectionBlockedError({
+          reason: "unsupported",
+          failureCause: "invalid_response",
+          detail: `${connection.label} sent an invalid GitGui handshake or health response.`,
+        });
+      }
+      if (value["environment_id"] !== connection.environmentId) {
+        return new ConnectionBlockedError({
+          reason: "configuration",
+          detail: `Connected environment ${value["environment_id"]} does not match ${connection.environmentId}.`,
+        });
+      }
+      if (value["protocol_version"] !== PROTOCOL_VERSION) {
+        return new ConnectionBlockedError({
+          reason: "unsupported",
+          detail: `GitGui protocol version ${value["protocol_version"]} is incompatible with ${PROTOCOL_VERSION}.`,
+        });
+      }
+      return undefined;
+    };
+
+    const controlError = (error: GitGuiRpcError, stage: "setup" | "probe" | "session"): ConnectionAttemptError => {
+      if (error.code === "forbidden" || error.code === "unauthorized") {
+        return new ConnectionBlockedError({
+          reason: error.code === "forbidden" ? "permission" : "authentication",
+          detail: error.message,
+        });
+      }
+      if (["invalid_request", "invalid_params", "method_not_found", "not_implemented",
+        "protocol_error", "invalid_frame", "invalid_response", "unknown_message"].includes(error.code)) {
+        return new ConnectionBlockedError({
+          reason: "unsupported",
+          failureCause: "invalid_response",
+          detail: `${connection.label} does not support the required GitGui protocol (${error.code}).`,
+        });
+      }
+      if (stage === "session") {
+        return new ConnectionTransientError({ reason: "transport", detail: error.message });
+      }
+      return new ConnectionTransientError({
+        reason: stage === "setup" ? "remote-unavailable" : "transport",
+        detail: stage === "setup"
+          ? `${connection.label} could not describe itself: ${error.message}`
+          : `${connection.label} did not respond to a connection health check: ${error.message}`,
+      });
+    };
+
+    const failPending = (errorFor: (id: string) => GitGuiRpcError) =>
+      Ref.getAndSet(pending, new Map()).pipe(
+        Effect.flatMap((current) =>
+          Effect.forEach(
+            current,
+            ([id, entry]) => Deferred.fail(entry.deferred, errorFor(id)),
+            { discard: true, concurrency: "unbounded" },
+          ),
+        ),
+      );
+
     /**
      * Ends the session once, with the first reason that arrives.
      *
@@ -218,54 +284,37 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
      * it, so the supervisor keeps the environment blocked instead of retrying
      * it as a transient failure.
      */
-    const terminate = (error: ConnectionAttemptError) =>
+    const terminate = (error: ConnectionAttemptError, protocolError?: GitGuiRpcError) =>
       Effect.gen(function* () {
         yield* Ref.set(closing, true);
+        yield* Deferred.fail(welcome, error);
         const completed = yield* Deferred.fail(terminated, error);
-        if (completed) {
-          yield* Effect.logDebug("The GitGui RPC session ended.", {
-            reason: error._tag,
-            detail: error.detail,
-          });
-        }
-        yield* Ref.get(pending).pipe(
-          Effect.flatMap((current) =>
-            Effect.forEach(
-              [...current.values()],
-              (entry) => Deferred.fail(entry.deferred, new GitGuiRpcError({
-                code: "disconnected",
-                message: error.detail,
-              })),
-              { discard: true, concurrency: "unbounded" },
-            ),
-          ),
+        if (!completed) return;
+        yield* Effect.logDebug("The GitGui RPC session ended.", { reason: error.reason });
+        yield* failPending((id) =>
+          protocolError && (protocolError.requestId === undefined || protocolError.requestId === id)
+            ? protocolError
+            : new GitGuiRpcError({ code: "disconnected", message: error.detail }),
         );
-        yield* Ref.set(pending, new Map());
-      });
-
-    const failPending = (error: GitGuiRpcError) =>
-      Ref.get(pending).pipe(
-        Effect.flatMap((current) =>
-          Effect.forEach(
-            [...current.values()],
-            (entry) => Deferred.fail(entry.deferred, error),
-            { discard: true, concurrency: "unbounded" },
-          ),
-        ),
-        Effect.andThen(Ref.set(pending, new Map())),
-      );
+      }).pipe(Effect.uninterruptible);
 
     /** Records the event and watches the server's sequence for holes. */
     const publishEvent = (event: OrderedEventEnvelope) =>
       Effect.gen(function* () {
         const previous = yield* Ref.get(lastSequence);
+        if (previous !== undefined && event.sequence <= previous) {
+          return yield* new GitGuiRpcError({
+            code: "invalid_frame",
+            message: "GitGui sent a duplicate or out-of-order event.",
+          });
+        }
         if (previous !== undefined && event.sequence > previous + 1) {
           yield* PubSub.publish(gaps, {
             expected: previous + 1,
             received: event.sequence,
           });
         }
-        yield* Ref.set(lastSequence, Math.max(previous ?? 0, event.sequence));
+        yield* Ref.set(lastSequence, event.sequence);
         yield* PubSub.publish(events, event);
       });
 
@@ -273,11 +322,10 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
       Effect.gen(function* () {
         const message = yield* Effect.try({
           try: () => JSON.parse(text) as unknown,
-          catch: (cause) =>
+          catch: () =>
             new GitGuiRpcError({
               code: "invalid_frame",
               message: "GitGui sent invalid JSON.",
-              details: String(cause),
             }),
         });
         if (!isRecord(message)) {
@@ -287,24 +335,13 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
         }
         const type = message["type"];
         if (type === "welcome") {
+          const error = validationError(message, "handshake");
+          if (error) return yield* error;
+          if (yield* Deferred.isDone(welcome)) {
+            return yield* new GitGuiRpcError({ code: "invalid_frame", message: "GitGui sent a second welcome." });
+          }
           const payload = message as unknown as WelcomeMessage;
           supportsCancellation = payload.capabilities.includes(CAPABILITY_RPC_CANCEL);
-          if (payload.environment_id !== connection.environmentId) {
-            const blocked = new ConnectionBlockedError({
-              reason: "configuration",
-              detail: `Connected environment ${payload.environment_id} does not match ${connection.environmentId}.`,
-            });
-            yield* terminate(blocked);
-            return yield* Deferred.fail(welcome, blocked);
-          }
-          if (payload.protocol_version !== PROTOCOL_VERSION) {
-            const blocked = new ConnectionBlockedError({
-              reason: "unsupported",
-              detail: `GitGui protocol version ${payload.protocol_version} is incompatible with ${PROTOCOL_VERSION}.`,
-            });
-            yield* terminate(blocked);
-            return yield* Deferred.fail(welcome, blocked);
-          }
           return yield* Deferred.succeed(welcome, payload);
         }
         if (type === "response") {
@@ -317,6 +354,13 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
           const entry = (yield* Ref.get(pending)).get(id);
           if (entry === undefined) {
             return yield* Effect.void;
+          }
+          if (message["ok"] === true && !Object.hasOwn(message, "result")) {
+            return yield* new GitGuiRpcError({
+              code: "invalid_response",
+              message: "GitGui sent a successful response without a result.",
+              requestId: id,
+            });
           }
           if (measuredMethods.has(entry.method)) {
             const receivedAt = monotonicNow();
@@ -336,7 +380,10 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
             return next;
           });
           if (message["ok"] === true) {
-            return yield* Deferred.succeed(entry.deferred, message["result"]);
+            const result = entry.method === "git.apply_hunks" || entry.method === "git.amend"
+              ? null
+              : message["result"];
+            return yield* Deferred.succeed(entry.deferred, result);
           }
           const error = message["error"];
           const details = isRecord(error) ? error : {};
@@ -354,6 +401,12 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
           );
         }
         if (type === "event") {
+          if (typeof message["event"] !== "string" || typeof message["sequence"] !== "number"
+            || !Number.isSafeInteger(message["sequence"]) || message["sequence"] < 0) {
+            return yield* Effect.fail(
+              new GitGuiRpcError({ code: "invalid_frame", message: "GitGui sent an invalid event envelope." }),
+            );
+          }
           return yield* publishEvent(message as unknown as OrderedEventEnvelope);
         }
         if (type === "protocol_error") {
@@ -366,13 +419,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
                 ? details["message"]
                 : "The GitGui server rejected the session.",
           });
-          yield* failPending(failure);
-          const blocked = new ConnectionBlockedError({
-            reason: "authentication",
-            detail: failure.message,
-          });
-          yield* terminate(blocked);
-          return yield* Deferred.fail(welcome, blocked);
+          return yield* Effect.fail(failure);
         }
         return yield* Effect.fail(
           new GitGuiRpcError({ code: "unknown_message", message: "GitGui sent an unknown protocol message." }),
@@ -389,11 +436,9 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
         }
       }
     }).pipe(
-      Effect.catchCause((cause) =>
-        Effect.sync(() => {
-          Effect.logDebug("The GitGui RPC reader ended.", { cause });
-        }),
-      ),
+      Effect.catchTag("ConnectionBlockedError", (error) => terminate(error)),
+      Effect.catchTag("GitGuiRpcError", (error) => terminate(controlError(error, "session"), error)),
+      Effect.ignore,
       // The reader always reports the end of the session, however it ended.
       Effect.ensuring(
         terminate(
@@ -504,30 +549,42 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
       ),
     );
 
+    const failControl = (stage: "setup" | "probe") => (error: GitGuiRpcError) =>
+      Effect.gen(function* () {
+        // A protocol block can race the control call immediately after welcome.
+        if ((error.code === "session_closed" || error.code === "disconnected") && (yield* Ref.get(closing))) {
+          return yield* Deferred.await(terminated);
+        }
+        return yield* controlError(error, stage);
+      });
+
     const initialConfig = welcomeEffect.pipe(
       Effect.flatMap(() =>
         call("server.get_info", {}).pipe(
-          Effect.mapError(
-            (error) =>
-              new ConnectionTransientError({
-                reason: "remote-unavailable",
-                detail: `${connection.label} could not describe itself: ${error.message}`,
-              }),
-          ),
+          Effect.catch(failControl("setup")),
+          Effect.flatMap((info) => {
+            const error = validationError(info, "handshake");
+            return error ? Effect.fail(error) : Effect.succeed(info);
+          }),
         ),
       ),
     );
 
     const probe = welcomeEffect.pipe(
-      Effect.flatMap(() => call("server.get_status", {})),
-      Effect.mapError(
-        (error) =>
-          new ConnectionTransientError({
-            reason: "transport",
-            detail: `${connection.label} did not respond to a connection health check: ${error.message}`,
-          }),
-      ),
-      Effect.asVoid,
+      Effect.flatMap(() => call("server.get_status", {}).pipe(
+        Effect.catch(failControl("probe")),
+      )),
+      Effect.flatMap((status): Effect.Effect<void, ConnectionAttemptError> => {
+        const error = validationError(status, "health");
+        if (error) return Effect.fail(error);
+        if (status.ready !== true || status.lifecycle !== "ready") {
+          return Effect.fail(new ConnectionTransientError({
+            reason: "remote-unavailable",
+            detail: `${connection.label} is not ready.`,
+          }));
+        }
+        return Effect.void;
+      }),
       Effect.withSpan("clientRuntime.connection.rpcSession.probe"),
     );
 
@@ -546,10 +603,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
       client,
       welcome: welcomeEffect,
       initialConfig,
-      ready: welcomeEffect.pipe(
-        Effect.andThen(initialConfig),
-        Effect.asVoid,
-      ),
+      ready: Effect.asVoid(initialConfig),
       probe,
       closed: Deferred.await(terminated),
       pendingRequests: Ref.get(pending).pipe(Effect.map((current) => current.size)),

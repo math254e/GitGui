@@ -13,12 +13,13 @@
  *   requests through a source-control host.
  * - SSH credential/profile persistence and claim follow live RPC readiness;
  *   failures cancel the provisional acquisition, preserving selected locators.
- * - Bearer and SSH preparations retain authenticated session scopes.
+ * - All brokers forward the authorization result, including session scopes
+ *   and the freshly verified descriptor. Only providers without a descriptor
+ *   need another discovery request.
+ * - Credentials are environment-wide. A fallback SSH pairing authorizes its
+ *   own session without replacing a grant paired over a different route.
  */
-import type {
-  ClientConnectionMethod,
-  EnvironmentDescriptor,
-} from "@gitgui/contracts/environment";
+import type { EnvironmentDescriptor } from "@gitgui/contracts/environment";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -84,7 +85,7 @@ const makePrimaryBroker = Effect.fn("clientRuntime.connection.broker.makePrimary
       httpBaseUrl: target.httpBaseUrl,
       wsBaseUrl: target.wsBaseUrl,
       bearerToken: bearerToken.value,
-      connectionMethod: "direct" satisfies ClientConnectionMethod,
+      connectionMethod: "direct",
     });
     return {
       ...authorized,
@@ -118,13 +119,9 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
     }
     // GitGui keys a credential by its environment: every route of one
     // environment shares the credential the environment issued.
-    const credential = yield* credentials.get(target.environmentId).pipe(
-      Effect.flatMap(
-        Option.match({
-          onNone: () => Effect.fail(credentialMissingError(target.connectionId)),
-          onSome: Effect.succeed,
-        }),
-      ),
+    const credential = yield* Effect.fromOption(
+      yield* credentials.get(target.environmentId),
+      () => credentialMissingError(target.connectionId),
     );
     if (!isBearerCredential(credential)) {
       return yield* credentialMissingError(target.connectionId);
@@ -137,12 +134,7 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
       connectionMethod: "direct",
     });
     return {
-      environmentId: authorized.environmentId,
-      label: authorized.label,
-      httpBaseUrl: authorized.httpBaseUrl,
-      socketUrl: authorized.socketUrl,
-      httpAuthorization: authorized.httpAuthorization,
-      sessionScopes: authorized.sessionScopes,
+      ...authorized,
       target,
     } satisfies PreparedConnection;
   });
@@ -183,9 +175,7 @@ const makeSshBroker = Effect.fn("clientRuntime.connection.broker.makeSsh")(funct
       ...(savedToken === undefined ? {} : { bearerToken: savedToken }),
     });
     const preparedProfile = new SshConnectionProfile({
-      connectionId: profile.connectionId,
-      environmentId: profile.environmentId,
-      label: profile.label,
+      ...profile,
       target: prepared.target ?? profile.target,
     });
     const authorized = yield* remote.authorizeBearer({
@@ -196,16 +186,14 @@ const makeSshBroker = Effect.fn("clientRuntime.connection.broker.makeSsh")(funct
       connectionMethod: "ssh",
     }).pipe(Effect.onExit((exit) => Exit.isSuccess(exit) ? Effect.void : (prepared.cancel ?? Effect.void)));
     return {
-      environmentId: authorized.environmentId,
-      label: authorized.label,
-      httpBaseUrl: authorized.httpBaseUrl,
-      socketUrl: authorized.socketUrl,
-      httpAuthorization: authorized.httpAuthorization,
-      sessionScopes: authorized.sessionScopes,
+      ...authorized,
       target,
       onFailure: prepared.cancel ?? Effect.void,
       onReady: Effect.uninterruptibleMask((restore) => Effect.gen(function* () {
-        if (prepared.bearerToken !== savedToken) {
+        // A fallback token must not inherit another route's HTTP permissions.
+        const ownsGrant =
+          entry.credentialSourceId === undefined || entry.credentialSourceId === target.connectionId;
+        if (ownsGrant && prepared.bearerToken !== savedToken) {
           yield* credentials.put(target.environmentId,
             new BearerConnectionCredential({ token: prepared.bearerToken }));
         }
@@ -245,13 +233,15 @@ export const make = Effect.gen(function* () {
           return ssh({ ...entry, target });
       }
     })();
-    const descriptor = yield* fetchRemoteEnvironmentDescriptor({
-      httpBaseUrl: prepared.httpBaseUrl,
-    }).pipe(
-      Effect.mapError(mapRemoteEnvironmentError),
-      Effect.provideService(HttpClient.HttpClient, httpClient),
-      Effect.onExit((exit) => Exit.isSuccess(exit) ? Effect.void : (prepared.onFailure ?? Effect.void)),
-    );
+    const descriptor =
+      prepared.descriptor ??
+      (yield* fetchRemoteEnvironmentDescriptor({ httpBaseUrl: prepared.httpBaseUrl }).pipe(
+        Effect.mapError(mapRemoteEnvironmentError),
+        Effect.provideService(HttpClient.HttpClient, httpClient),
+        Effect.onExit((exit) =>
+          Exit.isSuccess(exit) ? Effect.void : (prepared.onFailure ?? Effect.void),
+        ),
+      ));
     if (descriptor.environmentId !== target.environmentId) {
       if (prepared.onFailure !== undefined) yield* prepared.onFailure;
       return yield* environmentMismatchError({

@@ -16,7 +16,7 @@ describe("branch concurrency warning", () => {
     } });
     flushSync();
     const dialog = document.querySelector("dialog")!;
-    expect(dialog.textContent).toContain("a newer branch may be deleted");
+    expect(dialog.textContent).toContain("a worktree pointing to a deleted branch");
     expect(dialog.getAttribute("aria-describedby")).toContain("delete-branch-concurrency");
     expect(dialog.textContent?.includes("Unmerged commits")).toBe(force);
   });
@@ -27,7 +27,7 @@ describe("branch concurrency warning", () => {
     } });
     flushSync();
     const dialog = document.querySelector("dialog")!;
-    expect(dialog.textContent?.includes("the newer branch may be renamed")).toBe(kind === "renameBranch");
+    expect(dialog.textContent?.includes("leave both branch names")).toBe(kind === "renameBranch");
     expect(dialog.getAttribute("aria-describedby")).toBe(kind === "renameBranch" ? "rename-branch-concurrency" : null);
   });
 
@@ -38,7 +38,7 @@ describe("branch concurrency warning", () => {
     } });
     flushSync();
     const dialog = document.querySelector("dialog")!;
-    expect(dialog.textContent?.includes("a newer branch may be deleted")).toBe(deleteBranch);
+    expect(dialog.textContent?.includes("a worktree pointing to a deleted branch")).toBe(deleteBranch);
     expect(dialog.getAttribute("aria-describedby")?.includes("remove-worktree-branch-concurrency")).toBe(deleteBranch);
   });
 });

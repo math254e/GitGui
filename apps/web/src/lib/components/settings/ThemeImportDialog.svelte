@@ -23,49 +23,69 @@
   let parsedTheme = $state<ThemeDefinition | null>(null);
   let isDragging = $state(false);
   let fileInput = $state<HTMLInputElement | null>(null);
+  let readVersion = 0;
 
-  function validate(raw: string): ThemeDefinition | null {
-    const trimmed = raw.trim();
-    if (!trimmed) {
-      errorMessage = "Paste a theme JSON file to continue.";
-      parsedTheme = null;
-      return null;
-    }
+  function clearSelection() {
+    readVersion += 1;
+    parsedTheme = null;
+    errorMessage = "";
+    fileName = "";
+    isDragging = false;
+  }
 
-    try {
-      const value: unknown = JSON.parse(trimmed);
-      const theme = parseThemeFile(value);
-      errorMessage = "";
-      parsedTheme = theme;
-      return theme;
-    } catch (error) {
-      parsedTheme = null;
-      errorMessage = error instanceof Error ? error.message : "This theme file could not be read.";
-      return null;
-    }
+  $effect(() => {
+    if (!open) return;
+    return () => {
+      clearSelection();
+      source = "paste";
+      json = "";
+    };
+  });
+
+  function selectSource(next: "paste" | "file") {
+    if (source === next) return;
+    source = next;
+    clearSelection();
+    if (next === "paste" && json) updateJson(json);
   }
 
   function updateJson(value: string) {
+    readVersion += 1;
     json = value;
-    validate(value);
+    parsedTheme = null;
+    const trimmed = value.trim();
+    if (!trimmed) {
+      errorMessage = source === "file" ? "The selected file is empty." : "Paste a theme JSON file to continue.";
+      return;
+    }
+
+    try {
+      parsedTheme = parseThemeFile(JSON.parse(trimmed));
+      errorMessage = "";
+    } catch (error) {
+      errorMessage = error instanceof Error ? error.message : "This theme file could not be read.";
+    }
   }
 
   async function readFile(file: File | undefined) {
     if (!file) return;
+    clearSelection();
+    const version = readVersion;
+    json = "";
     fileName = file.name;
-    source = "file";
 
     try {
-      updateJson(await file.text());
+      const contents = await file.text();
+      if (version === readVersion) updateJson(contents);
     } catch {
-      parsedTheme = null;
-      errorMessage = "The selected file could not be read.";
+      if (version === readVersion) errorMessage = "The selected file could not be read.";
     }
   }
 
   function handleFileChange(event: Event) {
     const input = event.currentTarget as HTMLInputElement;
     void readFile(input.files?.[0]);
+    input.value = "";
   }
 
   function handleDrop(event: DragEvent) {
@@ -75,10 +95,10 @@
   }
 
   function importTheme() {
-    const theme = parsedTheme ?? validate(json);
+    const theme = parsedTheme;
     if (!theme) return;
-    onImported?.(theme);
     onClose?.();
+    onImported?.(theme);
   }
 
 </script>
@@ -121,10 +141,7 @@
             style={`background: ${source === "paste" ? "var(--app-theme-sidebar-row-selected, #1e2030)" : "transparent"}; color: ${source === "paste" ? "var(--app-theme-text, #f4f4f5)" : "var(--app-theme-text-muted, #92939b)"}`}
             role="tab"
             aria-selected={source === "paste"}
-            onclick={() => {
-              source = "paste";
-              errorMessage = "";
-            }}
+            onclick={() => selectSource("paste")}
           >
             <ClipboardPaste aria-hidden="true" size={15} />
             Paste JSON
@@ -135,10 +152,7 @@
             style={`background: ${source === "file" ? "var(--app-theme-sidebar-row-selected, #1e2030)" : "transparent"}; color: ${source === "file" ? "var(--app-theme-text, #f4f4f5)" : "var(--app-theme-text-muted, #92939b)"}`}
             role="tab"
             aria-selected={source === "file"}
-            onclick={() => {
-              source = "file";
-              errorMessage = "";
-            }}
+            onclick={() => selectSource("file")}
           >
             <Upload aria-hidden="true" size={15} />
             Choose file

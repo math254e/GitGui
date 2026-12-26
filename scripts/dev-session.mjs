@@ -7,7 +7,6 @@ export async function runDesktopSession({ startVite, startDesktop, waitForReady,
   let vite;
   let desktop;
   let closing = false;
-  let finishing;
   let finish;
   const completed = new Promise(resolve => { finish = resolve; });
 
@@ -26,31 +25,28 @@ export async function runDesktopSession({ startVite, startDesktop, waitForReady,
     return record;
   };
 
-  const shutdown = code => {
-    if (closing) return finishing;
+  const shutdown = async code => {
+    if (closing) return;
     closing = true;
     readiness.abort();
-    finishing = (async () => {
-      if (desktop?.alive) {
-        // No signal/kill fallback: it would bypass before-quit and abandon Rust.
-        // The inherited IPC channel is private to this exact spawned child.
-        try {
-          desktop.child.send(DESKTOP_QUIT_MESSAGE, error => {
-            if (error && desktop.alive) report("[gitgui] Could not deliver desktop quit; waiting for its normal exit.");
-          });
-        } catch {
-          report("[gitgui] Could not deliver desktop quit; close the desktop window to finish shutdown.");
-        }
-        const notice = setTimeout(() => report("[gitgui] Waiting for desktop cleanup. The desktop will not be force-terminated."), shutdownNoticeMs);
-        try { await desktop.exited; } finally { clearTimeout(notice); }
+    if (desktop?.alive) {
+      // No signal/kill fallback: it would bypass before-quit and abandon Rust.
+      // The inherited IPC channel is private to this exact spawned child.
+      try {
+        desktop.child.send(DESKTOP_QUIT_MESSAGE, error => {
+          if (error && desktop.alive) report("[gitgui] Could not deliver desktop quit; waiting for its normal exit.");
+        });
+      } catch {
+        report("[gitgui] Could not deliver desktop quit; close the desktop window to finish shutdown.");
       }
-      if (vite?.alive) {
-        vite.child.kill("SIGTERM");
-        await vite.exited;
-      }
-      finish(code);
-    })();
-    return finishing;
+      const notice = setTimeout(() => report("[gitgui] Waiting for desktop cleanup. The desktop will not be force-terminated."), shutdownNoticeMs);
+      try { await desktop.exited; } finally { clearTimeout(notice); }
+    }
+    if (vite?.alive) {
+      vite.child.kill("SIGTERM");
+      await vite.exited;
+    }
+    finish(code);
   };
   const stop = () => { void shutdown(0); };
   const signalNames = ["SIGINT", "SIGTERM", "SIGHUP"];

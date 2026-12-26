@@ -4,6 +4,8 @@
 // round-robin recovery are deliberate ownership corrections. Direct HTTP remains
 // the client boundary. See docs/ssh-manager.md.
 // Historical EnvironmentIds stay opaque across ensure, claim and cleanup journals.
+// Close invalidates pending journal checks. Live acquisitions own cleanup through
+// finalization, and the last tunnel user removes the exact entry before close.
 import { isValidEnvironmentId } from "@gitgui/contracts/environment";
 import type { DesktopCredential, DesktopPreparedConnection, DesktopSshCleanup, DesktopSshRequest, DesktopSshTarget } from "@gitgui/contracts/desktop";
 import type { SshHostRequest, SshHostResponse } from "@gitgui/contracts";
@@ -98,6 +100,7 @@ export const makeSshEnvironmentManager = Effect.fn("ssh.manager.make")(function*
   const authSecrets = new Map<string, string>();
   const journalDirectory = path.join(options.stateDirectory, "cleanup");
   let closed = false;
+  let admissionGeneration = 0;
   let closing: Deferred.Deferred<void> | undefined;
   // Each resolved route advances independently; alternating hosts must not
   // repeatedly inspect disjoint halves of the same recovery directory.
@@ -198,7 +201,6 @@ export const makeSshEnvironmentManager = Effect.fn("ssh.manager.make")(function*
       const scope = yield* Scope.make("sequential");
       const pending = yield* Deferred.make<SshTunnel, SshFailure>();
       entry = { key, scope, users: new Set(), pending };
-      const created = entry;
       tunnels.set(key, entry);
       yield* Scope.addFinalizer(scope, Deferred.fail(pending, cancelled()).pipe(Effect.asVoid));
       const opening = withAuth(op.target!, auth => dependencies.tunnel(op.target!, remote.port!, auth)).pipe(
@@ -206,7 +208,6 @@ export const makeSshEnvironmentManager = Effect.fn("ssh.manager.make")(function*
         Effect.onExit(exit => Deferred.done(pending, exit).pipe(Effect.asVoid)),
       );
       yield* restore(opening).pipe(Effect.forkIn(scope));
-      yield* Scope.addFinalizer(scope, Effect.sync(() => { if (tunnels.get(key) === created) tunnels.delete(key); }));
     }
     entry.users.add(op.id);
     op.tunnel = entry;
@@ -244,7 +245,8 @@ export const makeSshEnvironmentManager = Effect.fn("ssh.manager.make")(function*
         // a timed-out pass must not skip the unvisited part of its batch.
         journalCursors.set(route, (index + 1) % files.length);
         const id = file.slice(0, -5);
-        if (!file.endsWith(".json") || !UUID.test(id) || (acquisitions.has(id) && !acquisitions.get(id)!.cancelled)) continue;
+        // A cancelled acquisition still owns its journal until cleanup finishes.
+        if (!file.endsWith(".json") || !UUID.test(id) || acquisitions.has(id)) continue;
         const stat = yield* fs.stat(journalFile(id));
         if (stat.size > 32 * 1024) continue;
         const bytes = yield* fs.readFileString(journalFile(id)).pipe(Effect.orElseSucceed(() => ""));
@@ -302,15 +304,16 @@ export const makeSshEnvironmentManager = Effect.fn("ssh.manager.make")(function*
   });
 
   const ensureEnvironment = (profile: DesktopSshTarget, request: DesktopSshRequest): Effect.Effect<DesktopPreparedConnection, SshFailure> => Effect.uninterruptibleMask(restore => Effect.gen(function* () {
+    const generation = admissionGeneration;
     yield* assertOpen();
     if (!request || !UUID.test(request.operationId) || (request.expectedEnvironmentId !== undefined && !isValidEnvironmentId(request.expectedEnvironmentId))) return yield* new SshFailure({ category: "configuration", message: "Invalid SSH acquisition identity." });
     if (retired.has(request.operationId) || acquisitions.has(request.operationId)) return yield* cancelled();
     if (yield* fs.exists(journalFile(request.operationId)).pipe(Effect.mapError(() => new SshFailure({ category: "configuration", message: "Could not inspect SSH acquisition ownership." })))) return yield* cancelled();
     const locator = yield* Effect.try({ try: () => locatorFor(profile, request.expectedEnvironmentId), catch: toSshFailure });
     const op = yield* Effect.try({ try: (): Acquisition => {
-      // Reserve and publish atomically with respect to another IPC fiber. A
-      // cancel must see either no work (and tombstone it) or this exact scope.
-      if (retired.has(request.operationId)) throw cancelled();
+      // Close can finish and reopen while the journal check is in flight.
+      // Recheck admission and tombstones atomically with publishing the scope.
+      if (generation !== admissionGeneration || retired.has(request.operationId)) throw cancelled();
       if (retired.size >= MAX_OPERATION_IDS) throw new SshFailure({ category: "configuration", message: "Too many SSH operations. Restart the desktop application." });
       const value: Acquisition = { id: request.operationId, profile, scope: Scope.makeUnsafe("sequential"), ready: Deferred.makeUnsafe<DesktopPreparedConnection, SshFailure>(), finished: Deferred.makeUnsafe<DesktopSshCleanup>(),
         request: { version: 1, acquisitionId: request.operationId, locator, expectedEnvironmentId: request.expectedEnvironmentId ?? null, instanceId: null },
@@ -390,6 +393,7 @@ export const makeSshEnvironmentManager = Effect.fn("ssh.manager.make")(function*
   const close = Effect.suspend(() => {
     closed = true;
     if (closing) return Deferred.await(closing);
+    admissionGeneration++;
     closing = Deferred.makeUnsafe<void>();
     const done = closing;
     return Effect.forEach([...acquisitions.values()], op => cancelConnection(op.id).pipe(Effect.ignore), { concurrency: "unbounded", discard: true }).pipe(

@@ -6,6 +6,10 @@ import type {
 
 export type DesktopUpdateAction = "check" | "download" | "install";
 
+export type DesktopUpdateBridge = Pick<DesktopBridge,
+  "onUpdateStatus" | "getUpdateStatus" | "checkForUpdates" | "downloadUpdate" | "installUpdate"
+>;
+
 export interface DesktopUpdateSnapshot {
   readonly status: DesktopUpdateStatus;
   readonly pendingAction: DesktopUpdateAction | null;
@@ -28,7 +32,7 @@ const INITIAL_STATUS: DesktopUpdateStatus = { phase: "disabled" };
  * Electron globals. The root composition passes the optional desktop bridge.
  */
 export function createDesktopUpdateController(
-  bridge: DesktopBridge | null,
+  bridge: DesktopUpdateBridge | null,
 ): DesktopUpdateController {
   let status = INITIAL_STATUS;
   let pendingAction: DesktopUpdateAction | null = null;
@@ -120,10 +124,7 @@ export function createDesktopUpdateController(
     stop,
     check: () => run("check", () => bridge!.checkForUpdates()),
     download: () => run("download", () => bridge!.downloadUpdate()),
-    install: (confirmedVersion) => run("install", () => {
-      const expectedVersion = confirmedVersion ?? status.downloadedVersion ?? status.availableVersion ?? status.version;
-      return bridge!.installUpdate(expectedVersion);
-    }),
+    install: (confirmedVersion) => run("install", () => bridge!.installUpdate(confirmedVersion ?? getDownloadedVersion(status))),
   };
 }
 

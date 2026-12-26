@@ -42,25 +42,60 @@ export function errorReason(caught: object): string {
   return "";
 }
 
+// Only explicit pre-mutation rejections prove that nothing ran. Timeouts,
+// transport failures and malformed responses leave completion uncertain.
+export const mutationRejectionCodes: ReadonlySet<string> = new Set([
+  "unauthorized", "authentication_required", "forbidden", "invalid_request", "invalid_params",
+  "method_not_found", "repository_not_configured", "repository_not_found", "server_busy",
+]);
+
+function checkoutWouldOverwrite(reason: string): boolean {
+  return reason.includes("would be overwritten by checkout") ||
+    reason.includes("would be overwritten by switch");
+}
+
+/** The snapshot can lag an edit. Only offer a fresh review for a refusal
+ * before integration, never for a lost response or a restoration failure. */
+export function refusedLocalChanges(caught: unknown): boolean {
+  const reason = formatError(caught).toLowerCase();
+  if (reason.includes("gitgui stash")) return false;
+  return checkoutWouldOverwrite(reason) ||
+    reason === "commit or stash tracked changes before starting" ||
+    reason.includes("would be overwritten by merge") ||
+    reason.includes("cannot rebase: you have unstaged changes") ||
+    reason.includes("cannot rebase: your index contains uncommitted changes");
+}
+
 export function summarizeGitError(caught: unknown): string {
-  const reason =
-    typeof caught === "object" && caught !== null ? errorReason(caught).toLowerCase() : String(caught).toLowerCase();
-  if (reason.includes("local changes") && reason.includes("overwritten")) {
-    return "Local changes would be overwritten.";
+  const message = formatError(caught);
+  const reason = message.toLowerCase();
+  // Preserve the receipt, especially a retained stash ID or staged files after a hook failed.
+  if (reason.includes("gitgui stash") || reason.includes("git staged your changes")) return message;
+  if (checkoutWouldOverwrite(reason) || (reason.includes("local changes") && reason.includes("overwritten"))) {
+    return "Local files would be overwritten. Stash your changes or move the affected files first.";
   }
-  if (reason.includes("conflict")) {
-    return "Conflicts need to be resolved.";
+  if (reason.includes("author identity unknown") || reason.includes("unable to auto-detect email address")) {
+    return "Set your Git name and email before committing.";
   }
-  if (reason.includes("did not match any") || reason.includes("pathspec")) {
-    return "That branch was not found.";
+  if (reason.includes("not possible to fast-forward")) {
+    return "This branch has diverged and only fast-forward pulls are allowed. Merge or rebase onto the fetched branch.";
   }
-  if (reason.includes("already exists")) {
+  if (reason.includes("non-fast-forward") || reason.includes("[rejected]") && reason.includes("fetch first")) {
+    return "The remote has changes. Pull them before pushing again.";
+  }
+  if (reason.includes("no tracking information") || reason.includes("has no upstream branch")) {
+    return "This branch has no upstream. Push it first or check out a remote branch.";
+  }
+  if (reason.includes("conflict (") || reason.includes("fix conflicts")) {
+    return "Resolve and stage the conflicted files.";
+  }
+  if (/a branch (named )?.+ already exists/.test(reason)) {
     return "That branch already exists.";
   }
   if (reason.includes("not a git repository")) {
     return "This is not a Git repository.";
   }
-  return formatError(caught) || "Git could not complete the operation.";
+  return message || "Git could not complete the operation.";
 }
 
 const CONNECTION_ERROR_CODES = [

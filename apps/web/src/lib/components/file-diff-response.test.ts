@@ -27,6 +27,25 @@ describe("file response revalidation", () => {
     expect(reuseHunkPreview(preview, structuredClone(preview))).toBe(preview);
   });
 
+  it("keeps an unchanged large-file notice across wire responses and replaces changed omissions", () => {
+    const omittedContent = {
+      reason: "Too many lines", maxBytesPerSide: 65536, maxLinesPerSide: 500, maxLineBytes: 8192,
+      originalPreview: "old", modifiedPreview: "new",
+    };
+    const omitted = { ...diff, originalContent: "", modifiedContent: "", omittedContent };
+    expect(reuseFileDiff(omitted, structuredClone(omitted))).toBe(omitted);
+    for (const change of [
+      { reason: "Too many bytes" }, { maxBytesPerSide: 16384 }, { maxLinesPerSide: 200 },
+      { maxLineBytes: 1024 }, { originalPreview: "changed" }, { modifiedPreview: "changed" },
+    ]) {
+      const next = { ...omitted, omittedContent: { ...omittedContent, ...change } };
+      expect(reuseFileDiff(omitted, next)).toBe(next);
+    }
+    const full = { ...omitted, omittedContent: undefined };
+    expect(reuseFileDiff(omitted, full)).toBe(full);
+    expect(reuseFileDiff(full, omitted)).toBe(omitted);
+  });
+
   it("replaces contents and patches when an edit, index change, or comparison changes", () => {
     for (const next of [{ ...diff, originalContent: "new base\n" }, { ...diff, modifiedContent: "new edit\n" },
       { ...diff, patch: "different patch" }, { ...diff, originalPath: "renamed.ts" }, { ...diff, isBinary: true }]) {

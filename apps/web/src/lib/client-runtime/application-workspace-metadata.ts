@@ -4,7 +4,7 @@ import {
   type RepositoryTab,
   type RepositoryTabs,
 } from "@gitgui/client-runtime/workspace";
-import { LocalStorageWorkspaceMetadataAdapter } from "./metadata";
+import { isRecord, isWorkspaceId, LocalStorageWorkspaceMetadataAdapter } from "./metadata";
 
 const KEY = "gitgui.applicationWorkspace.v1";
 const LIMIT = 10_000;
@@ -21,13 +21,16 @@ export class EnvironmentWorkspaceRemovalJournal {
     const raw = this.storage.getItem(this.key);
     if (raw === null) return [];
     const value: unknown = JSON.parse(raw);
-    if (!Array.isArray(value) || value.length > LIMIT || !value.every(validId)) throw new TypeError("Invalid workspace removal journal");
+    if (!Array.isArray(value) || value.length > LIMIT || !value.every(isWorkspaceId)) throw new TypeError("Invalid workspace removal journal");
     return [...new Set(value)];
   }
 
   begin(environmentId: string): void {
-    if (!validId(environmentId)) throw new TypeError("Invalid environment ID");
-    this.storage.setItem(this.key, JSON.stringify([...new Set([...this.load(), environmentId])]));
+    if (!isWorkspaceId(environmentId)) throw new TypeError("Invalid environment ID");
+    const pending = this.load();
+    if (pending.includes(environmentId)) return;
+    if (pending.length >= LIMIT) throw new RangeError("Workspace removal journal is full");
+    this.storage.setItem(this.key, JSON.stringify([...pending, environmentId]));
   }
 
   acknowledge(environmentId: string): void {
@@ -72,15 +75,11 @@ export class ApplicationWorkspaceMetadataAdapter {
     if (selectedIndex > 0) ordered.unshift(...ordered.splice(selectedIndex, 1));
     const adapter = new LocalStorageWorkspaceMetadataAdapter(this.storage);
     const tabs: RepositoryTab[] = [];
-    const seen = new Set<string>();
     let activeTabId: string | null = null;
     for (const environmentId of ordered) {
-      const legacy = await adapter.load({ environmentId });
+      const legacy = await adapter.load({ environmentId }, { strict: true });
       if (!legacy) continue;
       for (const repositoryId of legacy.openRepositoryIds) {
-        const key = scopedRepositoryKey({ environmentId, repositoryId });
-        if (seen.has(key)) continue;
-        seen.add(key);
         const tab = { tabId: makeTabId(), target: { environmentId, repositoryId } };
         tabs.push(tab);
         if (environmentId === selectedEnvironmentId && repositoryId === legacy.activeRepositoryId) activeTabId = tab.tabId;
@@ -96,13 +95,15 @@ function legacyEnvironmentIds(storage: Storage): string[] {
   const prefix = "gitgui.workspace.";
   const defaultServer = "0065006e007600690072006f006e006d0065006e0074";
   const ids: string[] = [];
-  for (let index = 0; index < Math.min(storage.length, LIMIT); index += 1) {
+  const count = storage.length;
+  if (count > LIMIT) throw new RangeError("Too many storage keys to safely migrate the workspace");
+  for (let index = 0; index < count; index += 1) {
     const key = storage.key(index);
     if (!key?.startsWith(prefix)) continue;
     const parts = key.slice(prefix.length).split(".");
     if (parts.length !== 2 || parts[1] !== defaultServer || !parts[0] || parts[0].length % 4 !== 0 || !/^[0-9a-f]+$/.test(parts[0])) continue;
     const id = parts[0].replace(/.{4}/g, (unit) => String.fromCharCode(parseInt(unit, 16)));
-    if (validId(id)) ids.push(id);
+    if (isWorkspaceId(id)) ids.push(id);
   }
   return ids;
 }
@@ -119,11 +120,11 @@ export async function createApplicationWorkspaceCoordinator(
 }
 
 function parseWorkspace(value: unknown): RepositoryTabs {
-  if (!record(value) || value.schemaVersion !== 1 || !Array.isArray(value.tabs) || value.tabs.length > LIMIT) throw new TypeError("Invalid application workspace metadata");
+  if (!isRecord(value) || value.schemaVersion !== 1 || !Array.isArray(value.tabs) || value.tabs.length > LIMIT) throw new TypeError("Invalid application workspace metadata");
   const ids = new Set<string>();
   const targets = new Set<string>();
   const tabs: RepositoryTab[] = value.tabs.map((tab: unknown) => {
-    if (!record(tab) || !validId(tab.tabId) || !record(tab.target) || !validId(tab.target.environmentId) || !validId(tab.target.repositoryId)) throw new TypeError("Invalid application workspace tab");
+    if (!isRecord(tab) || !isWorkspaceId(tab.tabId) || !isRecord(tab.target) || !isWorkspaceId(tab.target.environmentId) || !isWorkspaceId(tab.target.repositoryId)) throw new TypeError("Invalid application workspace tab");
     const target = { environmentId: tab.target.environmentId, repositoryId: tab.target.repositoryId };
     const key = scopedRepositoryKey(target);
     if (ids.has(tab.tabId) || targets.has(key)) throw new TypeError("Duplicate application workspace tab");
@@ -131,14 +132,6 @@ function parseWorkspace(value: unknown): RepositoryTabs {
     targets.add(key);
     return { tabId: tab.tabId, target };
   });
-  if (value.activeTabId !== null && (!validId(value.activeTabId) || !ids.has(value.activeTabId))) throw new TypeError("Invalid active application tab");
+  if (value.activeTabId !== null && (!isWorkspaceId(value.activeTabId) || !ids.has(value.activeTabId))) throw new TypeError("Invalid active application tab");
   return { tabs, activeTabId: value.activeTabId };
-}
-
-function record(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function validId(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0 && value.length <= 512 && value === value.trim() && !/[\u0000-\u001f\u007f]/.test(value);
 }

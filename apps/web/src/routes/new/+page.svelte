@@ -12,9 +12,9 @@
   $effect(() => {
     // Cold routes mount before runtime registrations and tab metadata restore.
     // An explicitly prepared operation keeps its original environment.
-    if (store.usesApplicationTabs && !store.applicationReady) return;
-    if (!store.createRepositoryPrepared || (store.usesApplicationTabs && !store.createRepositoryEnvironmentId && store.environmentEntries.length > 0)) {
-      untrack(() => { void store.prepareCreateRepository(); });
+    if (!store.applicationReady) return;
+    if (!store.createRepositoryPrepared || (!store.createRepositoryEnvironmentId && store.environmentEntries.length > 0)) {
+      untrack(() => store.prepareCreateRepository());
     }
   });
 
@@ -30,8 +30,8 @@
   initialBranch={store.createRepositoryInitialBranch}
   initializeLfs={store.createRepositoryInitializeLfs}
   error={store.createRepositoryError}
-  loading={(store.usesApplicationTabs ? store.createRepositoryPending : store.operationPending) || !store.createRepositoryPrepared || store.createRepositoryPreparing || (store.usesApplicationTabs && !store.applicationReady)}
-  canBrowse={store.usesApplicationTabs ? store.canBrowseCreateLocation : store.isDesktop}
+  loading={store.createRepositoryPending || !store.createRepositoryPrepared || !store.applicationReady}
+  canBrowse={store.canBrowseCreateLocation}
   canCreate={store.createAvailability.allowed}
   unavailableReason={store.createAvailability.reason}
   environmentLabel={store.createEnvironmentLabel}

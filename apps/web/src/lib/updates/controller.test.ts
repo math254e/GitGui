@@ -1,45 +1,28 @@
 import { describe, expect, it, vi } from "vitest";
-import type { DesktopBridge, DesktopUpdateStatus } from "@gitgui/contracts/desktop";
-import { createDesktopUpdateController, getDesktopReleaseUrl, getReleaseNotesPreview, shouldShowDesktopUpdateControl } from "./controller";
+import type { DesktopUpdateActionResult, DesktopUpdateStatus } from "@gitgui/contracts/desktop";
+import { createDesktopUpdateController, getDesktopReleaseUrl, getReleaseNotesPreview, shouldShowDesktopUpdateControl, type DesktopUpdateBridge } from "./controller";
 
-const deferred = <T,>() => {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
-  return { promise, resolve, reject };
-};
-
-function fakeBridge(overrides: Partial<DesktopBridge> = {}): DesktopBridge {
+function fakeBridge(overrides: Partial<DesktopUpdateBridge> = {}): DesktopUpdateBridge {
   return {
-    getPrimaryEnvironment: async () => { throw new Error("unused"); },
-    restartPrimaryEnvironment: async () => { throw new Error("unused"); },
-    listConnectionRegistrations: async () => [],
-    saveConnectionRegistration: async () => {},
-    removeConnectionRegistration: async () => {},
-    getCredential: async () => undefined,
-    setCredential: async () => {},
-    removeCredential: async () => {},
-    pickFolder: async () => null,
-    discoverSshHosts: async () => [],
-    ensureSshConnection: async () => { throw new Error("unused"); },
-    disconnectSshConnection: async () => [],
     getUpdateStatus: async () => ({ phase: "idle" }),
     checkForUpdates: async () => ({ phase: "current" }),
     downloadUpdate: async () => ({ accepted: true, status: { phase: "downloading" } }),
     installUpdate: async () => ({ accepted: true, status: { phase: "installing" } }),
     onUpdateStatus: () => () => {},
-    onDeepLink: () => () => {},
-    onApplicationWakeup: () => () => {},
     ...overrides,
-  } as DesktopBridge;
+  };
 }
 
 describe("desktop update controller", () => {
   it("subscribes before the initial read and keeps a newer event", async () => {
-    const initial = deferred<DesktopUpdateStatus>();
+    const { promise: initial, resolve } = Promise.withResolvers<DesktopUpdateStatus>();
     let emit!: (status: DesktopUpdateStatus) => void;
+    const getUpdateStatus = vi.fn(() => {
+      expect(emit).toBeTypeOf("function");
+      return initial;
+    });
     const bridge = fakeBridge({
-      getUpdateStatus: () => initial.promise,
+      getUpdateStatus,
       onUpdateStatus(listener) {
         emit = listener;
         return () => {};
@@ -47,31 +30,30 @@ describe("desktop update controller", () => {
     });
     const controller = createDesktopUpdateController(bridge);
     controller.start();
+    expect(getUpdateStatus).toHaveBeenCalledOnce();
     emit({ phase: "available", availableVersion: "2.0.0" });
-    initial.resolve({ phase: "idle", currentVersion: "1.0.0" });
-    await initial.promise;
+    resolve({ phase: "idle", currentVersion: "1.0.0" });
+    await initial;
     await Promise.resolve();
     expect(controller.getSnapshot().status).toMatchObject({ phase: "available", availableVersion: "2.0.0" });
   });
 
   it("unsubscribes on stop and ignores an initial read that finishes after disposal", async () => {
-    const initial = deferred<DesktopUpdateStatus>();
+    const { promise: initial, resolve } = Promise.withResolvers<DesktopUpdateStatus>();
     const unsubscribe = vi.fn();
-    const bridge = fakeBridge({ getUpdateStatus: () => initial.promise, onUpdateStatus: () => unsubscribe });
+    const bridge = fakeBridge({ getUpdateStatus: () => initial, onUpdateStatus: () => unsubscribe });
     const controller = createDesktopUpdateController(bridge);
     controller.start();
     controller.stop();
-    initial.resolve({ phase: "current", currentVersion: "1.0.0" });
+    resolve({ phase: "current", currentVersion: "1.0.0" });
     await Promise.resolve();
     expect(unsubscribe).toHaveBeenCalledOnce();
     expect(controller.getSnapshot().status.phase).toBe("disabled");
   });
 
   it("passes the downloaded version to install and exposes pending state", async () => {
-    const install = vi.fn(async (expectedVersion?: string) => ({
-      accepted: true,
-      status: { phase: "installing" as const, currentVersion: expectedVersion },
-    }));
+    const { promise, resolve } = Promise.withResolvers<DesktopUpdateActionResult>();
+    const install = vi.fn(() => promise);
     const bridge = fakeBridge({
       getUpdateStatus: async () => ({ phase: "downloaded", downloadedVersion: "2.1.0" }),
       installUpdate: install,
@@ -79,11 +61,9 @@ describe("desktop update controller", () => {
     const controller = createDesktopUpdateController(bridge);
     controller.start();
     await Promise.resolve();
-    const pending = deferred<Awaited<ReturnType<typeof install>>>();
-    install.mockReturnValueOnce(pending.promise);
     const operation = controller.install();
     expect(controller.getSnapshot().pendingAction).toBe("install");
-    pending.resolve({ accepted: true, status: { phase: "installing", currentVersion: "2.1.0" } });
+    resolve({ accepted: true, status: { phase: "installing", currentVersion: "2.1.0" } });
     await operation;
     expect(install).toHaveBeenCalledWith("2.1.0");
     expect(controller.getSnapshot().status.phase).toBe("installing");

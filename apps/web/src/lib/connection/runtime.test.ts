@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { MemoryStorage } from "./connection.test-support";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -24,31 +25,28 @@ import { ApplicationWorkspace } from "../client-runtime/application-workspace";
 const fixture = vi.hoisted(() => ({ registry: undefined as unknown, wakeups: undefined as unknown }));
 vi.mock("./platform", async (importOriginal) => ({
   ...await importOriginal<typeof import("./platform")>(),
-  webConnectionLayer: () => Layer.merge(
-    Layer.succeed(Registry.EnvironmentRegistry, fixture.registry as Registry.EnvironmentRegistry["Service"]),
-    Layer.succeed(ConnectionWakeups, fixture.wakeups as ConnectionWakeups["Service"]),
-  ),
+  webConnectionLayer: () => {
+    const registry = fixture.registry as Registry.EnvironmentRegistry["Service"];
+    return Layer.merge(
+      Layer.effect(Registry.EnvironmentRegistry, Effect.suspend(() => registry.start).pipe(Effect.as(registry))),
+      Layer.succeed(ConnectionWakeups, fixture.wakeups as ConnectionWakeups["Service"]),
+    );
+  },
 }));
 
-function storage(): Storage {
-  const map = new Map<string, string>();
-  return {
-    get length() { return map.size; }, clear: () => map.clear(), key: (index) => [...map.keys()][index] ?? null,
-    getItem: (key) => map.get(key) ?? null, removeItem: (key) => { map.delete(key); }, setItem: (key, value) => { map.set(key, value); },
-  };
-}
 const connected: SupervisorConnectionState = { desired: true, network: "online", phase: "connected", stage: null, attempt: 0, generation: 1, lastFailure: null, retryAt: null };
-function session(id: string, serverId = id): RpcSession {
+function session(id: string, serverId = id, response: Effect.Effect<{ repositories: RepositorySummary[] }, Error> = Effect.succeed({ repositories: [] })): RpcSession {
   return {
     sessionScopes: ["repository:read", "repository:operate", "repository:manage"],
-    client: { call: () => Effect.succeed({ repositories: [] }), events: Stream.never },
+    client: { call: () => response, events: Stream.never },
     welcome: Effect.succeed({ type: "welcome", server_id: serverId, environment_id: id, protocol_version: 2, capabilities: [] }),
     sequenceGaps: Stream.never, ready: Effect.void, probe: Effect.void, closed: Effect.never,
   } as unknown as RpcSession;
 }
 let runtime: WebApplicationRuntime | undefined;
 afterEach(async () => { await runtime?.stop(); runtime = undefined; });
-function setup(savedSelection?: string, tabOwnership: "legacy" | "external" = "legacy") {
+function setup(savedSelection?: string, tabOwnership: "legacy" | "external" = "legacy",
+  previous?: { storage: Storage; durable: Set<string> }) {
   const wakeups = Effect.runSync(PubSub.unbounded<ConnectionWakeup>());
   const wakeupReaders = { count: 0 };
   fixture.wakeups = { changes: Stream.fromPubSub(wakeups).pipe(
@@ -58,29 +56,36 @@ function setup(savedSelection?: string, tabOwnership: "legacy" | "external" = "l
   const entries = Effect.runSync(SubscriptionRef.make<ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>>(new Map()));
   const supervisors = new Map<EnvironmentId, Supervisor.EnvironmentSupervisor["Service"]>();
   const followers = new Map<string, number>();
-  const durable = new Set<string>();
+  const durable = previous?.durable ?? new Set<string>();
+  const remove = (id: EnvironmentId) => Effect.gen(function* () {
+    durable.delete(id);
+    yield* SubscriptionRef.update(entries, (current) => { const next = new Map(current); next.delete(id); return next; });
+  });
+  const followStream = (id: EnvironmentId, stream: Stream.Stream<unknown, unknown, Supervisor.EnvironmentSupervisor>) =>
+    SubscriptionRef.changes(entries).pipe(Stream.switchMap(() => {
+      const supervisor = supervisors.get(id);
+      return supervisor === undefined ? Stream.empty : stream.pipe(Stream.provideService(Supervisor.EnvironmentSupervisor, supervisor));
+    }), Stream.onStart(Effect.sync(() => { followers.set(id, (followers.get(id) ?? 0) + 1); })),
+    Stream.ensuring(Effect.sync(() => { followers.set(id, (followers.get(id) ?? 0) - 1); })));
   fixture.registry = {
-    start: Effect.void, entries,
+    start: Effect.void, entries, remove, followStream,
+    stateChanges: (id: EnvironmentId) => followStream(id, Stream.unwrap(Effect.map(
+      Supervisor.EnvironmentSupervisor, (supervisor) => SubscriptionRef.changes(supervisor.state),
+    ))),
     recoverRemoval: (id: EnvironmentId, complete: (removed: boolean) => Effect.Effect<void>) => Effect.gen(function* () {
       const primary = (yield* SubscriptionRef.get(entries)).get(id)?.target._tag === "PrimaryConnectionTarget";
       const removed = !primary && !durable.has(id);
       if (removed) yield* Effect.promise(() => clearEnvironmentOwnedData(options.storage, id));
       yield* complete(removed);
     }),
-    followStream: (id: EnvironmentId, stream: Stream.Stream<unknown, unknown, Supervisor.EnvironmentSupervisor>) =>
-      SubscriptionRef.changes(entries).pipe(Stream.switchMap(() => {
-        const supervisor = supervisors.get(id);
-        return supervisor === undefined ? Stream.empty : stream.pipe(Stream.provideService(Supervisor.EnvironmentSupervisor, supervisor));
-      }), Stream.onStart(Effect.sync(() => { followers.set(id, (followers.get(id) ?? 0) + 1); })),
-      Stream.ensuring(Effect.sync(() => { followers.set(id, (followers.get(id) ?? 0) - 1); }))),
     run: (id: EnvironmentId, effect: Effect.Effect<unknown, unknown, Supervisor.EnvironmentSupervisor>) => Effect.suspend(() => {
       const supervisor = supervisors.get(id);
       return supervisor === undefined ? Effect.fail(new Registry.EnvironmentNotRegisteredError({ environmentId: id }))
         : effect.pipe(Effect.provideService(Supervisor.EnvironmentSupervisor, supervisor));
     }),
   };
-  const options: WebConnectionOptions = { desktop: null, storage: storage(), fetchFn: fetch };
-  if (savedSelection) options.storage.setItem("gitgui.selectedEnvironment.v3", savedSelection);
+  const options: WebConnectionOptions = { desktop: null, storage: previous?.storage ?? new MemoryStorage(), fetchFn: fetch };
+  if (savedSelection !== undefined) options.storage.setItem("gitgui.selectedEnvironment.v3", savedSelection);
   runtime = new WebApplicationRuntime(options, { tabOwnership });
   const add = async (value: string, serverId = value, kind: "primary" | "bearer" = "primary", initialSession: RpcSession | null = session(value, serverId)) => {
     if (kind === "bearer") durable.add(value);
@@ -94,7 +99,7 @@ function setup(savedSelection?: string, tabOwnership: "legacy" | "external" = "l
     await Effect.runPromise(SubscriptionRef.update(entries, (current) => new Map(current).set(id, { target, profile: Option.none(), enabled: true })));
     return { currentSession, state };
   };
-  return { runtime, add, entries, followers, durable, storage: options.storage, wakeupReaders,
+  return { runtime, add, entries, followers, durable, remove, storage: options.storage, wakeupReaders,
     wake: (reason: ConnectionWakeup = "application-active") => Effect.runPromise(PubSub.publish(wakeups, reason)),
   };
 }
@@ -143,7 +148,75 @@ async function saveTab(store: Storage, environmentId: string) {
   });
 }
 
+async function hydratedLegacyPair() {
+  const f = setup("a");
+  await saveTab(f.storage, "a");
+  await saveTab(f.storage, "b");
+  const a = dataSession("a");
+  const b = dataSession("b");
+  await f.runtime.start();
+  await f.add("a", "a", "primary", a.session);
+  const handle = await f.add("b", "b", "bearer", b.session);
+  await vi.waitFor(() => expect(f.runtime.environmentWorkspaces.b.ready).toBe(true));
+  return { f, a, b, handle };
+}
+
 describe("Svelte runtime session ownership", () => {
+  it("reports an inaccessible selection during startup without rejecting or remaining busy", async () => {
+    const f = setup();
+    vi.spyOn(f.storage, "getItem").mockImplementationOnce(() => { throw new Error("storage denied"); });
+    await expect(f.runtime.start()).resolves.toBeUndefined();
+    expect(f.runtime.state).toMatchObject({ loading: false, error: "storage denied" });
+  });
+
+  it.each(["", "  "])("falls back to the available environment when selection is %j", async (saved) => {
+    const f = setup(saved);
+    await f.runtime.start();
+    await f.add("a");
+    await vi.waitFor(() => expect(f.runtime.state.registry.selectedEnvironmentId).toBe("a"));
+  });
+
+  it("reports a failed selection write while keeping the in-memory choice until it can be saved", async () => {
+    const f = setup("a");
+    await f.runtime.start();
+    await f.add("a");
+    await f.add("b");
+    await vi.waitFor(() => expect(f.runtime.environmentWorkspaces.b?.ready).toBe(true));
+    vi.spyOn(f.storage, "setItem").mockImplementationOnce(() => { throw new Error("quota"); });
+    f.runtime.selectEnvironment("b");
+    expect(f.runtime.state.registry.selectedEnvironmentId).toBe("b");
+    expect(f.runtime.state.error).toContain("could not be saved");
+    expect(f.storage.getItem("gitgui.selectedEnvironment.v3")).toBe("a");
+    f.runtime.selectEnvironment("b");
+    expect(f.runtime.state.error).toBe("");
+    expect(f.storage.getItem("gitgui.selectedEnvironment.v3")).toBe("b");
+  });
+
+  it("rejects retry when enabling a disabled registration fails", async () => {
+    const f = setup();
+    const setEnabled = vi.fn(() => Effect.fail(new Error("catalog write failed")));
+    Object.assign(fixture.registry as object, { setEnabled });
+    const id = EnvironmentId.make("b");
+    await f.add(id, id, "bearer", null);
+    await Effect.runPromise(SubscriptionRef.update(f.entries, (entries) =>
+      new Map(entries).set(id, { ...entries.get(id)!, enabled: false })));
+    await f.runtime.start();
+    await expect(f.runtime.retry(id)).rejects.toThrow("catalog write failed");
+    expect(setEnabled).toHaveBeenCalledWith(id, true);
+    expect(Effect.runSync(SubscriptionRef.get(f.entries)).get(id)?.enabled).toBe(false);
+  });
+
+  it("ignores inherited keys when an uncached environment starts offline", async () => {
+    const f = setup();
+    await f.runtime.start();
+    await f.add("constructor", "constructor", "bearer", null);
+    await f.add("a", "a", "primary", dataSession("a").session);
+    await vi.waitFor(() => expect(f.runtime.state.catalogs.a?.status).toBe("live"));
+    expect(f.runtime.getEnvironmentWorkspace("constructor")?.state.welcome).toBeNull();
+    expect(Object.hasOwn(f.runtime.state.catalogs, "constructor")).toBe(false);
+    expect(f.runtime.state.repositoryGroups).toHaveLength(1);
+  });
+
   it("starts and accepts a rename when browser name preferences are malformed", async () => {
     const f = setup(undefined, "external");
     f.storage.setItem("gitgui.environmentNames.v1", "{broken");
@@ -196,7 +269,7 @@ describe("Svelte runtime session ownership", () => {
 
   it("uses the SSH alias for a remote server's generic local label", () => {
     const entry = { target: { _tag: "SshConnectionTarget", label: "GitGui on This computer" },
-      profile: Option.some({ _tag: "SshConnectionProfile", target: { alias: "agentbox", hostname: "agentbox" } }), enabled: true } as unknown as ConnectionCatalogEntry;
+      profile: Option.some({ _tag: "SshConnectionProfile", target: { alias: "agentbox", hostname: "agentbox.example" } }), enabled: true } as unknown as ConnectionCatalogEntry;
     expect(connectionDisplayName(entry)).toBe("agentbox");
     expect(connectionDisplayName({ ...entry, target: { ...entry.target, label: "Work server" } } as ConnectionCatalogEntry)).toBe("Work server");
   });
@@ -305,27 +378,17 @@ describe("Svelte runtime session ownership", () => {
   });
   it("keeps equal repository IDs open in separate environment workspaces", async () => {
     const f = setup(undefined, "external");
-    const repo = (root: string) => ({ id: "same", name: root, root, path: root, isWorktree: false });
-    const makeSession = (id: string, root: string) => {
-      const repository = repo(root);
-      const snapshot = { info: { path: root, root }, status: { currentBranch: "main", headOid: null, ahead: 0, behind: 0, changedFiles: [] },
-        commits: [], refs: [], stashes: [], worktrees: [], graph: { commits: [], edges: [], headLane: null, width: 1 } };
-      return { ...session(id), client: { events: Stream.never, call: (method: string) => Effect.succeed(
-        method === "repositories.list" ? { repositories: [repository] } :
-        method === "repositories.refresh" ? { repositories: [{ repositoryId: "same", repository, snapshot }] } : { repository, snapshot },
-      ) } } as unknown as RpcSession;
-    };
     await f.runtime.start();
-    await f.add("a", "a", "primary", makeSession("a", "/local"));
-    await f.add("b", "b", "bearer", makeSession("b", "/remote"));
+    await f.add("a", "a", "primary", dataSession("a").session);
+    await f.add("b", "b", "bearer", dataSession("b").session);
     await vi.waitFor(() => expect(f.runtime.environmentWorkspaces.a?.welcome).toBeTruthy());
     await vi.waitFor(() => expect(f.runtime.environmentWorkspaces.b?.welcome).toBeTruthy());
     const app = new ApplicationWorkspace(f.runtime, f.storage);
     await app.start();
     await app.open({ environmentId: "a", repositoryId: "same" });
     await app.open({ environmentId: "b", repositoryId: "same" });
-    await vi.waitFor(() => expect(f.runtime.environmentWorkspaces.a?.workspaceState.repositories.same?.snapshot?.info.root).toBe("/local"));
-    await vi.waitFor(() => expect(f.runtime.environmentWorkspaces.b?.workspaceState.repositories.same?.snapshot?.info.root).toBe("/remote"));
+    await vi.waitFor(() => expect(f.runtime.environmentWorkspaces.a?.workspaceState.repositories.same?.snapshot?.info.root).toBe("/a"));
+    await vi.waitFor(() => expect(f.runtime.environmentWorkspaces.b?.workspaceState.repositories.same?.snapshot?.info.root).toBe("/b"));
     expect(app.state.tabs).toHaveLength(2);
     await expect(app.open({ environmentId: "a", repositoryId: "same" })).rejects.toThrow("already open");
     app.dispose();
@@ -338,15 +401,7 @@ describe("Svelte runtime session ownership", () => {
     expect(f.runtime.state.error).toContain("Registration store unavailable");
   });
   it("hydrates equal repository IDs independently and updates a nonselected workspace", async () => {
-    const f = setup("a");
-    await saveTab(f.storage, "a");
-    await saveTab(f.storage, "b");
-    const a = dataSession("a");
-    const b = dataSession("b");
-    await f.runtime.start();
-    await f.add("a", "a", "primary", a.session);
-    await f.add("b", "b", "bearer", b.session);
-    await vi.waitFor(() => expect(f.runtime.environmentWorkspaces.b.ready).toBe(true));
+    const { f, a, b } = await hydratedLegacyPair();
     const aWorkspace = f.runtime.getEnvironmentWorkspace("a")!.workspace;
     const bWorkspace = f.runtime.getEnvironmentWorkspace("b")!.workspace;
     expect(aWorkspace.state.openRepositoryIds).toEqual(["same"]);
@@ -366,15 +421,7 @@ describe("Svelte runtime session ownership", () => {
   });
 
   it("retains offline placeholders, switches readers and capabilities, and disposes only removed data", async () => {
-    const f = setup("a");
-    await saveTab(f.storage, "a");
-    await saveTab(f.storage, "b");
-    const a = dataSession("a");
-    const b = dataSession("b");
-    await f.runtime.start();
-    await f.add("a", "a", "primary", a.session);
-    const handle = await f.add("b", "b", "bearer", b.session);
-    await vi.waitFor(() => expect(f.runtime.environmentWorkspaces.b.ready).toBe(true));
+    const { f, a, b, handle } = await hydratedLegacyPair();
     const data = f.runtime.getEnvironmentWorkspace("b")!;
     b.setBranch("cached");
     await b.emit("snapshot", 100);
@@ -469,8 +516,19 @@ describe("Svelte runtime session ownership", () => {
     let resolveWelcome!: (value: WelcomeMessage) => void;
     const delayedWelcome = new Promise<WelcomeMessage>((done) => { resolveWelcome = done; });
     const delayed = dataSession("b", "delayed");
-    await Effect.runPromise(SubscriptionRef.set(handle.currentSession, Option.some({ ...delayed.session, welcome: Effect.promise(() => delayedWelcome) })));
+    const generation = data.state.generation;
+    const observed: Array<[string | undefined, string]> = [];
+    const unsubscribe = f.runtime.subscribe(() => {
+      if (data.state.generation > generation) observed.push([data.state.welcome?.server_id, data.client.serverWelcome.server_id]);
+    });
+    await Effect.runPromise(SubscriptionRef.set(handle.currentSession, Option.some({
+      ...delayed.session, sessionScopes: ["repository:read"], welcome: Effect.promise(() => delayedWelcome),
+    })));
     await vi.waitFor(() => expect(data.state.welcome).toBeNull());
+    unsubscribe();
+    expect(data.state.sessionScopes).toEqual(["repository:read"]);
+    expect(observed.length).toBeGreaterThan(0);
+    for (const welcomes of observed) expect(welcomes).toEqual([undefined, ""]);
     const newer = dataSession("b", "newer");
     newer.setBranch("newer");
     await Effect.runPromise(SubscriptionRef.set(handle.currentSession, Option.some(newer.session)));
@@ -482,7 +540,7 @@ describe("Svelte runtime session ownership", () => {
     let resolveRefresh!: (value: unknown) => void;
     const delayedRefresh = new Promise((done) => { resolveRefresh = done; });
     newer.call.mockImplementation((method) => method === "repositories.refresh" ? Effect.promise(() => delayedRefresh) : Effect.succeed({ repositories: [newer.repository] }));
-    const pending = data.workspace.refreshAllRepositories();
+    const pending = data.workspace.refreshRepository("same");
     await vi.waitFor(() => expect(data.workspace.state.refreshing).toBe(true));
     const last = dataSession("b", "last"); last.setBranch("last");
     await Effect.runPromise(SubscriptionRef.set(handle.currentSession, Option.some(last.session)));
@@ -518,7 +576,7 @@ describe("Svelte runtime session ownership", () => {
     a.call.mockImplementationOnce(() => Effect.sync(() => { pendingReads += 1; }).pipe(
       Effect.andThen(Effect.never), Effect.ensuring(Effect.sync(() => { pendingReads -= 1; })),
     ));
-    const pending = data.workspace.refreshAllRepositories();
+    const pending = data.workspace.refreshRepository("same");
     await vi.waitFor(() => expect(pendingReads).toBe(1));
     await data.setRepositoryTargets([]);
     await pending;
@@ -568,12 +626,9 @@ describe("Svelte runtime session ownership", () => {
     const f = setup("a");
     const summary = (id: string, path: string) => ({ id, name: "Repo", path, root: path, isWorktree: false,
       repositoryIdentity: { canonicalKey: "host/team/repo" } });
-    const catalogSession = (id: string, repositories: ReturnType<typeof summary>[]) => ({
-      ...session(id), client: { call: () => Effect.succeed({ repositories }), events: Stream.never },
-    }) as unknown as RpcSession;
     await f.runtime.start();
-    await f.add("a", "a", "primary", catalogSession("a", [summary("one", "/one"), summary("two", "/two")]));
-    await f.add("b", "b", "bearer", catalogSession("b", [summary("one", "/remote")]));
+    await f.add("a", "a", "primary", session("a", "a", Effect.succeed({ repositories: [summary("one", "/one"), summary("two", "/two")] })));
+    await f.add("b", "b", "bearer", session("b", "b", Effect.succeed({ repositories: [summary("one", "/remote")] })));
     await vi.waitFor(() => expect(f.runtime.state.repositoryGroups[0]?.members).toHaveLength(3));
     expect(f.runtime.state.repositoryGroups).toHaveLength(1);
     expect(f.runtime.state.repositoryGroups[0].members.map((member) => member.ref)).toEqual(expect.arrayContaining([
@@ -592,10 +647,10 @@ describe("Svelte runtime session ownership", () => {
     const repository = { id: "remote-repo", name: "Remote", root: "/remote", path: "/remote", isWorktree: false };
     let resolveOld!: (result: { repositories: typeof repository[] }) => void;
     const oldResult = new Promise<{ repositories: typeof repository[] }>((resolve) => { resolveOld = resolve; });
-    const oldSession = { ...session("b"), client: { call: () => Effect.promise(() => oldResult), events: Stream.never } } as unknown as RpcSession;
+    const oldSession = session("b", "b", Effect.promise(() => oldResult));
     await Effect.runPromise(SubscriptionRef.set(b.currentSession, Option.some(oldSession)));
     await vi.waitFor(() => expect(f.runtime.state.catalogs.b?.status).toBe("syncing"));
-    const newSession = { ...session("b"), client: { call: () => Effect.succeed({ repositories: [repository] }), events: Stream.never } } as unknown as RpcSession;
+    const newSession = session("b", "b", Effect.succeed({ repositories: [repository] }));
     await Effect.runPromise(SubscriptionRef.set(b.currentSession, Option.some(newSession)));
     await vi.waitFor(() => expect(f.runtime.state.catalogs.b?.repositories).toEqual([repository]));
     resolveOld({ repositories: [] });
@@ -613,7 +668,7 @@ describe("Svelte runtime session ownership", () => {
     const f = setup("a");
     await f.runtime.start();
     await f.add("a");
-    const failed = { ...session("b"), client: { call: () => Effect.fail(new Error("catalog unavailable")), events: Stream.never } } as unknown as RpcSession;
+    const failed = session("b", "b", Effect.fail(new Error("catalog unavailable")));
     const b = await f.add("b", "b", "bearer", failed);
     await vi.waitFor(() => expect(f.runtime.state.catalogs.b?.error).toContain("catalog unavailable"));
     expect(f.runtime.state.catalogs.b.hasSnapshot).toBe(false);
@@ -637,7 +692,7 @@ describe("Svelte runtime session ownership", () => {
     new RepositoryCatalogCache(f.storage).save("b", [repository]);
     await f.runtime.start();
     await f.add("a");
-    const failed = { ...session("b"), client: { call: () => Effect.fail(new Error("offline")), events: Stream.never } } as unknown as RpcSession;
+    const failed = session("b", "b", Effect.fail(new Error("offline")));
     await f.add("b", "b", "bearer", failed);
     await vi.waitFor(() => expect(f.runtime.state.catalogs.b?.error).toContain("offline"));
     expect(f.runtime.state.catalogs.b).toMatchObject({ status: "stale", hasSnapshot: true, repositories: [repository] });
@@ -686,20 +741,21 @@ describe("Svelte runtime session ownership", () => {
     await vi.waitFor(() => expect(f.runtime.state.client?.serverWelcome.environment_id).toBe("b"));
     expect(disposed).not.toHaveBeenCalled();
     await Effect.runPromise(SubscriptionRef.set(a.currentSession, Option.some(session("a", "a-replaced"))));
+    await vi.waitFor(() => expect(f.runtime.environmentWorkspaces.a.welcome?.server_id).toBe("a-replaced"));
     await Effect.runPromise(SubscriptionRef.set(a.currentSession, Option.none()));
-    await Effect.runPromise(Effect.sleep("20 millis"));
+    await vi.waitFor(() => expect(f.runtime.environmentWorkspaces.a.welcome).toBeNull());
     expect(f.runtime.state.client?.serverWelcome.environment_id).toBe("b");
     expect(f.runtime.state.registry.selectedEnvironmentId).toBe("b");
     await Effect.runPromise(SubscriptionRef.set(b.currentSession, Option.none()));
     await vi.waitFor(() => expect(f.runtime.environmentWorkspaces.b.welcome).toBeNull());
     expect(f.runtime.state.workspace).toBe(f.runtime.environmentWorkspaces.b.workspace);
-    await Effect.runPromise(SubscriptionRef.set(b.currentSession, Option.some(session("b"))));
-    await vi.waitFor(() => expect(f.runtime.state.client?.serverWelcome.environment_id).toBe("b"));
+    await Effect.runPromise(SubscriptionRef.set(b.currentSession, Option.some(session("b", "b-reconnected"))));
+    await vi.waitFor(() => expect(f.runtime.state.client?.serverWelcome.server_id).toBe("b-reconnected"));
     await f.add("b", "b-new-supervisor");
     await vi.waitFor(() => expect(f.runtime.state.client?.serverWelcome.server_id).toBe("b-new-supervisor"));
-    await Effect.runPromise(SubscriptionRef.set(a.currentSession, Option.some(session("a"))));
+    await Effect.runPromise(SubscriptionRef.set(a.currentSession, Option.some(session("a", "a-reconnected"))));
     f.runtime.selectEnvironment("a");
-    await vi.waitFor(() => expect(f.runtime.state.client?.serverWelcome.environment_id).toBe("a"));
+    await vi.waitFor(() => expect(f.runtime.state.client?.serverWelcome.server_id).toBe("a-reconnected"));
   });
   it.each(["open", "activate", "openPath", "create", "switch", "switchPath"] as const)(
     "retains the prepared snapshot for %s when post-publication hydration fails", async (action) => {
@@ -751,13 +807,13 @@ describe("Svelte runtime session ownership", () => {
 
   it("navigates registered worktrees with read scope and never registers their paths", async () => {
     const f = setup(undefined, "external"), a = dataSession("a");
-    await f.runtime.start(); await f.add("a", "a", "bearer", a.session);
+    await f.runtime.start();
+    await f.add("a", "a", "bearer", { ...a.session, sessionScopes: ["repository:read"] });
     await vi.waitFor(() => expect(f.runtime.environmentWorkspaces.a?.ready).toBe(true));
     const app = new ApplicationWorkspace(f.runtime, f.storage); await app.start();
     try {
       const worktree = { ...a.repository, id: "worktree", path: "/registered-worktree", root: "/registered-worktree", isWorktree: true };
       a.call.mockImplementation((method, input) => {
-        if (method === "repositories.open") return Effect.fail(new GitGuiRpcError({ code: "forbidden", message: "Missing repositories.manage scope" }));
         if (method === "repositories.list") return Effect.succeed({ repositories: [a.repository, worktree] });
         const repository = (input as { repositoryId?: string }).repositoryId === "worktree" ? worktree : a.repository;
         if (method === "repositories.refresh") return Effect.succeed({ repositories: [] });
@@ -772,7 +828,8 @@ describe("Svelte runtime session ownership", () => {
       await app.switchPath(source.tabId, "/registered-worktree", source.target);
       expect(app.state.tabs[0].target.repositoryId).toBe("worktree");
       expect(a.call.mock.calls.some(([method]) => method === "repositories.open")).toBe(false);
-      await expect(app.openPath("a", "/unregistered")).rejects.toThrow("Missing repositories.manage");
+      await expect(app.openPath("a", "/unregistered")).rejects.toThrow("repository:manage");
+      expect(a.call.mock.calls.some(([method]) => method === "repositories.open")).toBe(false);
     } finally { app.dispose(); }
   });
 
@@ -823,8 +880,7 @@ describe("Svelte runtime session ownership", () => {
     const journal = new EnvironmentWorkspaceRemovalJournal(f.storage);
     Object.assign(fixture.registry as object, { remove: (id: EnvironmentId) => Effect.gen(function* () {
       expect(journal.load()).toEqual(["b"]);
-      f.durable.delete(id);
-      yield* SubscriptionRef.update(f.entries, (current) => { const next = new Map(current); next.delete(id); return next; });
+      yield* f.remove(id);
     }) });
     const app = new ApplicationWorkspace(f.runtime, f.storage); await app.start();
     try {
@@ -906,11 +962,7 @@ describe("Svelte runtime session ownership", () => {
     expect(journal.load()).toEqual(["b"]);
     await f.runtime.stop(); runtime = undefined;
     // Same durable storage, a fresh runtime and an empty hydrated catalog.
-    const restarted = setup(undefined, "external");
-    for (let index = 0; index < f.storage.length; index++) {
-      const key = f.storage.key(index)!;
-      restarted.storage.setItem(key, f.storage.getItem(key)!);
-    }
+    const restarted = setup(undefined, "external", f);
     await restarted.runtime.start();
     const app = new ApplicationWorkspace(restarted.runtime, restarted.storage); await app.start();
     try {
@@ -926,19 +978,14 @@ describe("Svelte runtime session ownership", () => {
     await f.runtime.start(); await f.add("b", "b", "bearer", dataSession("b").session);
     await vi.waitFor(() => expect(f.runtime.environmentWorkspaces.b?.ready).toBe(true));
     const app = new ApplicationWorkspace(f.runtime, f.storage); await app.start();
-    let fail = true;
     const remove = f.storage.removeItem.bind(f.storage);
     const spy = vi.spyOn(f.storage, "removeItem").mockImplementation((key) => {
-      if (key === "gitgui.repositoryCatalog.v1.b" && fail) throw new Error("cache deletion failed");
+      if (key === "gitgui.repositoryCatalog.v1.b") throw new Error("cache deletion failed");
       remove(key);
     });
     try {
       await app.open({ environmentId: "b", repositoryId: "same" });
       const originalTab = app.state.tabs[0].tabId;
-      Object.assign(fixture.registry as object, { remove: (id: EnvironmentId) => Effect.gen(function* () {
-        f.durable.delete(id);
-        yield* SubscriptionRef.update(f.entries, (current) => { const next = new Map(current); next.delete(id); return next; });
-      }) });
       await f.runtime.removeEnvironment("b");
       await vi.waitFor(() => expect(spy).toHaveBeenCalledWith("gitgui.repositoryCatalog.v1.b"));
       expect(journal.load()).toEqual(["b"]);
@@ -953,30 +1000,37 @@ describe("Svelte runtime session ownership", () => {
       await app.close(originalTab);
       await app.open({ environmentId: "b", repositoryId: "same" });
       expect(app.state.tabs).toHaveLength(1);
-    } finally { fail = false; spy.mockRestore(); app.dispose(); }
+    } finally { spy.mockRestore(); app.dispose(); }
   });
 
-  it.each(["success", "failure"] as const)("preserves watcher identity during a delayed catalog %s", async (outcome) => {
+  it.each(["success", "failure", "change back"] as const)("preserves watcher identity during a delayed catalog %s", async (outcome) => {
     const f = setup(undefined, "external"), a = dataSession("a");
     await f.runtime.start(); await f.add("a", "a", "primary", a.session);
     await vi.waitFor(() => expect(f.runtime.environmentWorkspaces.a?.ready).toBe(true));
     await f.runtime.getEnvironmentWorkspace("a")!.setRepositoryTargets(["same"], "same");
     const updated = { ...a.repository, repositoryIdentity: { canonicalKey: "host/team/updated" } };
+    let current: RepositorySummary = updated;
+    const delayed = outcome === "change back" ? updated : a.repository;
     let finish!: () => void, reject!: (error: Error) => void;
     const pendingCatalog = new Promise<void>((resolve, fail) => { finish = resolve; reject = fail; });
     let listStarted = false;
     a.call.mockImplementation((method) => method === "repositories.list"
       ? Effect.sync(() => { listStarted = true; }).pipe(Effect.andThen(Effect.promise(() => pendingCatalog)),
-        Effect.as({ repositories: [{ ...a.repository }] }))
-      : Effect.succeed({ repositories: [{ repositoryId: "same", repository: updated, snapshot: a.snapshot() }] }));
+        Effect.as({ repositories: [delayed] }))
+      : Effect.succeed({ repositories: [{ repositoryId: "same", repository: current, snapshot: a.snapshot() }] }));
     const refreshing = f.runtime.refreshEnvironmentCatalog("a");
     await vi.waitFor(() => expect(listStarted).toBe(true));
     await a.emit("snapshot");
     await vi.waitFor(() => expect(f.runtime.state.catalogs.a.repositories[0].repositoryIdentity?.canonicalKey).toBe("host/team/updated"));
-    if (outcome === "success") finish(); else reject(new Error("catalog failed"));
+    if (outcome === "change back") {
+      current = a.repository;
+      await a.emit("snapshot");
+      await vi.waitFor(() => expect(f.runtime.state.catalogs.a.repositories).toEqual([current]));
+    }
+    if (outcome === "failure") reject(new Error("catalog failed")); else finish();
     await refreshing;
-    expect(f.runtime.state.catalogs.a.repositories[0].repositoryIdentity?.canonicalKey).toBe("host/team/updated");
-    expect(new RepositoryCatalogCache(f.storage).load("a")?.[0].repositoryIdentity?.canonicalKey).toBe("host/team/updated");
+    expect(f.runtime.state.catalogs.a.repositories).toEqual([current]);
+    expect(new RepositoryCatalogCache(f.storage).load("a")).toEqual([current]);
   });
 
   it("preserves registered tabs when a removal intent survives an interrupted removal", async () => {
@@ -1000,10 +1054,6 @@ describe("Svelte runtime session ownership", () => {
     await vi.waitFor(() => expect(f.runtime.environmentWorkspaces.b?.ready).toBe(true));
     f.storage.setItem("gitgui.applicationWorkspace.v1", JSON.stringify({ schemaVersion: 1,
       tabs: [{ tabId: "tab", target: { environmentId: "b", repositoryId: "same" } }], activeTabId: "tab" }));
-    Object.assign(fixture.registry as object, { remove: (id: EnvironmentId) => SubscriptionRef.update(f.entries, (current) => {
-      f.durable.delete(id);
-      const next = new Map(current); next.delete(id); return next;
-    }) });
     await f.runtime.removeEnvironment("b");
     const app = new ApplicationWorkspace(f.runtime, f.storage); await app.start();
     try { await vi.waitFor(() => expect(app.state.tabs).toEqual([])); }

@@ -3,7 +3,8 @@
   import { onDestroy, untrack } from "svelte";
   import CommitFilesTree from "$lib/components/CommitFilesTree.svelte";
   import type { GitGuiClient } from "@gitgui/client-runtime";
-  import type { CommitFile, CommitInfo, RepositorySnapshot } from "$lib/types/repository";
+  import type { CommitFile, CommitInfo, RepositorySnapshot } from "@gitgui/contracts";
+  import { formatError } from "$lib/workspace/errors";
 
   type Props = {
     client: GitGuiClient;
@@ -14,9 +15,13 @@
     comparisonWithWorkingTree?: boolean;
     selectedFile: CommitFile | null;
     onSelectFile: (file: CommitFile) => void;
+    onComparisonFiles?: (hash: string, files: readonly CommitFile[]) => void;
   };
 
-  let { client, environmentGeneration = 0, repositoryId, snapshot, selectedCommit, comparisonWithWorkingTree = false, selectedFile, onSelectFile }: Props = $props();
+  let {
+    client, environmentGeneration = 0, repositoryId, snapshot, selectedCommit,
+    comparisonWithWorkingTree = false, selectedFile, onSelectFile, onComparisonFiles,
+  }: Props = $props();
   let commitFiles = $state<CommitFile[]>([]);
   let filesLoading = $state(false);
   let filesError = $state("");
@@ -28,7 +33,6 @@
   let lastFilesRequestKey = "";
   let lastFilesClient: GitGuiClient | null = null;
   let lastFilesStatus: RepositorySnapshot["status"] | null = null;
-  let destroyed = false;
 
   let fileStatusCounts = $derived(getFileStatusCounts(commitFiles));
 
@@ -45,7 +49,6 @@
   });
 
   onDestroy(() => {
-    destroyed = true;
     activeFilesRequest += 1;
     stopMessageResize();
   });
@@ -69,6 +72,7 @@
     resizeStartHeight = messageCardHeight;
     window.addEventListener("pointermove", handleMessageResize);
     window.addEventListener("pointerup", stopMessageResize);
+    window.addEventListener("pointercancel", stopMessageResize);
   }
 
   function handleMessageResize(event: PointerEvent) {
@@ -85,6 +89,7 @@
     if (typeof window !== "undefined") {
       window.removeEventListener("pointermove", handleMessageResize);
       window.removeEventListener("pointerup", stopMessageResize);
+      window.removeEventListener("pointercancel", stopMessageResize);
     }
   }
 
@@ -131,10 +136,6 @@
   }
 
   async function loadFiles(repositoryId: string, commitHash: string, compareWorkingTree: boolean, revalidating: boolean) {
-    if (destroyed) {
-      return;
-    }
-
     const request = ++activeFilesRequest;
     if (!revalidating) commitFiles = [];
     filesError = "";
@@ -145,30 +146,14 @@
         ? await client.getCommitWorkingTreeFiles(repositoryId, commitHash)
         : await client.getCommitFiles(repositoryId, commitHash);
 
-      if (!destroyed && request === activeFilesRequest) {
-        commitFiles = result.files;
-      }
+      if (request !== activeFilesRequest) return;
+      commitFiles = result.files;
+      if (compareWorkingTree) onComparisonFiles?.(commitHash, result.files);
     } catch (caught) {
-      if (!destroyed && request === activeFilesRequest) {
-        filesError = formatError(caught);
-      }
+      if (request === activeFilesRequest) filesError = formatError(caught);
     } finally {
-      if (!destroyed && request === activeFilesRequest) {
-        filesLoading = false;
-      }
+      if (request === activeFilesRequest) filesLoading = false;
     }
-  }
-
-  function formatError(caught: unknown) {
-    if (typeof caught === "object" && caught && "message" in caught) {
-      const details =
-        "stderr" in caught && typeof caught.stderr === "string" && caught.stderr
-          ? ` ${caught.stderr}`
-          : "";
-      return `${caught.message}${details}`;
-    }
-
-    return String(caught);
   }
 </script>
 

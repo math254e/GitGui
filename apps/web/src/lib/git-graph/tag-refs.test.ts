@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { CommitInfo, CommitRef } from "$lib/types/repository";
+import type { CommitInfo, CommitRef } from "@gitgui/contracts";
 import { buildRefBadges } from "./ref-badges";
 import { graphTargets } from "./targets";
 

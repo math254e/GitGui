@@ -10,6 +10,11 @@ describe("file viewer response states", () => {
     expect(fileViewState(omitted, false, "", "", false)).toBe("omitted");
     expect(fileViewState(omitted, false, "", "import failed", false)).toBe("omitted");
   });
+  it("shows a successful binary read even when the renderer fails, while retaining read errors", () => {
+    const binary = { ...normal, isBinary: true };
+    expect(fileViewState(binary, false, "", "import failed", false)).toBe("binary");
+    expect(fileViewState(binary, false, "Cannot read file", "import failed", false)).toBe("error");
+  });
   it("shows loading when switching away from an omitted file and preserves RPC errors", () => {
     expect(fileViewState(null, true, "", "", true)).toBe("loading");
     expect(fileViewState(null, false, "Cannot read file", "", true)).toBe("error");

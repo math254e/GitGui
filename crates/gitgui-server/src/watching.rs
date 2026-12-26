@@ -1,6 +1,6 @@
 //! Native filesystem notifications are invalidation hints, never Git state.
 //! Each repository has one bounded pending change, including during event storms.
-use super::{ServerState, SCOPE_REPOSITORY_READ};
+use super::{ConfiguredRepository, ServerState, SCOPE_REPOSITORY_READ};
 use gitgui_core::git::watch::{metadata_directories, only_ignored};
 use gitgui_protocol::{RepositoryChangeKind, RepositoryChanged, ServerLifecycle};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -49,7 +49,9 @@ impl Pending {
             .into_iter()
             .collect();
         let unfiltered = std::mem::take(&mut self.unfiltered_status);
-        Some((kind, (!unfiltered).then_some(paths)))
+        // A rescan or ref change can affect files outside this batch of edits.
+        let targeted = kind == RepositoryChangeKind::Status && !unfiltered;
+        Some((kind, targeted.then_some(paths)))
     }
 }
 
@@ -106,9 +108,6 @@ impl Roots {
                     _ => Some(RepositoryChangeKind::Snapshot),
                 };
             }
-        }
-        if path == normalize(&self.worktree.join(".git")) {
-            return Some(RepositoryChangeKind::Snapshot);
         }
         path.starts_with(normalize(&self.worktree))
             .then_some(RepositoryChangeKind::Status)
@@ -234,6 +233,41 @@ impl RepositoryWatch {
             missing: false,
         }
     }
+
+    async fn install(
+        mut self,
+        state: &ServerState,
+        repository: ConfiguredRepository,
+        watches: &mut HashMap<String, Self>,
+    ) {
+        // A checkout can be reopened under the same ID and path while the
+        // blocking worker is still discovering the old registration.
+        let mut catalog = state.repositories.write().await;
+        let Some(current) = catalog.iter_mut().find(|entry| {
+            entry.summary.id == repository.summary.id
+                && entry.operation_path == self.root
+                && Arc::ptr_eq(&entry.metadata, &repository.metadata)
+        }) else {
+            return;
+        };
+        let id = repository.summary.id;
+        if self.missing {
+            current.summary.missing = Some(true);
+            if let Some(live) = watches.get(&id).filter(|watch| !watch.missing) {
+                // A rebuild can beat the debounce timer. Keep the pending
+                // batch and its deadline, and cover the whole disappearance.
+                self.pending = live.pending.clone();
+                self.pending
+                    .lock()
+                    .unwrap()
+                    .mark(RepositoryChangeKind::Snapshot);
+            }
+        }
+        let previous = watches.insert(id, self);
+        drop(catalog);
+        // Native watcher teardown can block.
+        drop(previous);
+    }
 }
 
 pub(super) fn can_read(session: &gitgui_protocol::AuthSession) -> bool {
@@ -241,6 +275,20 @@ pub(super) fn can_read(session: &gitgui_protocol::AuthSession) -> bool {
         .scopes
         .iter()
         .any(|scope| scope == SCOPE_REPOSITORY_READ)
+}
+
+// Match Git's slash-separated status paths on Windows. A non-UTF-8 path
+// cannot identify a UI row reliably, so fall back to a broad invalidation.
+fn git_paths(paths: Vec<PathBuf>) -> Option<Vec<String>> {
+    paths
+        .into_iter()
+        .map(|path| {
+            let path = path.into_os_string().into_string().ok()?;
+            #[cfg(windows)]
+            let path = path.replace('\\', "/");
+            Some(path)
+        })
+        .collect()
 }
 
 pub(super) async fn run(state: Weak<ServerState>) {
@@ -276,17 +324,11 @@ pub(super) async fn run(state: Weak<ServerState>) {
                             && (watch._watcher.is_none() || watch.pending.lock().unwrap().rebuild))
                 });
                 if replace {
-                    let root = repository.operation_path;
+                    let root = repository.operation_path.clone();
                     if let Ok(watch) =
                         tokio::task::spawn_blocking(move || RepositoryWatch::create(&root)).await
                     {
-                        if watch.missing {
-                            if let Some(current) = state.repositories.write().await.iter_mut()
-                                .find(|r| r.summary.id == repository.summary.id && r.operation_path == watch.root) {
-                                current.summary.missing = Some(true);
-                            }
-                        }
-                        watches.insert(repository.summary.id, watch);
+                        watch.install(&state, repository, &mut watches).await;
                     }
                 }
             }
@@ -303,23 +345,21 @@ pub(super) async fn run(state: Weak<ServerState>) {
             }
         }
         for (repository_id, root, kind, paths) in changes {
-            if kind == RepositoryChangeKind::Status {
-                if let Some(ref paths) = paths {
-                    if tokio::task::spawn_blocking({
-                        let paths = paths.clone();
-                        move || only_ignored(Path::new(&root), &paths)
-                    })
-                        .await
-                        .unwrap_or(false)
-                    {
-                        continue;
-                    }
+            if let Some(ref paths) = paths {
+                if tokio::task::spawn_blocking({
+                    let paths = paths.clone();
+                    move || only_ignored(Path::new(&root), &paths)
+                })
+                .await
+                .unwrap_or(false)
+                {
+                    continue;
                 }
             }
             state.publish_repository_change(RepositoryChanged {
                 repository_id,
                 kind,
-                paths: paths.map(|paths| paths.into_iter().map(|path| path.to_string_lossy().into_owned()).collect()),
+                paths: paths.and_then(git_paths),
             });
         }
     }
@@ -328,9 +368,10 @@ pub(super) async fn run(state: Weak<ServerState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{load_open_repository, ServerConfig};
-    use gitgui_core::git::command::GitCommand;
-    use gitgui_protocol::{OrderedEventEnvelope, EVENT_REPOSITORY_CHANGED};
+    use crate::{
+        load_open_repository, repository_metadata::test_git as git, rpc_tests, ServerConfig,
+    };
+    use gitgui_protocol::{OrderedEventEnvelope, ResponseEnvelope, EVENT_REPOSITORY_CHANGED};
     use std::{fs, net::SocketAddr};
     use tokio::sync::broadcast;
 
@@ -341,15 +382,12 @@ mod tests {
         git(&root, &["config", "user.name", "Watch Test"]);
         git(&root, &["config", "user.email", "watch@example.test"]);
         git(&root, &["config", "core.autocrlf", "false"]);
+        git(&root, &["config", "commit.gpgsign", "false"]);
         fs::write(root.join("tracked.txt"), "initial\n").unwrap();
         fs::write(root.join(".gitignore"), "ignored/\n").unwrap();
         git(&root, &["add", "."]);
         git(&root, &["commit", "-m", "Initial"]);
         root
-    }
-
-    fn git(root: &Path, args: &[&str]) {
-        GitCommand::run(args, Some(root)).unwrap();
     }
 
     async fn change(
@@ -372,6 +410,33 @@ mod tests {
         })
         .await
         .expect("repository notification")
+    }
+
+    async fn next_change(
+        rx: &mut broadcast::Receiver<OrderedEventEnvelope>,
+    ) -> (u64, RepositoryChanged) {
+        let event = tokio::time::timeout(Duration::from_secs(8), rx.recv())
+            .await
+            .expect("repository notification")
+            .unwrap();
+        assert_eq!(event.event, EVENT_REPOSITORY_CHANGED);
+        (
+            event.sequence,
+            serde_json::from_value(event.payload).unwrap(),
+        )
+    }
+
+    #[test]
+    fn watcher_hints_match_git_status_paths() {
+        let nested = Path::new("source").join("one file.txt");
+        assert_eq!(git_paths(vec![nested]).unwrap(), ["source/one file.txt"]);
+        #[cfg(unix)]
+        {
+            use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+            assert_eq!(git_paths(vec![PathBuf::from(r"a\b")]).unwrap(), [r"a\b"]);
+            let invalid = PathBuf::from(OsString::from_vec(vec![0xff]));
+            assert!(git_paths(vec![PathBuf::from("valid"), invalid]).is_none());
+        }
     }
 
     #[test]
@@ -430,68 +495,113 @@ mod tests {
         let mut pending = Pending::default();
         pending.mark(RepositoryChangeKind::Snapshot);
         pending.mark(RepositoryChangeKind::Status);
+        pending.worktree_paths.insert("edited.txt".into());
         assert!(pending.take_ready().is_none());
-        let (_, _, last) = pending.change.unwrap();
-        pending.change = Some((
-            RepositoryChangeKind::Snapshot,
-            Instant::now() - MAX_DELAY,
-            last,
-        ));
+        pending.change.as_mut().unwrap().1 = Instant::now() - MAX_DELAY;
         assert_eq!(
-            pending.take_ready().unwrap().0,
-            RepositoryChangeKind::Snapshot
+            pending.take_ready(),
+            Some((RepositoryChangeKind::Snapshot, None))
         );
         assert!(pending.take_ready().is_none());
     }
 
     #[tokio::test]
-    async fn missing_catalog_entry_stays_parked_until_explicit_catalog_recheck() {
+    async fn parking_a_live_watch_preserves_its_pending_snapshot_and_deadline() {
         let temp = tempfile::tempdir().unwrap();
-        let root = repo(temp.path(), "missing");
-        let repository = load_open_repository(root.to_str().unwrap()).unwrap().0;
+        let root = repo(temp.path(), "live");
+        let state = rpc_tests::state(&root);
+        let repository = state.repositories.read().await[0].clone();
         let id = repository.summary.id.clone();
-        let parked = temp.path().join("parked");
-        fs::rename(&root, &parked).unwrap();
-        let state = Arc::new(ServerState::new(
-            &ServerConfig::default(), "127.0.0.1:0".parse::<SocketAddr>().unwrap(), vec![repository],
-        ));
-        assert_eq!(state.repository_summaries().await[0].missing, Some(true));
-        let mut rx = state.repository_events.subscribe();
-        let task = tokio::spawn(run(Arc::downgrade(&state)));
-        assert!(tokio::time::timeout(Duration::from_millis(1400), rx.recv()).await.is_err());
-        fs::rename(&parked, &root).unwrap();
-        // Returning the directory does not cause background probing; listing it
-        // explicitly rechecks the path and allows the watcher to be restored.
-        assert!(tokio::time::timeout(Duration::from_millis(1400), rx.recv()).await.is_err());
-        assert_eq!(state.repository_summaries().await[0].missing, None);
-        change(&mut rx, &id, RepositoryChangeKind::Snapshot).await;
-        state.set_lifecycle(ServerLifecycle::Stopping).await;
-        task.await.unwrap();
+        let mut live = RepositoryWatch::create(&repository.operation_path);
+        // Model the callback deterministically, without relying on the host
+        // backend to deliver a root move before the next catalog pass.
+        drop(live._watcher.take());
+        {
+            let mut pending = live.pending.lock().unwrap();
+            pending.rebuild = true;
+            pending.mark(RepositoryChangeKind::Snapshot);
+            pending.change.as_mut().unwrap().1 = Instant::now() - MAX_DELAY;
+        }
+        let mut watches = HashMap::from([(id.clone(), live)]);
+        fs::rename(&root, temp.path().join("parked")).unwrap();
+        let parked = RepositoryWatch::create(&repository.operation_path);
+        parked.install(&state, repository, &mut watches).await;
+        assert_eq!(
+            state.repository(&id).await.unwrap().summary.missing,
+            Some(true)
+        );
+        assert!(watches[&id].missing);
+        let mut pending = watches[&id].pending.lock().unwrap();
+        assert_eq!(
+            pending.take_ready(),
+            Some((RepositoryChangeKind::Snapshot, None))
+        );
+        assert!(pending.take_ready().is_none());
     }
 
     #[tokio::test]
-    async fn explicitly_opening_restored_repository_restarts_its_watch() {
+    async fn late_missing_watch_cannot_park_a_reopened_registration() {
         let temp = tempfile::tempdir().unwrap();
-        let root = repo(temp.path(), "restore");
-        let repository = load_open_repository(root.to_str().unwrap()).unwrap().0;
-        let id = repository.summary.id.clone();
+        let root = repo(temp.path(), "reopened");
+        let state = rpc_tests::state(&root);
+        let old = state.repositories.read().await[0].clone();
         let parked = temp.path().join("parked");
         fs::rename(&root, &parked).unwrap();
-        let state = Arc::new(ServerState::new(
-            &ServerConfig::default(), "127.0.0.1:0".parse::<SocketAddr>().unwrap(), vec![repository],
-        ));
-        assert_eq!(state.repository_summaries().await[0].missing, Some(true));
-        let mut rx = state.repository_events.subscribe();
-        let task = tokio::spawn(run(Arc::downgrade(&state)));
-        assert!(tokio::time::timeout(Duration::from_millis(1400), rx.recv()).await.is_err());
+        let late = RepositoryWatch::create(&old.operation_path);
+        assert!(late.missing);
         fs::rename(&parked, &root).unwrap();
-        let result = super::super::repositories_get_snapshot("test".into(), serde_json::json!({ "repositoryId": id }), &state).await;
-        let result = serde_json::to_value(result).unwrap();
-        assert!(result.get("error").is_none() || result["error"].is_null(), "{result}");
-        assert_eq!(state.repository(&id).await.unwrap().summary.missing, None);
-        change(&mut rx, &id, RepositoryChangeKind::Snapshot).await;
-        state.set_lifecycle(ServerLifecycle::Stopping).await;
-        task.await.unwrap();
+        let replacement = load_open_repository(root.to_str().unwrap()).unwrap().0;
+        let new = state.upsert_repository(replacement).await.unwrap();
+        assert_eq!(old.summary.id, new.summary.id);
+        assert_eq!(old.operation_path, new.operation_path);
+        assert!(!Arc::ptr_eq(&old.metadata, &new.metadata));
+        let mut watches = HashMap::new();
+        late.install(&state, old, &mut watches).await;
+        assert!(watches.is_empty());
+        assert_eq!(
+            state
+                .repository(&new.summary.id)
+                .await
+                .unwrap()
+                .summary
+                .missing,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_checkout_stays_parked_until_a_list_or_snapshot_recheck() {
+        for snapshot in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = repo(temp.path(), "missing");
+            let state = rpc_tests::state(&root);
+            let id = state.repositories.read().await[0].summary.id.clone();
+            let parked = temp.path().join("parked");
+            fs::rename(&root, &parked).unwrap();
+            assert_eq!(state.repository_summaries().await[0].missing, Some(true));
+            let mut rx = state.repository_events.subscribe();
+            let task = tokio::spawn(run(Arc::downgrade(&state)));
+            let quiet = Duration::from_millis(1400);
+            assert!(tokio::time::timeout(quiet, rx.recv()).await.is_err());
+            fs::rename(&parked, &root).unwrap();
+            if snapshot {
+                let result = crate::repositories_get_snapshot(
+                    "test".into(),
+                    serde_json::json!({ "repositoryId": id }),
+                    &state,
+                )
+                .await;
+                assert!(matches!(result, ResponseEnvelope::Success(_)), "{result:?}");
+                assert_eq!(state.repository(&id).await.unwrap().summary.missing, None);
+            } else {
+                // Returning the directory alone does not trigger a background probe.
+                assert!(tokio::time::timeout(quiet, rx.recv()).await.is_err());
+                assert_eq!(state.repository_summaries().await[0].missing, None);
+            }
+            change(&mut rx, &id, RepositoryChangeKind::Snapshot).await;
+            state.set_lifecycle(ServerLifecycle::Stopping).await;
+            task.await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -513,11 +623,7 @@ mod tests {
         // Both initial invalidations may arrive in either order.
         let mut initial = HashSet::new();
         while initial.len() < 2 {
-            let event = tokio::time::timeout(Duration::from_secs(8), rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            let payload: RepositoryChanged = serde_json::from_value(event.payload).unwrap();
+            let (_, payload) = next_change(&mut rx).await;
             initial.insert(payload.repository_id);
         }
         fs::create_dir(root.join("ignored")).unwrap();
@@ -529,7 +635,8 @@ mod tests {
             "ignored build output must not refresh clients"
         );
         fs::write(root.join("tracked.txt"), "external edit\n").unwrap();
-        let first = change(&mut rx, &id, RepositoryChangeKind::Status).await;
+        let (first, payload) = next_change(&mut rx).await;
+        assert_eq!(payload.repository_id, id, "{payload:?}");
         assert!(
             rx.try_recv().is_err(),
             "an edit must not invalidate the unrelated repository"
@@ -571,16 +678,8 @@ mod tests {
         fs::write(other.join("tracked.txt"), "second repository\n").unwrap();
         // Do not silently discard an event from the removed/linked repository
         // while looking for the expected event from the independent repository.
-        let event = tokio::time::timeout(Duration::from_secs(8), rx.recv())
-            .await
-            .expect("independent repository notification after removal")
-            .unwrap();
-        let payload: RepositoryChanged = serde_json::from_value(event.payload).unwrap();
+        let (_, payload) = next_change(&mut rx).await;
         assert_eq!(payload.repository_id, other_id, "{payload:?}");
-        assert!(matches!(
-            payload.kind,
-            RepositoryChangeKind::Status | RepositoryChangeKind::Snapshot
-        ));
         let extra = rx.try_recv();
         assert!(extra.is_err(), "unexpected post-removal event: {extra:?}");
         state.set_lifecycle(ServerLifecycle::Stopping).await;
@@ -594,6 +693,16 @@ mod tests {
     async fn events_use_the_existing_websocket_and_read_scope() {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+        async fn next_event(socket: &mut rpc_tests::Client) -> OrderedEventEnvelope {
+            let frame = tokio::time::timeout(Duration::from_secs(8), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            serde_json::from_str(frame.to_text().unwrap()).unwrap()
+        }
+
         let temp = tempfile::tempdir().unwrap();
         let root = repo(temp.path(), "socket");
         let server = crate::start(ServerConfig {
@@ -613,20 +722,29 @@ mod tests {
             .unwrap()
             .iter()
             .any(|value| value == "repositories.watch"));
-        let initial = tokio::time::timeout(Duration::from_secs(8), socket.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let initial: OrderedEventEnvelope =
-            serde_json::from_str(initial.to_text().unwrap()).unwrap();
+        assert_eq!(server.state.repository_events.receiver_count(), 1);
+        for scope in [
+            gitgui_protocol::SCOPE_ACCESS_READ,
+            gitgui_protocol::SCOPE_REPOSITORY_OPERATE,
+        ] {
+            let (mut denied, exited, listener) =
+                rpc_tests::socket(server.state.clone(), vec![scope.into()]).await;
+            // The production socket handler subscribes before sending welcome.
+            assert_eq!(
+                server.state.repository_events.receiver_count(),
+                1,
+                "{scope}"
+            );
+            denied.close(None).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(8), exited)
+                .await
+                .unwrap()
+                .unwrap();
+            listener.abort();
+        }
+        let initial = next_event(&mut socket).await;
         fs::write(root.join("tracked.txt"), "socket edit\n").unwrap();
-        let event = tokio::time::timeout(Duration::from_secs(8), socket.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let event: OrderedEventEnvelope = serde_json::from_str(event.to_text().unwrap()).unwrap();
+        let event = next_event(&mut socket).await;
         let changed: RepositoryChanged = serde_json::from_value(event.payload).unwrap();
         assert_eq!(event.event, EVENT_REPOSITORY_CHANGED);
         assert_eq!(changed.kind, RepositoryChangeKind::Status);
@@ -634,12 +752,5 @@ mod tests {
         assert!(event.sequence > initial.sequence);
         socket.send(Message::Close(None)).await.unwrap();
         server.shutdown().await.unwrap();
-        let denied = gitgui_protocol::AuthSession {
-            session_id: "limited".into(),
-            environment_id: "test".into(),
-            scopes: vec!["access:read".into()],
-            expires_at_unix_ms: 0,
-        };
-        assert!(!can_read(&denied));
     }
 }

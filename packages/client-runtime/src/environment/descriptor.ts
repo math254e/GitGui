@@ -7,9 +7,12 @@
  * Divergences from upstream:
  * - T3 Code reads the descriptor from an `HttpApi` metadata group; GitGui
  *   serves `/.well-known/gitgui/environment` as plain JSON.
+ * - Discovery bypasses the HTTP cache so reconnects verify the current host
+ *   before sending a saved credential.
  */
 import { EnvironmentDescriptor } from "@gitgui/contracts/environment";
 import * as Effect from "effect/Effect";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 
 import { environmentEndpointUrl } from "./endpoint.ts";
@@ -30,7 +33,7 @@ export const fetchRemoteEnvironmentDescriptor = Effect.fn(
       method: "GET",
       url: environmentEndpointUrl(input.httpBaseUrl, ENVIRONMENT_DESCRIPTOR_PATH),
     }),
-  );
+  ).pipe(Effect.provideService(FetchHttpClient.RequestInit, { cache: "no-store" }));
   return yield* executeEnvironmentHttpRequest(
     environmentEndpointUrl(input.httpBaseUrl, ENVIRONMENT_DESCRIPTOR_PATH),
     input.timeoutMs ?? DEFAULT_REMOTE_REQUEST_TIMEOUT_MS,

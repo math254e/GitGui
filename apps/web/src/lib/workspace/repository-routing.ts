@@ -6,14 +6,15 @@
  * separate, with tab activation supplied by an adapter.
  */
 import { getContext, setContext } from "svelte";
-import { repositoryPath, scopedRepositoryPath, type RepositoryRouteRequest } from "./routes";
+import { scopedRepositoryPath, type RepositoryRouteRequest } from "./routes";
 import type { ScopedRepositoryRef } from "@gitgui/client-runtime/workspace";
 import { sameRepository, scopedRepositoryKey } from "@gitgui/client-runtime/workspace";
 import type { WorkspaceStore } from "./workspace-store.svelte";
 
 /** Presentation only. An adapter can supply a scoped projection instead of a store. */
 export type RepositoryPageModel = Pick<WorkspaceStore,
-  | "integrationState" | "integrationError" | "canIntegrate" | "canStartIntegration" | "canRebaseCommit" | "gitUiActionPending"
+  | "changeReview" | "confirmChangeReview"
+  | "integrationState" | "integrationError" | "canIntegrate" | "canStartIntegration" | "canRebaseCommit" | "canApplyCommit" | "gitUiActionPending"
   | "refreshIntegration" | "openIntegrationReview" | "recoverIntegration"
   | "integrationRecoveryDialog" | "requestIntegrationRecovery" | "confirmIntegrationRecovery"
   | "rewritePushReview" | "rewritePushReviewPending" | "openRewritePushReview" | "confirmRewritePush"
@@ -25,11 +26,15 @@ export type RepositoryPageModel = Pick<WorkspaceStore,
   | "retryActiveRepository"
   | "amendInfo"
   | "amendLoading"
+  | "activeConflict" | "canEditConflicts" | "openConflict" | "conflictDraft"
+  | "editConflict" | "clearConflictDraft" | "resolveConflict"
   | "applySelectedHunks"
   | "beginCreateRepository"
   | "canCheckoutTag"
   | "canCreateTag"
   | "canDeleteBranch"
+  | "canRestoreBranch"
+  | "restoreBranch"
   | "canDeleteTag"
   | "canOpenActiveRepositoryLocally"
   | "canPopStash"
@@ -46,6 +51,7 @@ export type RepositoryPageModel = Pick<WorkspaceStore,
   | "commitChanges"
   | "commitPending"
   | "compareCommitToWorkingTree"
+  | "reconcileComparisonFiles"
   | "comparingCommitToWorkingTree"
   | "connectionError"
   | "fetchRepository"
@@ -100,7 +106,6 @@ export type RepositoryPageModel = Pick<WorkspaceStore,
   | "selectedStash"
   | "sidebarStateKey"
   | "snapshot"
-  | "stageActionRunning"
   | "stageAll"
   | "stageFile"
   | "stagePaths"
@@ -321,42 +326,4 @@ export function resolveLegacyRepositoryTarget(
   if (unique.length === 1) return { kind: "found", target: unique[0] };
   if (unique.length > 1) return { kind: "ambiguous", targets: unique };
   return { kind: "missing" };
-}
-
-/** What the repository route asks the workspace to do. */
-export type RouteIntent =
-  | { kind: "none" }
-  | { kind: "select"; repositoryId: string }
-  | { kind: "open"; repositoryId: string };
-
-/**
- * Resolve the repository the URL points at.
- *
- * A repository that is already open only needs to become the active one. A
- * repository that is not open has to be opened first.
- */
-export function resolveRouteIntent(input: {
-  readonly routedRepositoryId: string | null;
-  readonly openRepositoryIds: readonly string[];
-  readonly activeRepositoryId: string | null;
-}): RouteIntent {
-  const repositoryId = input.routedRepositoryId;
-  if (!repositoryId) return { kind: "none" };
-  if (!input.openRepositoryIds.includes(repositoryId)) {
-    return { kind: "open", repositoryId };
-  }
-  if (input.activeRepositoryId !== repositoryId) {
-    return { kind: "select", repositoryId };
-  }
-  return { kind: "none" };
-}
-
-/**
- * Where to go when the routed repository is closed.
- *
- * The next open repository takes the URL, or the repositories home page when
- * the closed tab was the last one.
- */
-export function resolveClosedRepositoryTarget(activeRepositoryId: string | null): string {
-  return activeRepositoryId ? repositoryPath(activeRepositoryId) : "/";
 }

@@ -4,17 +4,25 @@
   import { fileViewState } from "./file-view-state";
   import { onMount, untrack } from "svelte";
   import type { CodeView, DiffLineAnnotation, FileContents, FileDiffMetadata } from "@pierre/diffs";
-  import type { GitHunkPreview, GitApplyHunksParams } from "@gitgui/contracts";
+  import type {
+    CommitFile,
+    CommitFileDiff,
+    CommitInfo,
+    GitApplyHunksParams,
+    GitHunkPreview,
+    RepositorySnapshot,
+    StashInfo,
+  } from "@gitgui/contracts";
   import type { GitGuiClient } from "@gitgui/client-runtime";
-  import { DIFF_VIEW_UNSAFE_CSS, resolveDiffThemeName } from "$lib/theme/diffTheme";
+  import { DIFF_THEME_NAMES, DIFF_VIEW_UNSAFE_CSS, enableDiffExpansion } from "$lib/theme/diffTheme";
   import { parseDiffInWorker } from "$lib/diff/parser";
   import { acquireDiffRenderer } from "$lib/diff/renderer";
   import { themeStore } from "$lib/theme/useTheme";
   import type { ThemeAppearance } from "$lib/theme/types";
-  import type { CommitFile, CommitFileDiff, CommitInfo, RepositorySnapshot, StashInfo } from "$lib/types/repository";
+  import { formatError } from "$lib/workspace/errors";
   import { buildFileDiffRequestKey, buildFileDiffSelectionKey } from "./file-diff-request-key";
   import { hasCurrentHunkReview, resolveFileDiffPatch, reuseFileDiff, reuseHunkPreview } from "./file-diff-response";
-  import { canMutateFileDiff, requestFileDiff, type DiffSource } from "./file-diff-source";
+  import { canMutateFileDiff, fileDiffStatus, requestFileDiff, type DiffSource } from "./file-diff-source";
 
   type HunkAnnotation = { id: number; header: string; request: number; revision: string };
   type DiffViewMode = "hunks" | "inline" | "split";
@@ -46,7 +54,7 @@
 
   let { client, environmentGeneration = 0, repositoryId, snapshot, diffSource, selectedCommit, selectedStash = null, selectedFile, contentRevision = 0, onClose, onApplyHunks, pending = false }: Props = $props();
   const viewerId = $props.id();
-  let releaseRendererResources: (() => void) | undefined;
+  let rendererLease: ReturnType<typeof acquireDiffRenderer> | undefined;
   let viewerContainer: HTMLDivElement;
   let renderer = $state.raw<{ viewer: CodeView<HunkAnnotation>; annotationName: (annotation: DiffLineAnnotation<HunkAnnotation>) => string } | null>(null);
   let parsedDiff = $state.raw<{ source: CommitFileDiff; preview: GitHunkPreview | null; metadata: FileDiffMetadata } | null>(null);
@@ -66,7 +74,6 @@
   let diffViewMode = $state<DiffViewMode>("inline");
   let wordWrap = $state(false);
   let appearance = $state<ThemeAppearance>(themeStore.getSnapshot().resolvedAppearance);
-  let activeRequest = 0;
   let activeSelection = 0;
   let activeSelectionKey = "";
   let activeStatusSnapshot: RepositorySnapshot["status"] | null = null;
@@ -152,12 +159,7 @@
   });
 
   $effect(() => {
-    const currentDiff = diff;
-    const startedAt = performance.now();
-    renderView(renderer, currentDiff, parsedDiff, contentViewMode, diffViewMode, wordWrap, appearance);
-    if (renderer && currentDiff && !currentDiff.isBinary) {
-      recordDiffDiagnostic("render", performance.now() - startedAt, currentDiff);
-    }
+    renderView(renderer, diff, parsedDiff, contentViewMode, diffViewMode, wordWrap, appearance);
   });
 
   $effect(() => {
@@ -184,30 +186,33 @@
 
     return () => {
       destroyed = true;
-      activeRequest += 1;
       activeSelection += 1;
       selectionController?.abort();
       unsubscribeTheme();
       renderer?.viewer.cleanUp();
-      releaseRendererResources?.();
+      rendererLease?.release();
       parsedDiff = null;
     };
   });
 
   async function initializeViewer() {
-    const resources = acquireDiffRenderer();
-    releaseRendererResources = resources.release;
+    // A failed file read can expose Retry while the first setup is pending.
+    if (destroyed || rendererLease) return;
+    renderError = "";
+    rendererLease = acquireDiffRenderer();
+    let viewer: CodeView<HunkAnnotation> | undefined;
     try {
-      const { library, workers } = await resources.ready;
-      if (destroyed) { resources.release(); return; }
-      const viewer = new library.CodeView<HunkAnnotation>({}, workers);
+      const { library, workers } = await rendererLease.ready;
+      if (destroyed) return;
+      viewer = new library.CodeView<HunkAnnotation>({}, workers);
       viewer.setup(viewerContainer);
       renderer = { viewer, annotationName: library.getLineAnnotationName };
     } catch (caught) {
-      resources.release();
-      if (!destroyed) {
-        renderError = formatError(caught);
-      }
+      if (destroyed) return;
+      viewer?.cleanUp();
+      rendererLease.release();
+      rendererLease = undefined;
+      renderError = formatError(caught);
     }
   }
 
@@ -222,7 +227,6 @@
       return;
     }
 
-    const request = ++activeRequest;
     selectionController?.abort();
     selectionController = new AbortController();
     const signal = selectionController.signal;
@@ -244,51 +248,46 @@
     loading = true;
 
     try {
-      const resultPromise = requestFileDiff(client, repositoryId, source, commit, selectedStash, file, currentSnapshot, signal);
-
-      const result = await resultPromise;
-      if (!destroyed && request === activeRequest) {
-        const nextDiff = reuseFileDiff(diff, result.diff);
-        if (nextDiff !== diff) {
-          contentVersion += 1;
+      const result = await requestFileDiff(client, repositoryId, source, commit, selectedStash, file, currentSnapshot, signal);
+      if (signal.aborted) return;
+      const nextDiff = reuseFileDiff(diff, result.diff);
+      if (nextDiff !== diff) {
+        contentVersion += 1;
+        hunkPreview = null;
+        selectedHunks = [];
+        diff = nextDiff;
+      }
+      // Contents are ready before the Git patch. The continuation shares
+      // their status/index snapshot and first full-file read with preview.
+      if (canMutateFileDiff(source) && !diff.isBinary && !diff.omittedContent) {
+        if (result.hunkError) {
+          hunkError = result.hunkError;
           hunkPreview = null;
           selectedHunks = [];
-          diff = nextDiff;
-        }
-        // Contents are ready before the Git patch. The continuation shares
-        // their status/index snapshot and first full-file read with preview.
-        if (canMutateFileDiff(source) && !diff.isBinary && !diff.omittedContent) {
-          if (result.hunkError) {
-            hunkError = result.hunkError;
-            hunkPreview = null;
-            selectedHunks = [];
-          }
-          else void loadHunkPreview(request, repositoryId, source, file.path, signal, requestKey, result.hunkContextId);
+        } else {
+          void loadHunkPreview(repositoryId, source, file.path, signal, requestKey, result.hunkContextId);
         }
       }
     } catch (caught) {
-      if (!destroyed && request === activeRequest) {
+      if (!signal.aborted) {
         error = formatError(caught);
         reviewedRequestKey = "";
       }
     } finally {
-      if (!destroyed && request === activeRequest) {
-        loading = false;
-      }
+      if (!signal.aborted) loading = false;
     }
   }
 
-  async function loadHunkPreview(request: number, repositoryId: string, source: DiffSource, filePath: string, signal: AbortSignal, requestKey: string, contextId?: string) {
+  async function loadHunkPreview(repositoryId: string, source: DiffSource, filePath: string, signal: AbortSignal, requestKey: string, contextId?: string) {
     try {
       const preview = await client.getHunkPreview({ repositoryId, filePath, staged: source === "staged", ...(contextId ? { contextId } : {}) }, signal);
-      if (!destroyed && request === activeRequest) {
-        const nextPreview = reuseHunkPreview(hunkPreview, preview);
-        if (nextPreview !== hunkPreview) selectedHunks = [];
-        hunkPreview = nextPreview;
-        reviewedRequestKey = requestKey;
-      }
+      if (signal.aborted) return;
+      const nextPreview = reuseHunkPreview(hunkPreview, preview);
+      if (nextPreview !== hunkPreview) selectedHunks = [];
+      hunkPreview = nextPreview;
+      reviewedRequestKey = requestKey;
     } catch (caught) {
-      if (!destroyed && request === activeRequest) {
+      if (!signal.aborted) {
         hunkError = formatError(caught);
         reviewedRequestKey = "";
       }
@@ -322,18 +321,18 @@
     if (view === "diff" && !unchanged &&
         (prepared?.source !== currentDiff || prepared.preview !== hunkPreview)) return;
 
+    const startedAt = performance.now();
     try {
       hunkActions = new Map();
       renderError = "";
       viewer.setOptions({
-        theme: resolveDiffThemeName(themeAppearance),
+        theme: DIFF_THEME_NAMES[themeAppearance],
         themeType: themeAppearance,
         preferredHighlighter: "shiki-wasm",
         unsafeCSS: DIFF_VIEW_UNSAFE_CSS,
         disableFileHeader: true,
         diffStyle: mode === "split" ? "split" : "unified",
         expandUnchanged: mode !== "hunks",
-        loadDiffFiles: async () => ({ oldFile: { name: currentDiff.originalPath ?? currentDiff.modifiedPath, contents: currentDiff.originalContent }, newFile: { name: currentDiff.modifiedPath, contents: currentDiff.modifiedContent } }),
         collapsedContextThreshold: 8,
         expansionLineCount: 20,
         hunkSeparators: "line-info",
@@ -348,8 +347,10 @@
         lineHoverHighlight: "both",
         // Pierre eagerly creates every annotation's DOM even in virtualized
         // views. Mount action controls only for slots in the rendered window.
-        renderAnnotation: undefined,
-        onPostRender: (node, _instance, phase) => untrack(() => syncVisibleHunkActions(node, phase === "unmount")),
+        onPostRender: (node, _instance, phase) => untrack(() => {
+          if (phase !== "unmount") enableDiffExpansion(node);
+          syncVisibleHunkActions(node, phase === "unmount");
+        }),
         // These measurements match the shared T3 separator stylesheet.
         itemMetrics: { hunkSeparatorHeight: 24, spacing: 0, paddingTop: 0, paddingBottom: 8 },
         layout: { paddingTop: 0, paddingBottom: 0, gap: 0 },
@@ -378,9 +379,7 @@
       }
 
       // Layout, theme, and wrapping reuse the worker result without reparsing.
-      if (prepared?.source !== currentDiff || prepared.preview !== hunkPreview) {
-        return;
-      }
+      if (!prepared) return;
 
       const preview = hunkPreview;
       const annotations: DiffLineAnnotation<HunkAnnotation>[] = canMutateFileDiff(diffSource) && preview && !preview.unavailableReason && onApplyHunks
@@ -401,6 +400,8 @@
       viewer.setItems([{ id: prepared.metadata.cacheKey!, type: "diff", fileDiff: prepared.metadata, annotations, version: ++renderVersion }]);
     } catch (caught) {
       renderError = formatError(caught);
+    } finally {
+      recordDiffDiagnostic("render", performance.now() - startedAt, currentDiff);
     }
   }
 
@@ -484,23 +485,8 @@
     onApplyHunks?.({ repositoryId, filePath: selectedFile.path, staged: diffSource === "staged", revision: hunkPreview.revision, hunkIds: ids });
   }
 
-  function formatError(caught: unknown) {
-    if (typeof caught === "object" && caught && "message" in caught) {
-      const details =
-        "stderr" in caught && typeof caught.stderr === "string" && caught.stderr
-          ? ` ${caught.stderr}`
-          : "";
-      return `${caught.message}${details}`;
-    }
-
-    return String(caught);
-  }
-
   function statusLabel(file: CommitFile) {
-    const indexStatus = file.status.charAt(0);
-    const worktreeStatus = file.status.charAt(1);
-
-    return worktreeStatus && worktreeStatus !== "." ? worktreeStatus : indexStatus || "?";
+    return fileDiffStatus(diffSource, file.status);
   }
 
   function statusDescription(file: CommitFile) {
@@ -514,9 +500,7 @@
   function retryDiff() {
     // Retry must restart parsing even when the server returns identical text.
     activeSelectionKey = "";
-    if (!renderer) {
-      void initializeViewer();
-    }
+    void initializeViewer();
     void loadDiff(repositoryId, diffSource, selectedCommit, selectedFile);
   }
 </script>
@@ -736,8 +720,6 @@
     border-radius: 0;
     background: transparent;
     color: var(--app-theme-toolbar-control-foreground);
-    font-size: 12px;
-    font-weight: 500;
     white-space: nowrap;
   }
 
@@ -875,7 +857,6 @@
 
   .diff-content {
     --diffs-font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
-    --diffs-header-font-family: var(--font-sans, system-ui, sans-serif);
     --diffs-font-size: 13px;
     --diffs-line-height: 20px;
   }

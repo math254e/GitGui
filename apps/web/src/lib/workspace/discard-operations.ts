@@ -1,5 +1,5 @@
 import type { GitDiscardFile, GitDiscardResult } from "@gitgui/contracts";
-import { summarizeGitError } from "./errors";
+import { mutationRejectionCodes, summarizeGitError } from "./errors";
 
 /** An ok:true envelope alone does not prove which destructive targets ran. */
 export function validateDiscardReceipt(files: readonly GitDiscardFile[], value: unknown): GitDiscardResult {
@@ -16,12 +16,10 @@ export function validateDiscardReceipt(files: readonly GitDiscardFile[], value: 
   return receipt;
 }
 
-const rejections = new Set(["unauthorized", "authentication_required", "forbidden", "invalid_request", "invalid_params", "method_not_found", "repository_not_configured", "repository_not_found", "server_busy"]);
-
 export function discardFailureNotice(caught: unknown) {
   const error = caught && typeof caught === "object" && "error" in caught && !("code" in caught) ? caught.error : caught;
   const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
-  const uncertain = typeof code !== "string" || !rejections.has(code);
+  const uncertain = typeof code !== "string" || !mutationRejectionCodes.has(code);
   return {
     uncertain,
     title: uncertain ? "Discard completion is unknown" : "Discard failed",

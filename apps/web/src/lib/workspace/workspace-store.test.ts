@@ -3,11 +3,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 // @ts-expect-error Svelte's compiler runtime has no public module declarations.
 import { effect_root, flush } from "svelte/internal/client";
+import { GitGuiClientError } from "@gitgui/client-runtime";
 import type { RepositorySnapshot, RepositorySummary } from "@gitgui/contracts";
-import type { ClientWorkspaceState } from "$lib/client-runtime";
 import type { WebApplicationRuntime, WebApplicationRuntimeState } from "$lib/connection/runtime";
-import { ApplicationWorkspace } from "$lib/client-runtime/application-workspace";
+import type { ApplicationWorkspace } from "$lib/client-runtime/application-workspace";
 import { WorkspaceStore } from "./workspace-store.svelte";
+import { repository, snapshot, workspaceState } from "./workspace.test-support";
 import NewRepositoryPage from "../../routes/new/+page.svelte";
 
 const navigation = vi.hoisted(() => ({ goto: vi.fn(async () => {}), hooks: [] as Array<() => void> }));
@@ -18,7 +19,7 @@ vi.mock("$app/environment", () => ({ browser: true }));
 vi.mock("$lib/workspace", () => ({ useWorkspaceStore: () => route.store }));
 vi.mock("svelte-sonner", () => ({ toast: notifications }));
 vi.mock("$lib/connection/platform", () => ({ readDesktopBridge: () => null }));
-vi.mock("$lib/preferences", () => ({ resolveProjectsLocation: vi.fn(async () => "D:/projects"), readBranchSwitchMergePreference: () => false }));
+vi.mock("$lib/preferences", () => ({ readProjectsLocationPreference: vi.fn(() => "D:/projects"), readBranchSwitchMergePreference: () => false }));
 vi.mock("@lucide/svelte", () => ({ Cloud: () => {}, FolderPlus: () => {}, GitBranch: () => {}, HardDriveDownload: () => {}, Monitor: () => {}, X: () => {} }));
 
 const cleanups: Array<() => void> = [];
@@ -28,28 +29,27 @@ const deferred = <T,>() => {
   const promise = new Promise<T>((done) => { resolve = done; });
   return { promise, resolve };
 };
-const repository = (id = "same"): RepositorySummary => ({ id, name: id, path: `/${id}`, root: `/${id}`, isWorktree: false });
-const snapshot = (): RepositorySnapshot => ({ info: { path: "/same", root: "/same" }, status: { currentBranch: "main", headOid: "head", ahead: 0, behind: 0, changedFiles: [] },
-  commits: [], refs: [], worktrees: [], stashes: [], graph: { commits: [], edges: [], headLane: null, width: 1 } });
-const workspaceState = (environmentId: string): ClientWorkspaceState => ({
-  environmentId, activeRepositoryId: "same", openRepositoryIds: ["same"], recentRepositories: [], fileContentRevisions: {}, restoring: false, opening: false, refreshing: false,
-  repositories: { same: { repository: repository(), snapshot: snapshot(), loading: false, refreshing: false } },
-});
 
-async function setup(isDesktop = false) {
+async function setup(isDesktop = false, startupRoute?: "/" | "/settings/general") {
   localStorage.clear();
+  if (startupRoute) {
+    localStorage.setItem("gitgui.applicationWorkspace.v1", JSON.stringify({
+      schemaVersion: 1, activeTabId: "a",
+      tabs: ["a", "b"].map((id) => ({ tabId: id, target: { environmentId: id, repositoryId: "same" } })),
+    }));
+  }
   const service = (environmentId: string) => {
     const state = workspaceState(environmentId);
     const client = {
-      serverWelcome: { environment_id: environmentId, capabilities: ["repositories.open", "repositories.create", "repositories.remove", "git.worktree.remove", "git.branch.delete", "git.stash.popTarget"] },
+      serverWelcome: { environment_id: environmentId, capabilities: ["repositories.open", "repositories.create", "repositories.remove", "git.worktree.remove", "git.branch.delete"] },
       getRepositorySnapshot: vi.fn(async (id: string) => ({ repository: repository(id), snapshot: snapshot() })),
       openRepository: vi.fn(async (_path: string) => ({ repository: repository("linked"), snapshot: snapshot() })),
       createRepository: vi.fn(async (_parent: string, _name: string, _options: unknown) => ({ repository: repository("created"), snapshot: snapshot() })),
-      removeRepository: vi.fn(async (_id: string) => {}), removeWorktree: vi.fn(),
+      removeRepository: vi.fn(async (_id: string) => {}), removeWorktree: vi.fn(), restoreBranch: vi.fn(), deleteBranch: vi.fn(),
       getAmendInfo: vi.fn(async () => ({})), stage: vi.fn(async (_id: string) => {}), unstage: vi.fn(async (_id: string) => {}),
-      stashPopTarget: vi.fn(),
     };
     const workspace = { state, refreshRepository: vi.fn(async (_id: string) => state), refreshRepositoryStatus: vi.fn(async (_id: string) => state),
+      applyMutationSnapshot: vi.fn(async (_id: string, _repository: RepositorySummary, _snapshot: RepositorySnapshot) => state),
       invalidateFileContent: vi.fn(), prefetchCommitFiles: vi.fn(async () => {}), forgetRepository: vi.fn(async () => {}) };
     return { client, workspace, workspaceState: state, sessionScopes: ["repository:read", "repository:operate", "repository:manage"] as readonly string[] | null, generation: 1, state: { generation: 1 }, welcome: client.serverWelcome as typeof client.serverWelcome | null, setRepositoryTargets: vi.fn(async () => {}), loading: false, error: "" };
   };
@@ -61,17 +61,17 @@ async function setup(isDesktop = false) {
     getEnvironmentWorkspace: (id: string) => services[id as "a" | "b"], refreshEnvironmentCatalog: vi.fn(async (_id: string) => {}), retry: vi.fn(async (_id: string) => {}),
     subscribe: (fn: (value: WebApplicationRuntimeState) => void) => { fn(state as unknown as WebApplicationRuntimeState); return () => {}; },
   };
-  const application = new ApplicationWorkspace(runtime as unknown as WebApplicationRuntime, localStorage);
-  await application.start();
-  cleanups.push(() => application.dispose());
   let store!: WorkspaceStore;
   cleanups.push(effect_root(() => { store = new WorkspaceStore(runtime as unknown as WebApplicationRuntime); }));
   const internals = store as unknown as { applicationWorkspace: ApplicationWorkspace; applyApplicationRuntimeState(state: WebApplicationRuntimeState): void };
-  internals.applicationWorkspace = application;
-  cleanups.push(application.subscribe((tabs) => { store.applicationTabs = tabs; }));
+  if (startupRoute) store.currentRouteId = startupRoute;
+  store.start();
+  cleanups.push(() => store.dispose());
+  await vi.waitFor(() => expect(store.applicationReady).toBe(true), { interval: 2 });
+  expect(store.startError).toBe("");
+  const application = internals.applicationWorkspace;
   const project = () => { internals.applyApplicationRuntimeState(state as unknown as WebApplicationRuntimeState); flush(); };
   project();
-  store.applicationReady = true;
   const display = async (environmentId: "a" | "b", repositoryId = "same") => {
     const data = services[environmentId];
     data.workspaceState.activeRepositoryId = repositoryId;
@@ -91,18 +91,468 @@ afterEach(async () => {
   document.body.replaceChildren();
 });
 
+describe("branch recovery", () => {
+  it("loads the recovery list when deletion commits with a warning and never repeats deletion", async () => {
+    const { store, services, display } = await setup();
+    await display("a");
+    const { client, workspace } = services.a;
+    client.deleteBranch.mockRejectedValueOnce({ message: "Review worktree HEADs", details: { mutationSucceeded: true } });
+    store.openDeleteBranchDialog({ name: "refs/heads/topic", shortName: "topic", refType: "localBranch", target: "a".repeat(40) });
+    store.confirmDeleteBranch();
+    await vi.waitFor(() => expect(notifications.warning).toHaveBeenCalledWith(
+      "Branch deletion needs attention", expect.objectContaining({ description: "Review worktree HEADs" })));
+    expect(client.deleteBranch).toHaveBeenCalledOnce();
+    expect(workspace.refreshRepository).toHaveBeenCalledWith("same");
+  });
+
+  it("requires the capability and the current scoped snapshot, and never retries a restore", async () => {
+    const { store, services, display, project } = await setup();
+    const recovery = { name: "topic", target: "b".repeat(40), deletedAtMs: 1700000000000, worktreePaths: [] };
+    const { workspaceState, workspace, client } = services.a;
+    workspaceState.repositories.same!.snapshot = { ...snapshot(), deletedBranches: [recovery] };
+    await display("a");
+    store.restoreBranch(store.snapshot!.deletedBranches![0]!);
+    expect(client.restoreBranch).not.toHaveBeenCalled();
+    client.serverWelcome.capabilities.push("git.branch.restore");
+    await display("b");
+    await display("a");
+    project();
+    workspace.refreshRepository.mockRejectedValueOnce(new Error("refresh failed"));
+    const reviewed = store.snapshot!.deletedBranches![0]!;
+    store.restoreBranch(reviewed);
+    await vi.waitFor(() => expect(notifications.warning).toHaveBeenCalled());
+    expect(client.restoreBranch).toHaveBeenCalledExactlyOnceWith({ repositoryId: "same", recovery });
+    notifications.warning.mock.calls.at(-1)?.[1].action.onClick();
+    expect(client.restoreBranch).toHaveBeenCalledTimes(1);
+    await display("b");
+    store.restoreBranch(reviewed);
+    expect(services.b.client.restoreBranch).not.toHaveBeenCalled();
+  });
+});
+
+describe("conflict resolution", () => {
+  async function conflicts() {
+    const f = await setup();
+    for (const service of Object.values(f.services)) {
+      service.client.serverWelcome.capabilities.push("git.conflict.review", "git.conflict.resolve");
+      service.workspaceState.repositories.same.snapshot!.status.changedFiles = ["first", "second"].map((path) =>
+        ({ path, originalPath: null, indexStatus: "U", worktreeStatus: "U" }));
+    }
+    const resolveConflict = vi.fn(async () => {});
+    Object.assign(f.services.a.client, { resolveConflict });
+    await f.display("a");
+    f.store.openConflict();
+    return { ...f, resolveConflict };
+  }
+
+  it("keeps edits per file and environment and redirects regular staging to the draft", async () => {
+    const { store, services, display } = await conflicts();
+    expect(store.activeConflict?.path).toBe("first");
+    store.editConflict("first", "revision", "local edits");
+    store.selectFile({ path: "second", originalPath: null, status: "UU" });
+    expect(store.conflictDraft).toBeUndefined();
+    store.stagePaths(["second", "first"]);
+    expect(services.a.client.stage).not.toHaveBeenCalled();
+    expect(store.activeConflict?.path).toBe("first");
+    expect(store.conflictDraft?.value).toBe("local edits");
+    await display("b");
+    store.openConflict();
+    expect(store.conflictDraft).toBeUndefined();
+    await display("a");
+    store.openConflict();
+    expect(store.conflictDraft?.value).toBe("local edits");
+  });
+
+  it("follows conflict capabilities when the same environment reconnects", async () => {
+    const { store, services, project } = await conflicts();
+    expect(store.canEditConflicts).toBe(true);
+    services.a.welcome = null;
+    project();
+    expect(store.canEditConflicts).toBe(false);
+    services.a.generation++;
+    services.a.welcome = { environment_id: "a", capabilities: ["git.conflict.review"] };
+    project();
+    expect(store.canEditConflicts).toBe(false);
+    services.a.welcome = services.a.client.serverWelcome;
+    project();
+    expect(store.canEditConflicts).toBe(true);
+  });
+
+  it("clears both drafts after catalog removal even if persisting the tab close fails", async () => {
+    const { store, application, services, display } = await conflicts();
+    store.editConflict("first", "revision", "local edits");
+    store.changeCommitDraft({ ...store.activeCommitDraft, normal: { summary: "local", description: "" } });
+    await display("b");
+    store.openConflict();
+    store.editConflict("first", "revision", "remote edits");
+    store.changeCommitDraft({ ...store.activeCommitDraft, normal: { summary: "remote", description: "" } });
+    await display("a");
+    store.openConflict();
+    vi.spyOn(application, "closeIfMatches").mockRejectedValueOnce(new Error("Cannot write tabs"));
+    services.a.client.removeRepository.mockRejectedValueOnce(new Error("Cannot remove"));
+    await store.removeRepository("same");
+    expect(store.activeCommitDraft.normal.summary).toBe("local");
+    expect(store.conflictDraft?.value).toBe("local edits");
+    await store.removeRepository("same");
+    expect(services.a.client.removeRepository).toHaveBeenCalledTimes(2);
+    expect(services.b.client.removeRepository).not.toHaveBeenCalled();
+    expect(store.activeCommitDraft.normal.summary).toBe("");
+    expect(store.conflictDraft).toBeUndefined();
+    expect(notifications.warning).toHaveBeenCalledOnce();
+    await display("b");
+    store.openConflict();
+    expect(store.activeCommitDraft.normal.summary).toBe("remote");
+    expect(store.conflictDraft?.value).toBe("remote edits");
+  });
+
+  it("rejects empty path sets and guards conflict drafts even when staging all", async () => {
+    const { store, services } = await conflicts();
+    const { client, workspace } = services.a;
+    store.editConflict("first", "revision", "local edits");
+    store.stagePaths([]);
+    store.unstagePaths([]);
+    store.stageAll();
+    expect(client.stage).not.toHaveBeenCalled();
+    expect(client.unstage).not.toHaveBeenCalled();
+    store.unstageFile(store.snapshot!.status.changedFiles[0]);
+    await vi.waitFor(() => expect(store.gitActionPending).toBe(false));
+    expect(client.unstage).toHaveBeenCalledExactlyOnceWith("same", ["first"]);
+    expect(workspace.invalidateFileContent).toHaveBeenCalledExactlyOnceWith("same", ["first"]);
+  });
+
+  it("submits only the reviewed version once and retains the draft on failure", async () => {
+    const { store, resolveConflict } = await conflicts();
+    store.editConflict("first", "revision", "merged");
+    store.resolveConflict("first", "stale", "edited", "merged");
+    expect(resolveConflict).not.toHaveBeenCalled();
+    resolveConflict.mockRejectedValueOnce(new Error("Cannot write index"));
+    store.resolveConflict("first", "revision", "edited", "merged");
+    store.resolveConflict("first", "revision", "edited", "merged");
+    expect(resolveConflict).toHaveBeenCalledExactlyOnceWith({
+      repositoryId: "same", filePath: "first", revision: "revision", choice: "edited", content: "merged",
+    });
+    await vi.waitFor(() => expect(store.gitActionPending).toBe(false));
+    expect(store.conflictDraft?.value).toBe("merged");
+  });
+
+  it("clears the staged draft and advances to the next unresolved file", async () => {
+    const { store, resolveConflict, services, project } = await conflicts();
+    store.editConflict("first", "revision", "merged");
+    const original = services.a.workspaceState.repositories.same.snapshot!;
+    resolveConflict.mockImplementationOnce(async () => {
+      const repo = services.a.workspaceState.repositories.same;
+      repo.snapshot = { ...repo.snapshot!, status: { ...repo.snapshot!.status, changedFiles: repo.snapshot!.status.changedFiles.slice(1) } };
+      project();
+    });
+    store.resolveConflict("first", "revision", "edited", "merged");
+    await vi.waitFor(() => expect(store.activeConflict?.path).toBe("second"));
+    expect(store.conflictDraft).toBeUndefined();
+    services.a.workspaceState.repositories.same.snapshot = original;
+    project();
+    store.openConflict("first");
+    expect(store.activeConflict?.path).toBe("first");
+    expect(store.conflictDraft).toBeUndefined();
+  });
+});
+
+describe("protecting local changes", () => {
+  const head = "a".repeat(40);
+  const guard = { expectedBranch: "main", expectedHead: head };
+  async function dirtyCheckout() {
+    const f = await setup();
+    const { workspaceState, client } = f.services.a;
+    const current = workspaceState.repositories.same.snapshot!;
+    current.status.headOid = head;
+    current.status.changedFiles = [
+      { path: "recreated", originalPath: null, indexStatus: "D", worktreeStatus: "." },
+      { path: "recreated", originalPath: null, indexStatus: "?", worktreeStatus: "?" },
+      { path: "other", originalPath: null, indexStatus: "M", worktreeStatus: "M" },
+    ];
+    client.serverWelcome.capabilities.push("git.stash_before", "git.branch.switch", "git.pull");
+    const switchBranch = vi.fn(), pull = vi.fn(), stashPush = vi.fn();
+    Object.assign(client, { switchBranch, pull, stashPush });
+    await f.display("a");
+    return { ...f, current, client, switchBranch, pull, stashPush };
+  }
+
+  it.each([true, false])("reviews unique files and switches only once with stash=%s", async (stash) => {
+    const { store, switchBranch, stashPush } = await dirtyCheckout();
+    store.switchBranch("topic");
+    expect(store.changeReview).toMatchObject({ operation: "switch", branch: "main", target: "topic", count: 2 });
+    expect(switchBranch).not.toHaveBeenCalled();
+    store.confirmChangeReview(stash);
+    store.confirmChangeReview(stash);
+    expect(store.changeReview).toBeNull();
+    expect(switchBranch).toHaveBeenCalledExactlyOnceWith({
+      repositoryId: "same", name: "topic", merge: false, ...(stash && { stashBefore: guard }),
+    });
+    expect(stashPush).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(store.gitActionPending).toBe(false));
+  });
+
+  it("offers a guarded stash retry only after Git refuses to bring changes", async () => {
+    const { store, switchBranch, stashPush } = await dirtyCheckout();
+    switchBranch.mockRejectedValueOnce({
+      message: "git switch failed",
+      details: { stderr: "error: Your local changes to the following files would be overwritten by checkout:\n\tother" },
+    });
+    store.switchBranch("topic");
+    store.confirmChangeReview(false);
+    await vi.waitFor(() => expect(store.changeReview).toMatchObject({
+      operation: "switch", blocked: true, branch: "main", target: "topic", count: 2,
+    }));
+    expect(switchBranch).toHaveBeenCalledExactlyOnceWith({ repositoryId: "same", name: "topic", merge: false });
+    expect(notifications.error).not.toHaveBeenCalled();
+    store.confirmChangeReview(true);
+    await vi.waitFor(() => expect(store.gitActionPending).toBe(false));
+    expect(switchBranch).toHaveBeenCalledTimes(2);
+    expect(switchBranch).toHaveBeenLastCalledWith({ repositoryId: "same", name: "topic", merge: false, stashBefore: guard });
+    expect(stashPush).not.toHaveBeenCalled();
+    expect(store.changeReview).toBeNull();
+  });
+
+  it("does not offer to stash on a different checkout after a failed switch", async () => {
+    const { store, switchBranch, services } = await dirtyCheckout();
+    const changed = workspaceState("a");
+    changed.repositories.same.snapshot!.status.currentBranch = "other";
+    changed.repositories.same.snapshot!.status.headOid = head;
+    changed.repositories.same.snapshot!.status.changedFiles = [{ path: "other", originalPath: null, indexStatus: "M", worktreeStatus: "." }];
+    services.a.workspace.refreshRepository.mockResolvedValueOnce(changed);
+    switchBranch.mockRejectedValueOnce(new Error("Local changes would be overwritten by switch"));
+    store.switchBranch("topic");
+    store.confirmChangeReview(false);
+    await vi.waitFor(() => expect(notifications.error).toHaveBeenCalledOnce());
+    expect(store.changeReview).toBeNull();
+    expect(switchBranch).toHaveBeenCalledOnce();
+  });
+
+  it.each(["same", "other"] as const)("offers a scoped Pull after an upstream rejection on the %s checkout", async (scope) => {
+    const { store, client, display, pull } = await dirtyCheckout();
+    const push = vi.fn(async () => ({ rejectedUpstream: "main", tagError: "Pull upstream changes." }));
+    Object.assign(client, { push });
+    store.pushRepository();
+    await vi.waitFor(() => expect(notifications.warning).toHaveBeenCalledOnce());
+    const { action } = notifications.warning.mock.calls[0][1];
+    expect(action.label).toBe("Pull");
+    expect(pull).not.toHaveBeenCalled();
+    if (scope === "other") await display("b");
+    action.onClick();
+    if (scope === "other") {
+      expect(store.changeReview).toBeNull();
+      expect(pull).not.toHaveBeenCalled();
+    } else {
+      expect(store.changeReview?.operation).toBe("pull");
+      store.confirmChangeReview(true);
+      await vi.waitFor(() => expect(pull).toHaveBeenCalledExactlyOnceWith("same", guard));
+    }
+    expect(push).toHaveBeenCalledOnce();
+  });
+
+  it.each(["pull", "merge"] as const)("offers a fresh stash review when edits appear before %s starts", async (operation) => {
+    const { store, client, current, pull, services } = await dirtyCheckout();
+    const changes = current.status.changedFiles;
+    current.status.changedFiles = [];
+    services.a.workspace.refreshRepository.mockImplementationOnce(async () => {
+      current.status.changedFiles = changes;
+      return services.a.workspaceState;
+    });
+    const targetRef = "refs/heads/topic";
+    const review = { currentRef: "refs/heads/main", headOid: head, targetRef, targetOid: "b".repeat(40) };
+    const startIntegration = vi.fn()
+      .mockRejectedValueOnce(new Error("Commit or stash tracked changes before starting"))
+      .mockResolvedValueOnce({ state: null, failure: null });
+    Object.assign(client, { reviewIntegration: vi.fn(async () => review), startIntegration });
+    client.serverWelcome.capabilities.push("git.integration.start");
+    pull.mockRejectedValueOnce(new Error("Your local changes would be overwritten by merge"));
+    if (operation === "merge") await store.openIntegrationReview(targetRef, "merge");
+    else store.pullRepository();
+    await vi.waitFor(() => expect(store.changeReview).toMatchObject({ operation, count: 2 }));
+    const command = operation === "merge" ? startIntegration : pull;
+    expect(command).toHaveBeenCalledOnce();
+    store.confirmChangeReview(true);
+    await vi.waitFor(() => expect(command).toHaveBeenCalledTimes(2));
+    if (operation === "merge") {
+      expect(startIntegration).toHaveBeenLastCalledWith({ repositoryId: "same", action: "merge", review, autoStash: true });
+    } else {
+      expect(pull).toHaveBeenLastCalledWith("same", guard);
+    }
+    expect(notifications.error).not.toHaveBeenCalled();
+  });
+
+  it("distinguishes a completed pull with a retained stash from an unsuccessful pull", async () => {
+    const { store, pull } = await dirtyCheckout();
+    const stashIssue = "Pull completed. GitGui stash aabbeeff11 could not be restored.";
+    pull.mockResolvedValueOnce({ stashIssue });
+    store.pullRepository();
+    store.confirmChangeReview(true);
+    await vi.waitFor(() => expect(notifications.warning).toHaveBeenCalledWith(
+      "Pulled changes. Check your stash", expect.objectContaining({ description: stashIssue }),
+    ));
+    expect(notifications.success).not.toHaveBeenCalled();
+    expect(notifications.error).not.toHaveBeenCalled();
+    expect(pull).toHaveBeenCalledOnce();
+  });
+
+  it("binds a protected pull to the original checkout and never replays a completed mutation", async () => {
+    const { store, pull, stashPush, services } = await dirtyCheckout();
+    pull.mockRejectedValueOnce({ message: "Refresh failed", details: { mutationSucceeded: true } });
+    store.pullRepository();
+    expect(store.changeReview?.operation).toBe("pull");
+    expect(pull).not.toHaveBeenCalled();
+    store.confirmChangeReview(true);
+    await vi.waitFor(() => expect(notifications.warning).toHaveBeenCalledOnce());
+    const options = notifications.warning.mock.calls[0][1];
+    expect(options.action.label).toBe("Retry refresh");
+    options.action.onClick();
+    expect(services.a.workspace.refreshRepository).toHaveBeenCalledExactlyOnceWith("same");
+    expect(pull).toHaveBeenCalledExactlyOnceWith("same", guard);
+    expect(stashPush).not.toHaveBeenCalled();
+  });
+
+  it.each(["branch", "head", "environment"] as const)("rejects a stale confirmation after a %s change", async (changed) => {
+    const { store, current, display, project, switchBranch, services } = await dirtyCheckout();
+    const otherSwitch = vi.fn();
+    Object.assign(services.b.client, { switchBranch: otherSwitch });
+    store.switchBranch("topic");
+    expect(store.changeReview).not.toBeNull();
+    if (changed === "environment") {
+      await display("b");
+      expect(store.changeReview).toBeNull();
+    } else {
+      if (changed === "branch") current.status.currentBranch = "other";
+      else current.status.headOid = "c".repeat(40);
+      project();
+    }
+    store.confirmChangeReview(true);
+    expect(switchBranch).not.toHaveBeenCalled();
+    expect(otherSwitch).not.toHaveBeenCalled();
+    expect(store.changeReview).toBeNull();
+  });
+
+  it.each(["merge", "rebase", "cherryPick", "revert"] as const)("sends the original %s review with a temporary stash", async (action) => {
+    const { store, client, stashPush } = await dirtyCheckout();
+    client.serverWelcome.capabilities.push("git.integration.start", "git.integration.commit_target", "git.integration.commit_actions");
+    const targetOid = "b".repeat(40);
+    const targetRef = action === "merge" ? "refs/heads/topic" : targetOid;
+    const review = { currentRef: "refs/heads/main", headOid: head, targetRef, targetOid };
+    const startIntegration = vi.fn(async () => ({ state: null, failure: null, stashIssue: "Saved changes remain in Stashes." }));
+    Object.assign(client, { reviewIntegration: vi.fn(async () => review), startIntegration });
+    await store.openIntegrationReview(targetRef, action);
+    expect(store.changeReview?.operation).toBe(action);
+    expect(startIntegration).not.toHaveBeenCalled();
+    store.confirmChangeReview(true);
+    await vi.waitFor(() => expect(notifications.warning).toHaveBeenCalledWith(
+      "Check your saved changes", expect.objectContaining({ description: "Saved changes remain in Stashes." }),
+    ));
+    expect(startIntegration).toHaveBeenCalledExactlyOnceWith({ repositoryId: "same", action, review, autoStash: true });
+    expect(notifications.success).not.toHaveBeenCalled();
+    expect(stashPush).not.toHaveBeenCalled();
+  });
+
+  it("sends stage-all and commit as one explicit mutation and preserves the draft on failure", async () => {
+    const f = await setup();
+    const { client } = f.services.a;
+    client.serverWelcome.capabilities.push("git.commit.stage_all");
+    const commit = vi.fn().mockRejectedValueOnce(new Error("Commit hook declined the message")).mockResolvedValueOnce(undefined);
+    Object.assign(client, { commit });
+    await f.display("a");
+    const normal = { summary: "Save progress", description: "Notes" };
+    f.store.changeCommitDraft({ ...f.store.activeCommitDraft, normal });
+    f.store.commitChanges({ ...normal, stageAll: true });
+    await vi.waitFor(() => expect(f.store.gitActionPending).toBe(false));
+    expect(commit).toHaveBeenCalledExactlyOnceWith({ repositoryId: "same", ...normal, stageAll: true });
+    expect(client.stage).not.toHaveBeenCalled();
+    expect(f.store.activeCommitDraft.normal).toEqual(normal);
+    f.store.commitChanges(normal);
+    await vi.waitFor(() => expect(f.store.gitActionPending).toBe(false));
+    expect(commit).toHaveBeenLastCalledWith({ repositoryId: "same", ...normal });
+    expect(f.store.activeCommitDraft.normal.summary).toBe("");
+  });
+});
+
+describe("checking out a remote branch", () => {
+  const remote = { name: "refs/remotes/origin/feature/ui", shortName: "origin/feature/ui", refType: "remoteBranch" as const, target: "a".repeat(40) };
+  const tracked = { name: "refs/heads/local-ui", shortName: "local-ui", refType: "localBranch" as const, target: "b".repeat(40), upstream: remote.name };
+
+  it.each([false, true])("reuses the tracking branch or its linked worktree (linked=%s)", async (linked) => {
+    const f = await setup();
+    const { client, workspaceState } = f.services.a;
+    client.serverWelcome.capabilities.push("git.branch.create", "git.branch.switch");
+    const createBranch = vi.fn(), switchBranch = vi.fn();
+    Object.assign(client, { createBranch, switchBranch });
+    const current = workspaceState.repositories.same.snapshot!;
+    current.refs.push(remote, tracked);
+    if (linked) current.worktrees.push({ path: "/linked", branch: tracked.shortName, current: false, isMain: false, headOid: tracked.target });
+    await f.display("a");
+    const open = vi.spyOn(f.store, "openWorktreeInNewTab").mockResolvedValue(undefined);
+    f.store.openRemoteBranchDialog(remote);
+    if (linked) {
+      expect(open).toHaveBeenCalledExactlyOnceWith("/linked");
+      expect(switchBranch).not.toHaveBeenCalled();
+    } else {
+      expect(switchBranch).toHaveBeenCalledExactlyOnceWith({ repositoryId: "same", name: "local-ui", merge: false });
+      expect(open).not.toHaveBeenCalled();
+    }
+    expect(createBranch).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(f.store.gitActionPending).toBe(false));
+  });
+
+  it("offers a free local name when the existing branch tracks another remote", async () => {
+    const f = await setup();
+    const { client, workspaceState } = f.services.a;
+    client.serverWelcome.capabilities.push("git.branch.create");
+    const createBranch = vi.fn();
+    Object.assign(client, { createBranch });
+    const refs = workspaceState.repositories.same.snapshot!.refs;
+    for (const shortName of ["feature/ui", "feature/ui-2"]) {
+      refs.push({ ...tracked, name: `refs/heads/${shortName}`, shortName, upstream: "refs/remotes/other/feature/ui" });
+    }
+    await f.display("a");
+    f.store.openRemoteBranchDialog(remote);
+    expect(createBranch).not.toHaveBeenCalled();
+    expect(f.store.gitNameDialogValue).toBe("feature/ui-3");
+    f.store.submitGitNameDialog();
+    expect(createBranch).toHaveBeenCalledExactlyOnceWith({
+      repositoryId: "same", name: "feature/ui-3", startPoint: remote.name, checkout: true,
+    });
+    await vi.waitFor(() => expect(f.store.gitActionPending).toBe(false));
+  });
+});
+
 describe("integration review RPC inputs", () => {
   it.each(["pull", "push"] as const)("sends the selected non-current branch to %s", async (action) => {
     const f = await setup();
     const branch = { name: "refs/heads/topic", shortName: "topic", refType: "localBranch" as const, target: "a".repeat(40) };
     f.services.a.workspaceState.repositories.same.snapshot!.refs.push(branch);
     f.services.a.client.serverWelcome.capabilities.push(`git.branch.${action}`);
-    const sync = vi.fn(async () => ({ repository: repository(), snapshot: snapshot() }));
+    const receipt = { repository: repository(), snapshot: snapshot() };
+    const sync = vi.fn(async () => receipt);
     Object.assign(f.services.a.client, { [`${action}Branch`]: sync });
     await f.display("a");
     if (action === "pull") f.store.pullSelectedBranch(branch);
     else f.store.pushSelectedBranch(branch);
-    await vi.waitFor(() => expect(sync).toHaveBeenCalledWith({ repositoryId: "same", branchRef: branch.name, expectedOid: branch.target }));
+    await vi.waitFor(() => expect(f.store.gitActionPending).toBe(false));
+    expect(sync).toHaveBeenCalledExactlyOnceWith({ repositoryId: "same", branchRef: branch.name, expectedOid: branch.target });
+    expect(f.services.a.workspace.applyMutationSnapshot).toHaveBeenCalledExactlyOnceWith("same", receipt.repository, receipt.snapshot);
+    expect(notifications.success).toHaveBeenCalledExactlyOnceWith(action === "pull" ? "Pulled topic" : "Pushed topic");
+    expect(notifications.warning).not.toHaveBeenCalled();
+  });
+
+  it.each(["wrong repository", "missing graph"] as const)("refreshes after a mutation with %s without replaying it", async (malformation) => {
+    const f = await setup();
+    const { client, workspace } = f.services.a;
+    const receipt = malformation === "wrong repository"
+      ? { repository: repository("other"), snapshot: snapshot() }
+      : { repository: repository(), snapshot: { ...snapshot(), graph: null } };
+    const switchBranch = vi.fn(async () => receipt);
+    Object.assign(client, { switchBranch });
+    await f.display("a");
+    f.store.switchBranch("topic");
+    await vi.waitFor(() => expect(f.store.gitActionPending).toBe(false));
+    expect(switchBranch).toHaveBeenCalledOnce();
+    expect(workspace.applyMutationSnapshot).not.toHaveBeenCalled();
+    expect(workspace.refreshRepository).toHaveBeenCalledExactlyOnceWith("same");
+    expect(f.services.b.workspace.refreshRepository).not.toHaveBeenCalled();
   });
 
   it("does not sync a stale branch selection", async () => {
@@ -167,20 +617,22 @@ describe("integration review RPC inputs", () => {
     const target = "b".repeat(40);
     const review = { currentRef: "refs/heads/main", headOid: "a".repeat(40), targetRef: target, targetOid: target };
     const reviewIntegration = vi.fn(async () => review);
-    const startIntegration = vi.fn(async (input: unknown) => { structuredClone(input); return { state: null, failure: null }; });
+    const startIntegration = vi.fn(async (_input: unknown) => ({ state: null, failure: null }));
     Object.assign(f.services.a.client, { reviewIntegration, startIntegration });
     await f.store.openIntegrationReview(target, action);
-    await vi.waitFor(() => expect(startIntegration).toHaveBeenCalledWith({ repositoryId: "same", review, action }));
     await vi.waitFor(() => expect(f.store.gitActionPending).toBe(false));
+    expect(startIntegration).toHaveBeenCalledExactlyOnceWith({ repositoryId: "same", review, action });
+    expect(structuredClone(startIntegration.mock.calls[0][0])).toEqual({ repositoryId: "same", review, action });
+    expect(notifications.success).toHaveBeenCalledWith("Git operation completed");
+    expect(notifications.error).not.toHaveBeenCalled();
   });
 
   it("requires confirmation before skipping a rebase and scopes the action to the checkout", async () => {
     const f = await setup();
     await f.display("a");
     f.services.a.client.serverWelcome.capabilities.push("git.integration.start");
-    const recoverIntegration = vi.fn(async (input: unknown) => { structuredClone(input); return { state: null, failure: null }; });
+    const recoverIntegration = vi.fn(async (_input: unknown) => ({ state: null, failure: null }));
     Object.assign(f.services.a.client, { recoverIntegration });
-    f.store.integrationError = "";
     f.store.integrationState = { kind: "rebase", unresolvedPaths: ["conflict.txt"] };
     f.store.requestIntegrationRecovery("continue");
     expect(recoverIntegration).not.toHaveBeenCalled();
@@ -188,8 +640,11 @@ describe("integration review RPC inputs", () => {
     expect(f.store.integrationRecoveryDialog?.action).toBe("skip");
     expect(recoverIntegration).not.toHaveBeenCalled();
     f.store.confirmIntegrationRecovery();
-    await vi.waitFor(() => expect(recoverIntegration).toHaveBeenCalledWith({ repositoryId: "same", kind: "rebase", action: "skip" }));
     await vi.waitFor(() => expect(f.store.gitActionPending).toBe(false));
+    expect(recoverIntegration).toHaveBeenCalledExactlyOnceWith({ repositoryId: "same", kind: "rebase", action: "skip" });
+    expect(structuredClone(recoverIntegration.mock.calls[0][0])).toEqual({ repositoryId: "same", kind: "rebase", action: "skip" });
+    expect(notifications.success).toHaveBeenCalledWith("Git operation completed");
+    expect(notifications.error).not.toHaveBeenCalled();
   });
 
   it("blocks incompatible actions during a merge while allowing files to be staged", async () => {
@@ -328,17 +783,89 @@ describe("workspace switch navigation lifetime", () => {
     expect(navigation.goto).not.toHaveBeenCalled();
   });
 
-  it("does not navigate away when closing an active tab outside repository routes", async () => {
-    const f = await setup();
-    await f.display("a"); await f.display("b");
-    navigation.goto.mockClear();
-    await f.store.closeApplicationTab(f.application.state.activeTabId!);
+  it.each(["a", "b"])("stays on Home when closing restored tab %s after starting on settings", async (tabId) => {
+    const f = await setup(false, "/settings/general");
+    expect(f.store.applicationTabs.tabs).toHaveLength(2);
     expect(navigation.goto).not.toHaveBeenCalled();
-    expect(f.application.state.tabs).toHaveLength(1);
+    f.store.currentRouteId = "/";
+    await f.store.closeApplicationTab(tabId);
+    expect(navigation.goto).not.toHaveBeenCalled();
+    expect(f.store.applicationTabs.tabs).toHaveLength(1);
   });
+
+  it("resumes a restored tab only on the initial Home publication", async () => {
+    const f = await setup(false, "/");
+    await f.store.closeApplicationTab("a");
+    expect(navigation.goto).toHaveBeenCalledExactlyOnceWith("/repo/a/same", { replaceState: true });
+  });
+
+  it("refreshes comparison file metadata by path and closes a vanished file", async () => {
+    const f = await setup();
+    const commit = { hash: "head", message: "commit", author: "A", timestamp: 0, parents: [] };
+    const file = { path: "file", status: "M", originalPath: null };
+    f.services.a.workspaceState.repositories.same.snapshot!.commits.push(commit);
+    await f.display("a");
+    f.store.compareCommitToWorkingTree(commit);
+    f.store.selectFile(file, "commitWorkingTree");
+    f.project();
+    f.store.reconcileComparisonFiles("other", []);
+    expect(f.store.selectedFile).toEqual(file);
+    const deleted = { ...file, status: "D", originalPath: "previous" };
+    f.store.reconcileComparisonFiles(commit.hash, [deleted]);
+    expect(f.store.selectedFile).toEqual(deleted);
+    expect(f.store.selectedFileSource).toBe("commitWorkingTree");
+    f.store.reconcileComparisonFiles(commit.hash, []);
+    expect(f.store.selectedFile).toBeNull();
+    expect(f.store.comparingCommitToWorkingTree).toBe(true);
+    f.store.selectCommit(commit);
+    f.store.selectFile(file);
+    f.store.reconcileComparisonFiles(commit.hash, []);
+    expect(f.store.selectedFile).toEqual(file);
+  });
+
+  it.each(["tab", "environment"])("preserves open checkouts through disconnect and clears state on %s removal", async (removed) => {
+    const f = await setup();
+    const commit = { hash: "head", message: "commit", author: "A", timestamp: 0, parents: [] };
+    const current = f.services.a.workspaceState.repositories.same.snapshot!;
+    current.commits.push(commit);
+    const tag = { name: "refs/tags/v1", shortName: "v1", refType: "tag" as const, target: commit.hash };
+    current.refs.push(tag);
+    const getRepositoryGraph = vi.fn(async () => ({ commits: [commit], graph: current.graph }));
+    Object.assign(f.services.a.client, { getRepositoryGraph });
+    await f.display("a");
+    const tabId = f.store.applicationTabs.activeTabId!;
+    f.store.compareCommitToWorkingTree(commit);
+    f.store.selectFile({ path: "file", originalPath: null, status: "M" }, "commitWorkingTree");
+    f.store.rememberGraphScrollTop("same", 123);
+    f.store.toggleGraphRefs([tag], false);
+    await vi.waitFor(() => expect(f.store.filteredGraphViews.size).toBe(1));
+    const registration = f.state.registry.entries[0];
+    registration.connection.phase = "offline";
+    f.project();
+    expect(f.store.selectedFile?.path).toBe("file");
+    expect(f.store.graphScrollTopFor("same")).toBe(123);
+    registration.connection.phase = "connected";
+    await f.display("b");
+    f.store.rememberGraphScrollTop("same", 456);
+    expect(f.store.comparingCommitToWorkingTree).toBe(false);
+    if (removed === "tab") await f.store.closeApplicationTab(tabId);
+    else {
+      f.state.registry.entries.shift();
+      f.project();
+      f.state.registry.entries.unshift(registration);
+    }
+    expect(f.store.filteredGraphViews.size).toBe(0);
+    expect(f.store.graphScrollTopFor("same")).toBe(456);
+    await f.display("a");
+    expect(f.store.selectedFile).toBeNull();
+    expect(f.store.comparingCommitToWorkingTree).toBe(false);
+    expect(f.store.graphScrollTopFor("same")).toBe(0);
+    expect(f.services.a.workspace.prefetchCommitFiles).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps comparison mode separate for identical commits on different environments", async () => {
     const f = await setup();
-    const commit = { hash: "same-hash", message: "commit", author: "A", timestamp: 0, parents: [] } as import("$lib/types/repository").CommitInfo;
+    const commit = { hash: "same-hash", message: "commit", author: "A", timestamp: 0, parents: [] } as import("@gitgui/contracts").CommitInfo;
     f.services.a.workspaceState.repositories.same.snapshot!.commits.push(commit);
     f.services.b.workspaceState.repositories.same.snapshot!.commits.push(commit);
     await f.display("a");
@@ -413,7 +940,7 @@ describe("workspace switch navigation lifetime", () => {
 
 describe("cold create route and operation environment", () => {
   it("warns when creation cannot be confirmed after leaving the form", async () => {
-    const f = await setup(); await f.store.prepareCreateRepository("b");
+    const f = await setup(); f.store.prepareCreateRepository("b");
     f.store.createRepositoryName = "demo";
     let fail!: (error: Error) => void;
     f.services.b.client.createRepository.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }));
@@ -432,7 +959,7 @@ describe("cold create route and operation environment", () => {
     expect(f.store.operationEnvironments.find((entry) => entry.id === "a")).toMatchObject({ canOpen: true, canCreate: true });
     await f.store.chooseRepositoryForEnvironment("b");
     expect(f.store.repositoryPathDialogOpen).toBe(false);
-    await f.store.prepareCreateRepository("b"); f.store.createRepositoryName = "demo";
+    f.store.prepareCreateRepository("b"); f.store.createRepositoryName = "demo";
     await f.store.submitCreateRepository();
     expect(f.store.createRepositoryError).toContain("repository:manage");
     expect(f.services.b.client.createRepository).not.toHaveBeenCalled();
@@ -456,7 +983,7 @@ describe("cold create route and operation environment", () => {
     await f.store.chooseRepositoryForEnvironment("b");
     expect(f.store.repositoryPathDialogOpen).toBe(true);
     f.store.repositoryPathValue = "/unregistered";
-    await f.store.prepareCreateRepository("b"); f.store.createRepositoryName = "demo";
+    f.store.prepareCreateRepository("b"); f.store.createRepositoryName = "demo";
     f.services.b.sessionScopes = ["repository:read"]; f.services.b.generation++; f.project();
     await f.store.submitRepositoryPath(); await f.store.submitCreateRepository();
     expect(f.store.repositoryPathError).toContain("repository:manage");
@@ -467,14 +994,14 @@ describe("cold create route and operation environment", () => {
 
   it("allows another environment to create while a previous host is still responding", async () => {
     const f = await setup();
-    await f.store.prepareCreateRepository("b");
+    f.store.prepareCreateRepository("b");
     f.store.createRepositoryName = "remote";
     const response = deferred<Awaited<ReturnType<typeof f.services.b.client.createRepository>>>();
     f.services.b.client.createRepository.mockReturnValueOnce(response.promise);
     const remote = f.store.submitCreateRepository();
     await vi.waitFor(() => expect(f.services.b.client.createRepository).toHaveBeenCalled());
     await f.store.showStartView();
-    await f.store.prepareCreateRepository("a");
+    f.store.prepareCreateRepository("a");
     f.store.createRepositoryName = "local";
     expect(f.store.createRepositoryPending).toBe(false);
     await f.store.submitCreateRepository();
@@ -485,7 +1012,7 @@ describe("cold create route and operation environment", () => {
   });
   it("does not take over navigation when creation completes after leaving the form", async () => {
     const f = await setup();
-    await f.store.prepareCreateRepository("b");
+    f.store.prepareCreateRepository("b");
     f.store.createRepositoryParentPath = "/srv/projects";
     f.store.createRepositoryName = "demo";
     const response = deferred<Awaited<ReturnType<typeof f.services.b.client.createRepository>>>();
@@ -523,7 +1050,7 @@ describe("cold create route and operation environment", () => {
 
   it("keeps explicitly prepared primary defaults and reports missing environments rather than silently submitting", async () => {
     const f = await setup(true);
-    await f.store.prepareCreateRepository("a");
+    f.store.prepareCreateRepository("a");
     expect(f.store.createRepositoryEnvironmentId).toBe("a");
     expect(f.store.createRepositoryParentPath).toBe("D:/projects");
     f.store.createRepositoryName = "demo";
@@ -594,6 +1121,98 @@ describe("scoped Git action ownership", () => {
     await vi.waitFor(() => expect(f.services.b.client.unstage).toHaveBeenCalledExactlyOnceWith("same"));
     await vi.waitFor(() => expect(f.store.gitActionPending).toBe(false));
     expect(f.store.queuedGitActions).toEqual([]);
+  });
+
+  it.each(["transport", "session_closed", "request_timeout", "environment_unavailable"])("requires fresh inspection when worktree removal loses its response (%s)", async (code) => {
+    const f = await setup();
+    await f.display("a");
+    const { client } = f.services.a;
+    client.removeWorktree.mockRejectedValueOnce(new GitGuiClientError("No receipt", { code }));
+    f.store.openRemoveWorktreeDialog({ path: "/linked", headOid: "head", branch: "topic", current: false, isMain: false }, true);
+    f.store.confirmRemoveWorktree();
+    await vi.waitFor(() => expect(notifications.warning).toHaveBeenCalledWith(
+      "Worktree removal completion is unknown", { description: expect.stringContaining("/linked") },
+    ));
+    expect(f.store.removeWorktreeDialog).toBeNull();
+    f.store.confirmRemoveWorktree();
+    expect(client.removeWorktree).toHaveBeenCalledOnce();
+  });
+
+  it.each(["offline", "read-only"])("dismisses idle write reviews after a transition to %s", async (mode) => {
+    const f = await setup();
+    const { client } = f.services.a;
+    client.serverWelcome.capabilities.push("git.tag.delete", "git.tag.apply_fetch");
+    const createBranch = vi.fn(), applyFetchedTags = vi.fn();
+    const conflict = { name: "v1", localObjectId: "a".repeat(40), remoteObjectId: "b".repeat(40) };
+    Object.assign(client, { createBranch, applyFetchedTags, fetch: vi.fn(async () => ({ tagConflicts: [conflict] })) });
+    await f.display("a");
+    f.store.fetchRepository();
+    await vi.waitFor(() => expect(f.store.tagFetchReview?.conflicts).toHaveLength(1));
+    f.store.openBranchDialog();
+    f.store.gitNameDialogValue = "new-branch";
+    f.store.openDeleteBranchDialog({ name: "refs/heads/topic", shortName: "topic", refType: "localBranch", target: "head" });
+    f.store.openDeleteTagDialog({ name: "refs/tags/v1", shortName: "v1", refType: "tag", target: "head", objectId: conflict.localObjectId });
+    f.store.openRemoveWorktreeDialog({ path: "/linked", headOid: "head", branch: "topic", current: false, isMain: false }, false);
+    expect(f.store.gitNameDialogKind).toBe("branch");
+    expect(f.store.deleteBranchDialog).not.toBeNull();
+    expect(f.store.deleteTagDialog).not.toBeNull();
+    expect(f.store.removeWorktreeDialog).not.toBeNull();
+    if (mode === "offline") f.state.registry.entries[0].connection.phase = "offline";
+    else f.services.a.sessionScopes = ["repository:read"];
+    f.project();
+    expect(f.store.gitActionPending).toBe(true);
+    expect(f.store.gitAction).toBeNull();
+    expect(f.store.gitNameDialogKind).toBeNull();
+    expect(f.store.deleteBranchDialog).toBeNull();
+    expect(f.store.deleteTagDialog).toBeNull();
+    expect(f.store.tagFetchReview).toBeNull();
+    expect(f.store.removeWorktreeDialog).toBeNull();
+    f.store.submitGitNameDialog();
+    f.store.confirmFetchedTags();
+    f.store.confirmRemoveWorktree();
+    expect(createBranch).not.toHaveBeenCalled();
+    expect(applyFetchedTags).not.toHaveBeenCalled();
+    expect(client.removeWorktree).not.toHaveBeenCalled();
+  });
+
+  it("identifies skipped fetched tags in the original repository after a tab switch", async () => {
+    const f = await setup();
+    const result = deferred<unknown>();
+    Object.assign(f.services.a.client, { fetch: vi.fn(() => result.promise) });
+    await f.display("a");
+    f.store.fetchRepository();
+    await f.display("b");
+    result.resolve({ tagConflicts: [{ name: "v1", localObjectId: "a".repeat(40), remoteObjectId: "b".repeat(40) }] });
+    await vi.waitFor(() => expect(notifications.warning).toHaveBeenCalledWith(
+      "Fetch kept 1 conflicting local tag", { description: expect.stringContaining("/same on Local") },
+    ));
+    expect(f.store.tagFetchReview).toBeNull();
+    expect(notifications.success).not.toHaveBeenCalled();
+  });
+
+  it("offers stash on a failed worktree removal without forcing deletion or changing the target", async () => {
+    const f = await setup();
+    const { client } = f.services.a;
+    client.serverWelcome.capabilities.push("git.stash_before");
+    await f.display("a");
+    const worktree = { path: "/linked", headOid: "head", branch: "topic", current: false, isMain: false };
+    const request = { repositoryId: "same", worktreePath: worktree.path, expectedHead: worktree.headOid,
+      expectedBranch: worktree.branch, deleteBranch: false, forceBranchDeletion: false };
+    client.removeWorktree.mockRejectedValueOnce(new Error("Worktree has local modifications"))
+      .mockResolvedValueOnce({ removedRepositoryIds: [], branchDeleted: false, warning: "Saved edits in Stashes" });
+    f.store.openRemoveWorktreeDialog(worktree, false);
+    f.store.confirmRemoveWorktree();
+    await vi.waitFor(() => expect(f.store.removeWorktreeDialog).toMatchObject({
+      worktree, stashBefore: false, error: "Worktree has local modifications",
+    }));
+    expect(client.removeWorktree).toHaveBeenCalledExactlyOnceWith(request);
+    f.store.removeWorktreeDialog!.stashBefore = true;
+    f.store.confirmRemoveWorktree();
+    await vi.waitFor(() => expect(notifications.warning).toHaveBeenCalledWith(
+      "Worktree removal needs attention", { description: "Saved edits in Stashes" },
+    ));
+    expect(client.removeWorktree).toHaveBeenLastCalledWith({ ...request, stashBefore: true });
+    expect(f.store.removeWorktreeDialog).toBeNull();
   });
 
   it("closes application-owned worktree tabs only in the displayed environment", async () => {

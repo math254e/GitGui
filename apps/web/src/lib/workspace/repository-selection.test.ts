@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { CommitInfo, RepositorySnapshot, StashInfo } from "$lib/types/repository";
+import type { CommitInfo, RepositorySnapshot, StashInfo } from "@gitgui/contracts";
 import { reconcileRepositorySelection } from "./repository-selection";
 import type { WorkspaceRepo } from "./types";
 
@@ -34,6 +34,16 @@ describe("repository selection reconciliation", () => {
     expect(reconcileRepositorySelection(selected, next)).toMatchObject({ selectedGraphItem: { type: "commit", commit: { message: "Updated" } }, selectedFile: file });
     next.commits = [{ ...commit, hash: "other" }];
     expect(reconcileRepositorySelection(selected, next)).toMatchObject({ selectedGraphItem: { type: "commit", commit: { hash: "other" } }, selectedFile: null });
+  });
+
+  it("does not redirect a vanished commit's diff to local edits at the same path", () => {
+    const selected = previous({ selectedGraphItem: { type: "commit", commit }, selectedFile: file, selectedFileSource: "workingTree" });
+    const next = snapshot();
+    next.commits = [];
+    next.status.changedFiles = [{ path: file.path, originalPath: null, indexStatus: ".", worktreeStatus: "M" }];
+    expect(reconcileRepositorySelection(selected, next)).toMatchObject({
+      selectedGraphItem: { type: "changes" }, selectedFile: null, selectedFileSource: null,
+    });
   });
 
   it("clears an open stash diff when its reviewed stash is replaced or reindexed", () => {

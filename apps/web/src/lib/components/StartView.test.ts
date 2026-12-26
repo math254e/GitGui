@@ -1,9 +1,10 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, tick, unmount } from "svelte";
+import Harness from "./Component.test-harness.svelte";
 import StartView from "./StartView.svelte";
 
-vi.mock("@lucide/svelte", () => ({ CloudDownload: () => {}, FolderOpen: () => {}, PlusSquare: () => {}, Search: () => {}, X: () => {} }));
+vi.mock("@lucide/svelte", () => ({ CloudDownload: () => {}, FolderOpen: () => {}, PlusSquare: () => {} }));
 
 let component: ReturnType<typeof mount> | undefined;
 afterEach(async () => { if (component) await unmount(component); component = undefined; document.body.replaceChildren(); });
@@ -11,9 +12,9 @@ afterEach(async () => { if (component) await unmount(component); component = und
 describe("repository home environment selection", () => {
   it("disables Open/Create/Remove for a limited session while retaining registered selection and a full host", async () => {
     const target = document.createElement("div"); document.body.append(target);
-    const open = vi.fn(), remove = vi.fn();
+    const open = vi.fn(), remove = vi.fn(), choose = vi.fn(), create = vi.fn();
     component = mount(StartView, { target, props: {
-      repositories: [], loading: false, error: "", onChooseRepository: vi.fn(), onCreateRepository: vi.fn(), onRemoveRepository: vi.fn(), onOpenRepository: vi.fn(),
+      loading: false, error: "", onChooseRepositoryForEnvironment: choose, onCreateRepositoryForEnvironment: create,
       groupedRepositories: [{ groupId: "repo", title: "Repo", locations: [{ target: { environmentId: "b", repositoryId: "same" }, environmentLabel: "Remote", path: "/repo", removeAvailability: { allowed: false, reason: "This session does not grant repository:manage permission." } }] }],
       onOpenScopedRepository: open, onRemoveScopedRepository: remove,
       environments: [{ id: "b", label: "Remote", primary: true, canOpen: false, canCreate: false, openReason: "This session does not grant repository:manage permission.", createReason: "This session does not grant repository:manage permission." },
@@ -27,13 +28,55 @@ describe("repository home environment selection", () => {
     const select = target.querySelector<HTMLSelectElement>("select")!;
     select.value = "a"; select.dispatchEvent(new Event("change", { bubbles: true })); await tick(); flushSync();
     expect(button("Open").disabled).toBe(false); expect(button("Create").disabled).toBe(false);
+    button("Open").click(); button("Create").click();
+    expect(choose).toHaveBeenCalledExactlyOnceWith("a");
+    expect(create).toHaveBeenCalledExactlyOnceWith("a");
   });
 
   it("treats absent authorization as unavailable", () => {
     const target = document.createElement("div"); document.body.append(target);
     component = mount(StartView, { target, props: { repositories: [], loading: false, error: "", onChooseRepository: vi.fn(), onCreateRepository: vi.fn(), onRemoveRepository: vi.fn(), onOpenRepository: vi.fn() } }); flushSync();
     expect(target.textContent).toContain("Session authorization is unavailable");
-    expect([...target.querySelectorAll("button")].filter((button) => ["Open", "Create"].includes(button.textContent?.trim() ?? "")).every((button) => button.disabled)).toBe(true);
+    for (const label of ["Open", "Create"]) {
+      const button = [...target.querySelectorAll("button")].find((item) => item.textContent?.trim() === label);
+      expect(button?.disabled).toBe(true);
+    }
+  });
+
+  it("keeps the flat fallback's missing checkout selectable and guards removal on live permissions and loading", () => {
+    const choose = vi.fn(), create = vi.fn(), open = vi.fn(), remove = vi.fn();
+    const harness = mount(Harness, { target: document.body, props: { component: StartView, initialProps: {
+      repositories: [{ repositoryId: "old", title: "Project", root: "/repo", missing: true }],
+      loading: false, error: "", canOpenRepository: true, canCreateRepository: true,
+      onChooseRepository: choose, onCreateRepository: create, onOpenRepository: open, onRemoveRepository: remove,
+      removeUnavailableReason: "Read-only host.",
+    } } });
+    component = harness;
+    flushSync();
+    const action = (label: string) => [...document.querySelectorAll("header button")].find((item) => item.textContent?.trim() === label) as HTMLButtonElement;
+    action("Open").click(); action("Create").click();
+    expect(choose).toHaveBeenCalledOnce();
+    expect(create).toHaveBeenCalledOnce();
+    const missing = document.querySelector<HTMLButtonElement>('[aria-label="Project, /repo, Missing"]')!;
+    expect(missing.title).toContain("Restore it");
+    missing.click();
+    expect(open).toHaveBeenCalledExactlyOnceWith("old");
+    const button = document.querySelector<HTMLButtonElement>('[aria-label^="Remove Project"]')!;
+    expect(button.getAttribute("aria-disabled")).toBe("true");
+    expect(button.title).toBe("Read-only host.");
+    button.click();
+    harness.update({ canRemoveRepository: true, loading: true });
+    flushSync();
+    expect(button.getAttribute("aria-label")).toContain("Please wait.");
+    expect(action("Opening").disabled).toBe(true);
+    expect(action("Create").disabled).toBe(true);
+    button.click();
+    expect(remove).not.toHaveBeenCalled();
+    harness.update({ loading: false });
+    flushSync();
+    expect(button.getAttribute("aria-disabled")).toBe("false");
+    button.click();
+    expect(remove).toHaveBeenCalledExactlyOnceWith("old");
   });
 
   it("shows independent initial catalog failures and loading with scoped retry while healthy repositories remain usable", () => {

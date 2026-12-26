@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { modalDialog } from "./modal-dialog";
 
 afterEach(() => document.body.replaceChildren());
@@ -42,16 +42,26 @@ describe("conditional modal focus", () => {
     expect(document.activeElement).toBe(input);
   });
 
-  it("does not move focus from another control or back to a removed opener", async () => {
-    const { opener, dialog, action } = openDialog();
+  it("leaves a newly focused control alone while the opener is still connected", async () => {
+    const { dialog, action } = openDialog();
     await Promise.resolve();
     dialog.remove();
     action.destroy();
     const next = document.createElement("button");
     document.body.append(next);
     next.focus();
-    opener.remove();
     await Promise.resolve();
     expect(document.activeElement).toBe(next);
+  });
+
+  it("does not attempt to focus a removed opener", async () => {
+    const { opener, dialog, action } = openDialog();
+    await Promise.resolve();
+    const focus = vi.spyOn(opener, "focus");
+    dialog.remove();
+    action.destroy();
+    opener.remove();
+    await Promise.resolve();
+    expect(focus).not.toHaveBeenCalled();
   });
 });

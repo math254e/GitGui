@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { RepositorySnapshot } from "../types/repository";
+import type { RepositorySnapshot } from "@gitgui/contracts";
 import { reconcileWorkingTreeFile } from "./file-selection";
 
 const file = { path: "file.txt", originalPath: null, status: ".M" };
@@ -32,5 +32,21 @@ describe("open working-tree diff after staging", () => {
     const next = snapshot("M", ".");
     next.status.changedFiles = [];
     expect(reconcileWorkingTreeFile(file, "workingTree", next)).toBeNull();
+  });
+});
+
+describe("working tree status sides", () => {
+  it.each(["AA", "DD", "UU", "AU", "UA", "DU", "UD"])("shows %s only on the unresolved worktree side", (status) => {
+    const next = snapshot(status[0], status[1]);
+    expect(reconcileWorkingTreeFile(file, "staged", next)).toBeNull();
+    expect(reconcileWorkingTreeFile(file, "workingTree", next)).toEqual({ ...file, status });
+  });
+
+  it("keeps both sides of a recreated staged deletion open", () => {
+    const next = snapshot("D", ".");
+    next.status.changedFiles.push(...snapshot("?", "?").status.changedFiles);
+    expect(reconcileWorkingTreeFile(file, "workingTree", next)?.status).toBe("??");
+    next.status.changedFiles.reverse();
+    expect(reconcileWorkingTreeFile(file, "staged", next)?.status).toBe("D.");
   });
 });

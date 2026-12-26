@@ -1,4 +1,4 @@
-import type { CommitGraph, CommitInfo, GraphCommit, GraphEdge } from "../types/repository";
+import type { CommitGraph, CommitInfo, GraphCommit, GraphEdge } from "@gitgui/contracts";
 
 type PositionedEdge = { edge: GraphEdge; from: GraphCommit; to: GraphCommit };
 

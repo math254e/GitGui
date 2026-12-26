@@ -13,6 +13,7 @@
  * - Prepare/provision require a scope that owns cancellation before IPC;
  *   explicit handoff transfers the claimed handle to the durable connection ID.
  * - Existing-directory provisioning can pin the previously saved environment ID.
+ * - The renderer exchanges Electron's bootstrap grant for the primary bearer.
  */
 import type { EnvironmentDescriptor, EnvironmentId, SshEnvironmentTarget } from "@gitgui/contracts/environment";
 import * as Context from "effect/Context";
@@ -48,8 +49,8 @@ export class ClientPresentation extends Context.Service<
 /**
  * The credential the primary environment accepts.
  *
- * The desktop shell owns the bootstrap credential and exchanges it for a
- * scoped bearer session, so the runtime only ever sees a bearer token.
+ * Electron supplies the bootstrap grant through the desktop bridge. The
+ * renderer's platform adapter exchanges it and exposes the scoped bearer here.
  */
 export class PrimaryEnvironmentAuth extends Context.Service<
   PrimaryEnvironmentAuth,

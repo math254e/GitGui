@@ -63,8 +63,8 @@ fn receipts_preserve_completed_steps_without_a_refresh_snapshot() {
 
 #[test]
 fn stash_methods_are_unique_members_of_the_accepted_registry() {
-    let unique: std::collections::HashSet<_> = WS_METHOD_NAMES.iter().collect();
-    assert_eq!(unique.len(), WS_METHOD_NAMES.len());
+    let unique: std::collections::HashSet<_> = STASH_FEATURE_METHOD_NAMES.iter().collect();
+    assert_eq!(unique.len(), STASH_FEATURE_METHOD_NAMES.len());
     assert_eq!(STASH_FEATURE_METHOD_NAMES.len(), 7);
     for method in STASH_FEATURE_METHOD_NAMES {
         assert!(WS_METHOD_NAMES.contains(method));

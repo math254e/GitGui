@@ -1,4 +1,7 @@
+//! Linux adaptation of T3 Code 70cd258d's SSH lifecycle. Rust serializes
+//! ownership and checks the live listener for the v1 IPv4 loopback forward.
 use super::*;
+use crate::auth::{read_existing_identity as identity, unix_millis};
 use crate::{ServerConfig, ServerState, local_control::WorkGate};
 use fs2::FileExt;
 use gitgui_protocol::{SshEnvironmentLocator, SshHostOwnership};
@@ -7,6 +10,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{BufReader, Read},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     os::unix::{
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         net::UnixStream,
@@ -15,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -30,10 +34,7 @@ const MAX_ACQUISITIONS: usize = 4096;
 const DRAIN_BUDGET: Duration = Duration::from_secs(10);
 
 fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+    unix_millis(SystemTime::now())
 }
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -103,14 +104,27 @@ impl Store {
                 if file.metadata()?.len() > MAX_RECORD_BYTES {
                     return Err(invalid("oversized host record"));
                 }
-                let record: Record = serde_json::from_reader(file.take(MAX_RECORD_BYTES))?;
+                let reader = BufReader::new(file.take(MAX_RECORD_BYTES));
+                let record: Record = serde_json::from_reader(reader).map_err(|error| {
+                    if error.is_eof() {
+                        invalid("truncated host record")
+                    } else {
+                        error.into()
+                    }
+                })?;
                 record.validate(&self.data_dir)?;
                 record
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Record::new(&self.data_dir),
             Err(e) => return Err(e),
         };
+        // A probe or idle tick can still expire another lease. Compare the
+        // entire record under the lock, independently of the caller's result.
+        let previous = record.clone();
         let result = f(&mut record)?;
+        if record == previous {
+            return Ok(result);
+        }
         let next = self.root.join(format!("next-{}", uuid::Uuid::new_v4()));
         let write = (|| {
             let mut file = OpenOptions::new()
@@ -129,6 +143,7 @@ impl Store {
         write?;
         Ok(result)
     }
+    // Both process admission and liveness probes take this lock under state.lock.
     fn process_lock(&self) -> io::Result<File> {
         let file = private_file(&self.root.join("process.lock"))?;
         file.try_lock_exclusive()?;
@@ -136,7 +151,10 @@ impl Store {
     }
     fn running(&self) -> io::Result<bool> {
         match self.process_lock() {
-            Ok(_) => Ok(false),
+            Ok(file) => {
+                FileExt::unlock(&file)?;
+                Ok(false)
+            }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(true),
             Err(e) => Err(e),
         }
@@ -152,7 +170,7 @@ enum LeaseState {
     Released,
     Expired,
 }
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Lease {
     instance: Option<String>,
@@ -168,7 +186,7 @@ enum Phase {
     Stopping,
     Stopped,
 }
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Instance {
     id: String,
@@ -180,7 +198,20 @@ struct Instance {
     // Diagnostic only. Socket challenge + held process lock are ownership proof.
     pid: Option<u32>,
 }
-#[derive(Deserialize, Serialize)]
+impl Instance {
+    fn starting(data_dir: &Path, ownership: SshHostOwnership) -> io::Result<Self> {
+        Ok(Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            environment_id: identity(data_dir)?,
+            port: None,
+            ownership,
+            phase: Phase::Starting,
+            startup_deadline: now() + START_MS,
+            pid: None,
+        })
+    }
+}
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
     version: u32,
@@ -227,6 +258,11 @@ impl Record {
             }
         }
     }
+    fn terminal_lease(&self, id: &str) -> bool {
+        self.leases
+            .get(id)
+            .is_some_and(|lease| !matches!(lease.state, LeaseState::Pending | LeaseState::Claimed))
+    }
     fn used(&self, instance: &str) -> bool {
         self.leases.values().any(|lease| {
             lease.instance.as_deref() == Some(instance)
@@ -241,31 +277,13 @@ impl Record {
     }
 }
 
-fn identity(data_dir: &Path) -> io::Result<Option<String>> {
-    let path = data_dir.join(crate::SERVER_ID_FILE);
-    match File::open(path) {
-        Ok(file) => {
-            if file.metadata()?.len() > 4096 {
-                return Err(invalid("invalid environment identity"));
-            }
-            let value: crate::PersistedServerIdentity = serde_json::from_reader(file.take(4096))?;
-            if value.schema_version != crate::PERSISTENCE_SCHEMA_VERSION
-                || !crate::is_valid_environment_id(&value.server_id)
-            {
-                return Err(invalid("invalid environment identity"));
-            }
-            Ok(Some(value.server_id))
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
 fn locate(request: &SshHostRequest) -> Result<Store, SshHostOutcome> {
-    let path = match &request.locator {
-        SshEnvironmentLocator::Default => {
-            crate::default_server_data_dir().ok_or(SshHostOutcome::InvalidRequest)?
-        }
+    let expected = request.expected_environment_id.as_deref();
+    let (path, pin) = match &request.locator {
+        SshEnvironmentLocator::Default => (
+            crate::default_server_data_dir().ok_or(SshHostOutcome::InvalidRequest)?,
+            None,
+        ),
         SshEnvironmentLocator::Directory {
             path,
             environment_id,
@@ -277,21 +295,7 @@ fn locate(request: &SshHostRequest) -> Result<Store, SshHostOutcome> {
             {
                 return Err(SshHostOutcome::InvalidRequest);
             }
-            if identity(&path)
-                .map_err(|_| SshHostOutcome::Ambiguous)?
-                .as_deref()
-                != Some(environment_id)
-            {
-                return Err(SshHostOutcome::IdentityMismatch);
-            }
-            if request
-                .expected_environment_id
-                .as_ref()
-                .is_some_and(|id| id != environment_id)
-            {
-                return Err(SshHostOutcome::IdentityMismatch);
-            }
-            path
+            (path, Some(environment_id.as_str()))
         }
         SshEnvironmentLocator::Legacy {
             state_key,
@@ -301,20 +305,13 @@ fn locate(request: &SshHostRequest) -> Result<Store, SshHostOutcome> {
                 .map(PathBuf::from)
                 .ok_or(SshHostOutcome::InvalidRequest)?;
             let default = crate::default_server_data_dir().ok_or(SshHostOutcome::InvalidRequest)?;
-            legacy_directory(
-                &home,
-                &default,
-                state_key,
-                environment_id,
-                request.expected_environment_id.as_deref(),
-            )?
+            let path = legacy_directory(&home, &default, state_key, environment_id, expected)?;
+            (path, Some(environment_id.as_str()))
         }
     };
     let existing = identity(&path).map_err(|_| SshHostOutcome::Ambiguous)?;
-    if request
-        .expected_environment_id
-        .as_ref()
-        .is_some_and(|expected| existing.as_ref() != Some(expected))
+    if pin.is_some_and(|id| existing.as_deref() != Some(id))
+        || expected.is_some_and(|id| existing.as_deref() != Some(id))
     {
         return Err(SshHostOutcome::IdentityMismatch);
     }
@@ -369,7 +366,7 @@ fn legacy_directory(
 }
 
 fn snapshot(request: &SshHostRequest, outcome: SshHostOutcome, record: &Record) -> SshHostResponse {
-    let mut reply = response(request, outcome);
+    let mut reply = response(&request.acquisition_id, outcome);
     reply.remote_data_directory = record.data_dir.to_str().map(str::to_string);
     if let Some(i) = &record.instance {
         reply.instance_id = Some(i.id.clone());
@@ -395,24 +392,12 @@ fn reserve(
             record.expire(now());
             record.room(&request.acquisition_id)?;
             if let Some(lease) = record.leases.get(&request.acquisition_id) {
-                if !matches!(lease.state, LeaseState::Pending | LeaseState::Claimed) {
-                    return Ok((
-                        snapshot(request, SshHostOutcome::Cancelled, record),
-                        false,
-                        String::new(),
-                    ));
-                }
-                if record.instance.as_ref().map(|i| &i.id) != lease.instance.as_ref() {
-                    return Ok((
-                        snapshot(request, SshHostOutcome::Cancelled, record),
-                        false,
-                        String::new(),
-                    ));
-                }
-                if record
-                    .instance
-                    .as_ref()
-                    .is_some_and(|i| matches!(i.phase, Phase::Stopped | Phase::Stopping))
+                if !matches!(lease.state, LeaseState::Pending | LeaseState::Claimed)
+                    || record.instance.as_ref().map(|i| &i.id) != lease.instance.as_ref()
+                    || record
+                        .instance
+                        .as_ref()
+                        .is_some_and(|i| matches!(i.phase, Phase::Stopped | Phase::Stopping))
                 {
                     return Ok((
                         snapshot(request, SshHostOutcome::Cancelled, record),
@@ -436,25 +421,16 @@ fn reserve(
             }
             let replace = match &record.instance {
                 None => true,
-                Some(i) if i.phase == Phase::Stopped => !store.running()?,
-                Some(i) if !store.running()? => {
-                    i.phase != Phase::Starting || i.startup_deadline <= now()
-                }
-                _ => false,
+                Some(i) if i.phase == Phase::Starting && i.startup_deadline > now() => false,
+                Some(_) => !store.running()?,
             };
             if replace {
                 // The reservation is committed BEFORE spawning (below). A child must
                 // re-check it under this same lock before doing any server startup.
-                let id = uuid::Uuid::new_v4().to_string();
-                record.instance = Some(Instance {
-                    id,
-                    environment_id: identity(&store.data_dir)?,
-                    port: None,
-                    ownership: SshHostOwnership::Managed,
-                    phase: Phase::Starting,
-                    startup_deadline: now() + START_MS,
-                    pid: None,
-                });
+                record.instance = Some(Instance::starting(
+                    &store.data_dir,
+                    SshHostOwnership::Managed,
+                )?);
             }
             let instance = record
                 .instance
@@ -509,12 +485,14 @@ fn reserve(
         })
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Child {
+    data_dir: PathBuf,
+    instance: String,
+}
+
 fn detach(store: &Store, instance: &str) -> io::Result<()> {
-    #[derive(Serialize)]
-    struct Child<'a> {
-        data_dir: &'a Path,
-        instance: &'a str,
-    }
     let mut command = Command::new(std::env::current_exe()?);
     command
         .arg("ssh-serve")
@@ -541,8 +519,8 @@ fn detach(store: &Store, instance: &str) -> io::Result<()> {
     serde_json::to_writer(
         &mut pipe,
         &Child {
-            data_dir: &store.data_dir,
-            instance,
+            data_dir: store.data_dir.clone(),
+            instance: instance.to_owned(),
         },
     )?;
     writeln!(pipe)?;
@@ -553,7 +531,7 @@ fn detach(store: &Store, instance: &str) -> io::Result<()> {
 pub(super) async fn command(operation: &str, request: &SshHostRequest) -> SshHostResponse {
     let store = match locate(request) {
         Ok(s) => s,
-        Err(outcome) => return response(request, outcome),
+        Err(outcome) => return response(&request.acquisition_id, outcome),
     };
     let result = match operation {
         "ensure" => {
@@ -573,7 +551,7 @@ pub(super) async fn command(operation: &str, request: &SshHostRequest) -> SshHos
         "pairing" => owner_pairing(&store, request).await,
         "cancel" | "release" => cancel(&store, request, operation == "release").await,
         "probe" => probe(&store, request).await,
-        _ => return response(request, SshHostOutcome::InvalidRequest),
+        _ => return response(&request.acquisition_id, SshHostOutcome::InvalidRequest),
     };
     result.unwrap_or_else(|error| {
         let outcome = match error.kind() {
@@ -582,7 +560,7 @@ pub(super) async fn command(operation: &str, request: &SshHostRequest) -> SshHos
             }
             _ => SshHostOutcome::Failed,
         };
-        let mut reply = response(request, outcome);
+        let mut reply = response(&request.acquisition_id, outcome);
         reply.message = Some("Host lifecycle state could not be safely resolved".into());
         reply
     })
@@ -590,7 +568,10 @@ pub(super) async fn command(operation: &str, request: &SshHostRequest) -> SshHos
 
 async fn owner_pairing(store: &Store, request: &SshHostRequest) -> io::Result<SshHostResponse> {
     if request.expected_environment_id.is_none() || request.instance_id.is_none() {
-        return Ok(response(request, SshHostOutcome::InvalidRequest));
+        return Ok(response(
+            &request.acquisition_id,
+            SshHostOutcome::InvalidRequest,
+        ));
     }
     let mut reply = probe(store, request).await?;
     if reply.outcome != SshHostOutcome::Ready {
@@ -624,13 +605,8 @@ async fn ensure(store: &Store, request: &SshHostRequest) -> io::Result<SshHostRe
     let deadline = tokio::time::Instant::now() + Duration::from_millis(START_MS);
     loop {
         let reply = probe(store, request).await?;
-        match reply.outcome {
-            SshHostOutcome::Ready => return Ok(reply),
-            SshHostOutcome::Cancelled
-            | SshHostOutcome::IdentityMismatch
-            | SshHostOutcome::CleanupPending
-            | SshHostOutcome::Ambiguous => return Ok(reply),
-            _ => {}
+        if reply.outcome != SshHostOutcome::NotRunning {
+            return Ok(reply);
         }
         if tokio::time::Instant::now() >= deadline {
             return cancel(store, request, false).await;
@@ -641,12 +617,18 @@ async fn ensure(store: &Store, request: &SshHostRequest) -> io::Result<SshHostRe
 
 fn claim(store: &Store, request: &SshHostRequest) -> io::Result<SshHostResponse> {
     if request.instance_id.is_none() || request.expected_environment_id.is_none() {
-        return Ok(response(request, SshHostOutcome::InvalidRequest));
+        return Ok(response(
+            &request.acquisition_id,
+            SshHostOutcome::InvalidRequest,
+        ));
     }
     store.transaction(|record| {
         record.expire(now());
         let Some(instance) = &record.instance else {
-            return Ok(response(request, SshHostOutcome::NotRunning));
+            return Ok(response(
+                &request.acquisition_id,
+                SshHostOutcome::NotRunning,
+            ));
         };
         if request.instance_id.as_ref() != Some(&instance.id) {
             return Ok(snapshot(request, SshHostOutcome::Cancelled, record));
@@ -665,6 +647,9 @@ fn claim(store: &Store, request: &SshHostRequest) -> io::Result<SshHostResponse>
         if instance.phase != Phase::Ready || !store.running()? {
             return Ok(snapshot(request, SshHostOutcome::CleanupPending, record));
         }
+        if instance.port.is_none() {
+            return Ok(snapshot(request, SshHostOutcome::Unsupported, record));
+        }
         lease.state = LeaseState::Claimed;
         Ok(snapshot(request, SshHostOutcome::Claimed, record))
     })
@@ -676,7 +661,10 @@ async fn cancel(
     release: bool,
 ) -> io::Result<SshHostResponse> {
     if release && request.instance_id.is_none() {
-        return Ok(response(request, SshHostOutcome::InvalidRequest));
+        return Ok(response(
+            &request.acquisition_id,
+            SshHostOutcome::InvalidRequest,
+        ));
     }
     let reply = store.transaction(|record| {
         record.expire(now());
@@ -756,24 +744,22 @@ async fn cancel(
     // lock must be released before reporting stopped.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while tokio::time::Instant::now() < deadline {
-        if !store.running()? {
-            let stopped = store.transaction(|record| {
-                if let Some(current) = record.instance.as_mut().filter(|i| i.id == instance) {
-                    if store.running()? {
-                        return Ok(false);
-                    }
-                    // A child can exit before constructing HostGuard. Commit
-                    // the observed exit here, without changing a newer instance.
-                    current.phase = Phase::Stopped;
-                }
-                Ok(true)
-            })?;
-            if stopped {
-                return Ok(SshHostResponse {
-                    outcome: SshHostOutcome::Stopped,
-                    ..reply
-                });
+        let stopped = store.transaction(|record| {
+            if store.running()? {
+                return Ok(false);
             }
+            if let Some(current) = record.instance.as_mut().filter(|i| i.id == instance) {
+                // A child can exit before constructing HostGuard. Commit
+                // the observed exit here, without changing a newer instance.
+                current.phase = Phase::Stopped;
+            }
+            Ok(true)
+        })?;
+        if stopped {
+            return Ok(SshHostResponse {
+                outcome: SshHostOutcome::Stopped,
+                ..reply
+            });
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -783,11 +769,7 @@ async fn cancel(
 async fn probe(store: &Store, request: &SshHostRequest) -> io::Result<SshHostResponse> {
     let reply = store.transaction(|record| {
         record.expire(now());
-        if record
-            .leases
-            .get(&request.acquisition_id)
-            .is_some_and(|l| !matches!(l.state, LeaseState::Pending | LeaseState::Claimed))
-        {
+        if record.terminal_lease(&request.acquisition_id) {
             return Ok(snapshot(request, SshHostOutcome::Cancelled, record));
         }
         let outcome = match &record.instance {
@@ -802,7 +784,6 @@ async fn probe(store: &Store, request: &SshHostRequest) -> io::Result<SshHostRes
                 SshHostOutcome::IdentityMismatch
             }
             Some(i) if i.phase == Phase::Ready && store.running()? => SshHostOutcome::Ready,
-            Some(i) if i.phase == Phase::Starting => SshHostOutcome::NotRunning,
             Some(i) if i.phase == Phase::CleanupPending || i.phase == Phase::Stopping => {
                 SshHostOutcome::CleanupPending
             }
@@ -816,8 +797,10 @@ async fn probe(store: &Store, request: &SshHostRequest) -> io::Result<SshHostRes
         };
         match control(id, ControlOp::Probe).await {
             Ok(control)
-                if control.outcome == SshHostOutcome::Ready
-                    && control.instance_id.as_ref() == reply.instance_id.as_ref()
+                if matches!(
+                    control.outcome,
+                    SshHostOutcome::Ready | SshHostOutcome::Unsupported
+                ) && control.instance_id.as_ref() == reply.instance_id.as_ref()
                     && control.environment_id == reply.environment_id
                     && control.port == reply.port
                     && control.ownership == reply.ownership =>
@@ -825,9 +808,7 @@ async fn probe(store: &Store, request: &SshHostRequest) -> io::Result<SshHostRes
                 // Linearize success after the socket roundtrip, against cancel.
                 return store.transaction(|record| {
                     record.expire(now());
-                    if record.leases.get(&request.acquisition_id).is_some_and(|l| {
-                        !matches!(l.state, LeaseState::Pending | LeaseState::Claimed)
-                    }) {
+                    if record.terminal_lease(&request.acquisition_id) {
                         return Ok(snapshot(request, SshHostOutcome::Cancelled, record));
                     }
                     if record.instance.as_ref().is_none_or(|i| {
@@ -839,7 +820,7 @@ async fn probe(store: &Store, request: &SshHostRequest) -> io::Result<SshHostRes
                     }) {
                         return Ok(snapshot(request, SshHostOutcome::CleanupPending, record));
                     }
-                    Ok(snapshot(request, SshHostOutcome::Ready, record))
+                    Ok(snapshot(request, control.outcome, record))
                 });
             }
             _ => {
@@ -900,6 +881,20 @@ async fn control(instance: &str, operation: ControlOp) -> io::Result<SshHostResp
     .map_err(|_| invalid("owner request worker failed"))?
 }
 
+// The v1 tunnel always connects to 127.0.0.1. A foreground server may
+// legitimately listen elsewhere, but cannot offer that port for forwarding.
+fn forward_port(state: &ServerState) -> io::Result<Option<u16>> {
+    let address: SocketAddr = state
+        .info
+        .bind_address
+        .parse()
+        .map_err(|_| invalid("invalid bound address"))?;
+    Ok(match address.ip().to_canonical() {
+        IpAddr::V4(Ipv4Addr::LOCALHOST | Ipv4Addr::UNSPECIFIED) => Some(address.port()),
+        _ => None,
+    })
+}
+
 pub(crate) struct HostGuard {
     store: Store,
     instance: String,
@@ -909,17 +904,16 @@ pub(crate) struct HostGuard {
     socket: PathBuf,
 }
 impl HostGuard {
-    fn validate_live(&self, state: &ServerState, record: &Record) -> io::Result<()> {
+    fn validate_live(
+        &self,
+        state: &ServerState,
+        record: &Record,
+    ) -> io::Result<(Option<u16>, SshHostOwnership)> {
         let instance = record
             .instance
             .as_ref()
             .ok_or_else(|| invalid("missing live instance"))?;
-        let port = state
-            .info
-            .bind_address
-            .parse::<std::net::SocketAddr>()
-            .map_err(|_| invalid("invalid live port"))?
-            .port();
+        let port = forward_port(state)?;
         let ownership = if self.managed {
             SshHostOwnership::Managed
         } else {
@@ -927,12 +921,12 @@ impl HostGuard {
         };
         if instance.id != self.instance
             || instance.environment_id.as_deref() != Some(state.info.environment_id.as_str())
-            || instance.port != Some(port)
+            || instance.port != port
             || instance.ownership != ownership
         {
             return Err(invalid("journal disagrees with live process"));
         }
-        Ok(())
+        Ok((port, ownership))
     }
     pub(crate) fn begin(
         config: &ServerConfig,
@@ -942,8 +936,10 @@ impl HostGuard {
             return Ok(None);
         };
         let store = Store::open(path)?;
-        let process_lock = store.process_lock()?;
-        let instance = store.transaction(|record| {
+        let (instance, process_lock) = store.transaction(|record| {
+            // A probe may briefly own process.lock. Serialize with it, but
+            // still fail immediately if another server holds the lock.
+            let process_lock = store.process_lock()?;
             record.expire(now());
             if let Some(id) = managed_instance {
                 let instance = record
@@ -965,19 +961,14 @@ impl HostGuard {
                 {
                     return Err(invalid("another launch is reserved"));
                 }
-                record.instance = Some(Instance {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    environment_id: identity(&store.data_dir)?,
-                    port: None,
-                    ownership: SshHostOwnership::External,
-                    phase: Phase::Starting,
-                    startup_deadline: now() + START_MS,
-                    pid: None,
-                });
+                record.instance = Some(Instance::starting(
+                    &store.data_dir,
+                    SshHostOwnership::External,
+                )?);
             }
             let instance = record.instance.as_mut().unwrap();
             instance.pid = Some(std::process::id());
-            Ok(instance.id.clone())
+            Ok((instance.id.clone(), process_lock))
         })?;
         let socket = socket_path(&instance)?;
         // Never unlink a socket on failed bind. An existing endpoint is not ours.
@@ -1006,15 +997,9 @@ impl HostGuard {
             {
                 return Err(invalid("instance cancelled during startup"));
             }
-            let port = state
-                .info
-                .bind_address
-                .parse::<std::net::SocketAddr>()
-                .map_err(|_| invalid("invalid bound port"))?
-                .port();
             let instance = record.instance.as_mut().unwrap();
             instance.environment_id = Some(state.info.environment_id.clone());
-            instance.port = Some(port);
+            instance.port = forward_port(state)?;
             instance.phase = Phase::Ready;
             for lease in record.leases.values_mut() {
                 if lease.instance.as_deref() == Some(&self.instance)
@@ -1032,22 +1017,18 @@ impl HostGuard {
         if !self.managed {
             return Ok(false);
         }
-        let stop = self.store.transaction(|record| {
-            self.validate_live(state, record)?;
-            record.expire(now());
-            let Some(i) = &record.instance else {
-                return Err(invalid("missing instance"));
-            };
-            if i.id != self.instance
-                || i.ownership == SshHostOwnership::External
-                || record.used(&self.instance)
-            {
-                return Ok(false);
-            }
-            record.instance.as_mut().unwrap().phase = Phase::CleanupPending;
-            Ok(true)
-        })?;
-        if !stop {
+        let advance_if_unused = |phase| {
+            self.store.transaction(|record| {
+                self.validate_live(state, record)?;
+                record.expire(now());
+                if record.used(&self.instance) {
+                    return Ok(false);
+                }
+                record.instance.as_mut().unwrap().phase = phase;
+                Ok(true)
+            })
+        };
+        if !advance_if_unused(Phase::CleanupPending)? {
             return Ok(false);
         }
         if !cooperative_drain(&state.work, &state.sockets, DRAIN_BUDGET).await {
@@ -1055,35 +1036,12 @@ impl HostGuard {
         }
         // Claim/ensure cannot race a successful drain: cleanup-pending blocks
         // acquisition, and this last transaction checks every surviving handle.
-        let stopped = self.store.transaction(|record| {
-            self.validate_live(state, record)?;
-            record.expire(now());
-            if record.used(&self.instance) {
-                return Ok(false);
-            }
-            let i = record
-                .instance
-                .as_mut()
-                .ok_or_else(|| invalid("missing instance"))?;
-            if i.id != self.instance || i.ownership != SshHostOwnership::Managed {
-                return Ok(false);
-            }
-            i.phase = Phase::Stopping;
-            Ok(true)
-        });
-        let stopped = match stopped {
-            Ok(stopped) => stopped,
-            Err(error) => {
-                state.work.resume();
-                state.sockets.resume();
-                return Err(error);
-            }
-        };
-        if !stopped {
+        let stopped = advance_if_unused(Phase::Stopping);
+        if !matches!(stopped, Ok(true)) {
             state.work.resume();
             state.sockets.resume();
         }
-        Ok(stopped)
+        stopped
     }
     pub(crate) async fn run(&self, state: &ServerState) {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
@@ -1108,16 +1066,21 @@ impl HostGuard {
                     let Ok(input) = serde_json::from_slice::<Control>(&bytes) else { continue; };
                     if input.version != 1 || input.instance != self.instance { continue; }
                     let stop = matches!(input.operation, ControlOp::Reconcile) && self.reconcile(state).await.unwrap_or(false);
-                    let request = SshHostRequest { version: 1, acquisition_id: String::new(), locator: SshEnvironmentLocator::Default, expected_environment_id: None, instance_id: None };
                     if let Ok(reply) = self.store.transaction(|record| {
-                        self.validate_live(state, record)?;
-                        let mut reply = snapshot(&request, if stop { SshHostOutcome::CleanupPending } else if matches!(input.operation, ControlOp::Probe) { SshHostOutcome::Ready } else { SshHostOutcome::Retained }, record);
+                        let (port, ownership) = self.validate_live(state, record)?;
+                        let outcome = match input.operation {
+                            ControlOp::Probe if port.is_none() => SshHostOutcome::Unsupported,
+                            ControlOp::Probe => SshHostOutcome::Ready,
+                            ControlOp::Reconcile if stop => SshHostOutcome::CleanupPending,
+                            ControlOp::Reconcile => SshHostOutcome::Retained,
+                        };
                         // Proof is from this live guard and listener, never an
                         // echo of the journal that the caller is validating.
+                        let mut reply = response("", outcome);
                         reply.instance_id = Some(self.instance.clone());
                         reply.environment_id = Some(state.info.environment_id.clone());
-                        reply.port = Some(state.info.bind_address.parse::<std::net::SocketAddr>().map_err(|_| invalid("invalid live port"))?.port());
-                        reply.ownership = Some(if self.managed { SshHostOwnership::Managed } else { SshHostOwnership::External });
+                        reply.port = port;
+                        reply.ownership = Some(ownership);
                         reply.remote_data_directory = Some(self.store.data_dir.to_string_lossy().into_owned());
                         Ok(reply)
                     }) {
@@ -1167,12 +1130,6 @@ async fn cooperative_drain(
 }
 
 pub(super) async fn serve_child() -> Result<(), crate::ServerError> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Child {
-        data_dir: PathBuf,
-        instance: String,
-    }
     let line = crate::local_control::read_line(&mut io::stdin().lock(), SSH_HOST_MAX_FRAME_BYTES)?
         .ok_or_else(|| invalid("missing child input"))?;
     let input: Child = serde_json::from_slice(&line).map_err(|_| invalid("invalid child input"))?;
@@ -1215,18 +1172,86 @@ mod tests {
             vec![],
         )
     }
-    fn managed(store: &Store, request: &SshHostRequest) -> (HostGuard, ServerState) {
-        let reserved = reserve(store, request, |_| Ok(())).unwrap();
-        let config = ServerConfig {
+    fn config(store: &Store) -> ServerConfig {
+        ServerConfig {
             data_dir: Some(store.data_dir.clone()),
             ..ServerConfig::default()
-        };
-        let guard = HostGuard::begin(&config, reserved.instance_id.as_deref())
+        }
+    }
+    fn managed(store: &Store, request: &SshHostRequest) -> (HostGuard, ServerState) {
+        let reserved = reserve(store, request, |_| Ok(())).unwrap();
+        start_reserved(store, reserved.instance_id.as_deref().unwrap())
+    }
+    fn start_reserved(store: &Store, instance: &str) -> (HostGuard, ServerState) {
+        let guard = HostGuard::begin(&config(store), Some(instance))
             .unwrap()
             .unwrap();
         let state = state(&uuid::Uuid::new_v4().to_string());
         guard.ready(&state).unwrap();
         (guard, state)
+    }
+
+    #[tokio::test]
+    async fn starting_child_waits_for_a_liveness_probe_to_release_the_state_lock() {
+        let (_dir, store) = store();
+        let launch = reserve(&store, &request(), |_| Ok(())).unwrap();
+        let config = config(&store);
+        // Hold the exact pair of locks a probe owns while checking liveness.
+        let lock = private_file(&store.root.join("state.lock")).unwrap();
+        lock.lock_exclusive().unwrap();
+        let probing = store.process_lock().unwrap();
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let mut child = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            HostGuard::begin(&config, launch.instance_id.as_deref())
+        });
+        waiting.await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut child)
+            .await
+            .is_err());
+        drop(probing);
+        drop(lock);
+        let guard = child.await.unwrap().unwrap().unwrap();
+        assert!(guard.managed);
+    }
+
+    #[tokio::test]
+    async fn idle_reconciliation_skips_writes_but_commits_expiry_beside_a_claim() {
+        let (_dir, store) = store();
+        let mut claimed = request();
+        let (guard, state) = managed(&store, &claimed);
+        claimed.instance_id = Some(guard.instance.clone());
+        claimed.expected_environment_id = Some(state.info.environment_id.clone());
+        assert_eq!(
+            claim(&store, &claimed).unwrap().outcome,
+            SshHostOutcome::Claimed
+        );
+
+        let journal = store.root.join("state.json");
+        // Keep the old inode open so it cannot be recycled after a rename.
+        let original = File::open(&journal).unwrap();
+        assert!(!guard.reconcile(&state).await.unwrap());
+        assert_eq!(
+            fs::metadata(&journal).unwrap().ino(),
+            original.metadata().unwrap().ino()
+        );
+
+        let pending = request();
+        reserve(&store, &pending, |_| panic!()).unwrap();
+        store
+            .transaction(|record| {
+                record
+                    .leases
+                    .get_mut(&pending.acquisition_id)
+                    .unwrap()
+                    .deadline = 0;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!guard.reconcile(&state).await.unwrap());
+        let persisted: Record = serde_json::from_slice(&fs::read(journal).unwrap()).unwrap();
+        assert!(persisted.leases[&pending.acquisition_id].state == LeaseState::Expired);
+        assert!(persisted.leases[&claimed.acquisition_id].state == LeaseState::Claimed);
     }
 
     #[tokio::test]
@@ -1245,12 +1270,8 @@ mod tests {
         let other = self::request();
         let launch = reserve(&store, &other, |_| Ok(())).unwrap();
         cancel(&store, &other, false).await.unwrap();
-        let config = ServerConfig {
-            data_dir: Some(store.data_dir.clone()),
-            ..ServerConfig::default()
-        };
         assert!(
-            HostGuard::begin(&config, launch.instance_id.as_deref()).is_err(),
+            HostGuard::begin(&config(&store), launch.instance_id.as_deref()).is_err(),
             "a late child cannot resurrect the cancelled reservation"
         );
     }
@@ -1340,15 +1361,7 @@ mod tests {
             cancel(&store, &first, false).await.unwrap().outcome,
             SshHostOutcome::Retained
         );
-        let config = ServerConfig {
-            data_dir: Some(store.data_dir.clone()),
-            ..ServerConfig::default()
-        };
-        let guard = HostGuard::begin(&config, a.instance_id.as_deref())
-            .unwrap()
-            .unwrap();
-        let state = state(&uuid::Uuid::new_v4().to_string());
-        guard.ready(&state).unwrap();
+        let (guard, state) = start_reserved(&store, a.instance_id.as_deref().unwrap());
         let mut claimed = second.clone();
         claimed.instance_id = a.instance_id;
         claimed.expected_environment_id = Some(state.info.environment_id.clone());
@@ -1380,13 +1393,14 @@ mod tests {
             reserve(&store, &waiter, |_| panic!()).unwrap();
             let cancelled = cancel(&store, &request, false).await.unwrap();
             let claimed = claiming.await.unwrap();
+            assert_eq!(cancelled.outcome, SshHostOutcome::Retained);
             store
                 .transaction(|record| {
                     let lease = record.leases.get(&request.acquisition_id).unwrap();
                     if claimed.outcome == SshHostOutcome::Claimed {
-                        assert_eq!(cancelled.outcome, SshHostOutcome::Retained);
                         assert!(lease.state == LeaseState::Claimed);
                     } else {
+                        assert_eq!(claimed.outcome, SshHostOutcome::Cancelled);
                         assert!(lease.state == LeaseState::Cancelled);
                     }
                     Ok(())
@@ -1402,17 +1416,12 @@ mod tests {
         let (guard, state) = managed(&store, &request);
         store
             .transaction(|r| {
-                let deadline = r.leases.get(&request.acquisition_id).unwrap().deadline;
+                let lease = r.leases.get_mut(&request.acquisition_id).unwrap();
                 assert!(
-                    deadline >= now() + 299_000,
+                    lease.deadline >= now() + 299_000,
                     "ready budget accommodates the 3-minute pairing prompt"
                 );
-                Ok(())
-            })
-            .unwrap();
-        store
-            .transaction(|r| {
-                r.leases.get_mut(&request.acquisition_id).unwrap().deadline = 0;
+                lease.deadline = 0;
                 Ok(())
             })
             .unwrap();
@@ -1443,6 +1452,50 @@ mod tests {
         assert!(guard.reconcile(&state).await.unwrap());
         assert!(state.work.enter().is_none());
         assert!(state.sockets.enter().is_none());
+    }
+
+    #[tokio::test]
+    async fn post_drain_changes_resume_both_admission_gates() {
+        for change_owner in [false, true] {
+            let (_dir, store) = store();
+            let request = request();
+            let (guard, state) = managed(&store, &request);
+            store
+                .transaction(|record| {
+                    record
+                        .leases
+                        .get_mut(&request.acquisition_id)
+                        .unwrap()
+                        .deadline = 0;
+                    Ok(())
+                })
+                .unwrap();
+            let work = state.work.enter().unwrap();
+            let mut drain = std::pin::pin!(guard.reconcile(&state));
+            assert!(futures_util::poll!(&mut drain).is_pending());
+            assert!(state.work.enter().is_none() && state.sockets.enter().is_none());
+            store
+                .transaction(|record| {
+                    if change_owner {
+                        record.instance.as_mut().unwrap().ownership = SshHostOwnership::External;
+                    } else {
+                        record
+                            .leases
+                            .get_mut(&request.acquisition_id)
+                            .unwrap()
+                            .state = LeaseState::Claimed;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            drop(work);
+            if change_owner {
+                assert_eq!(drain.await.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            } else {
+                assert!(!drain.await.unwrap());
+            }
+            assert!(state.work.enter().is_some() && state.sockets.enter().is_some());
+        }
     }
 
     #[tokio::test]
@@ -1481,11 +1534,7 @@ mod tests {
     #[tokio::test]
     async fn shutdown_unlocks_even_when_a_duplicate_file_description_is_open() {
         let (_dir, store) = store();
-        let config = ServerConfig {
-            data_dir: Some(store.data_dir.clone()),
-            ..ServerConfig::default()
-        };
-        let guard = HostGuard::begin(&config, None).unwrap().unwrap();
+        let guard = HostGuard::begin(&config(&store), None).unwrap().unwrap();
         let inherited = guard._process_lock.try_clone().unwrap();
         assert!(store.running().unwrap());
         drop(guard);
@@ -1496,10 +1545,7 @@ mod tests {
     #[tokio::test]
     async fn external_record_is_attach_only_and_missing_legacy_evidence_blocks() {
         let (_dir, store) = store();
-        let config = ServerConfig {
-            data_dir: Some(store.data_dir.clone()),
-            ..ServerConfig::default()
-        };
+        let config = config(&store);
         let guard = HostGuard::begin(&config, None).unwrap().unwrap();
         let state = state("gitgui-123456-1788413802919117400");
         guard.ready(&state).unwrap();
@@ -1544,6 +1590,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn external_listener_outside_the_forward_target_is_unsupported() {
+        for address in ["[::1]:12345", "127.0.0.2:12345"] {
+            let (_dir, store) = store();
+            let config = config(&store);
+            let guard = HostGuard::begin(&config, None).unwrap().unwrap();
+            let state = ServerState::new(&config, address.parse().unwrap(), vec![]);
+            guard.ready(&state).unwrap();
+            let mut request = request();
+            let attach = async {
+                let probed = probe(&store, &request).await.unwrap();
+                assert_eq!(probed.outcome, SshHostOutcome::Unsupported);
+                assert!(probed.port.is_none());
+                let result = ensure(&store, &request).await.unwrap();
+                assert_eq!(result.outcome, SshHostOutcome::Unsupported);
+                assert!(result.port.is_none());
+                request.instance_id = result.instance_id;
+                request.expected_environment_id = result.environment_id;
+                assert_eq!(
+                    claim(&store, &request).unwrap().outcome,
+                    SshHostOutcome::Unsupported
+                );
+                assert_eq!(
+                    cancel(&store, &request, false).await.unwrap().outcome,
+                    SshHostOutcome::Retained
+                );
+            };
+            tokio::select! {
+                _ = guard.run(&state) => panic!("foreground server must remain available"),
+                result = tokio::time::timeout(Duration::from_secs(3), attach) => result.unwrap(),
+            }
+            assert!(store.running().unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_rechecks_cancellation_after_the_owner_round_trip() {
+        let (_dir, store) = store();
+        let first = request();
+        let (guard, state) = managed(&store, &first);
+        reserve(&store, &request(), |_| panic!()).unwrap();
+        let mut probing = std::pin::pin!(probe(&store, &first));
+        // Defer servicing the socket until after the first transaction.
+        assert!(futures_util::poll!(&mut probing).is_pending());
+        assert_eq!(
+            cancel(&store, &first, false).await.unwrap().outcome,
+            SshHostOutcome::Retained
+        );
+        tokio::select! {
+            _ = guard.run(&state) => panic!("another desktop still holds a lease"),
+            result = &mut probing => assert_eq!(result.unwrap().outcome, SshHostOutcome::Cancelled),
+        }
+        assert_eq!(
+            probe(&store, &first).await.unwrap().outcome,
+            SshHostOutcome::Cancelled
+        );
+    }
+
+    #[tokio::test]
     async fn private_socket_rejects_wrong_instance_and_proves_exact_live_instance() {
         let (_dir, store) = store();
         let request = request();
@@ -1559,6 +1663,8 @@ mod tests {
             guard.run(&state).await;
         });
         let proof = control(&instance, ControlOp::Probe).await.unwrap();
+        assert!(proof.acquisition_id.is_empty());
+        assert!(proof.expires_at_unix_ms.is_none());
         assert_eq!(proof.instance_id.as_deref(), Some(instance.as_str()));
         assert!(
             control(&uuid::Uuid::new_v4().to_string(), ControlOp::Reconcile)
@@ -1652,10 +1758,61 @@ mod tests {
         reserve(&store, &request, |_| Ok(())).unwrap();
         let state = store.root.join("state.json");
         assert_eq!(fs::metadata(&state).unwrap().mode() & 0o077, 0);
+        let mut valid = fs::read(&state).unwrap();
         fs::write(&state, b"{broken}").unwrap();
         assert!(reserve(&store, &request, |_| panic!()).is_err());
-        fs::write(&state, vec![b'x'; MAX_RECORD_BYTES as usize + 1]).unwrap();
+        valid.resize(MAX_RECORD_BYTES as usize + 1, b' ');
+        fs::write(&state, valid).unwrap();
         assert!(store.transaction(|_| Ok(())).is_err());
+    }
+
+    #[tokio::test]
+    async fn explicit_directory_pins_identity_and_truncated_journals_are_ambiguous() {
+        let (_dir, store) = store();
+        let mut request = request();
+        let id = "gitgui-123456-1788413802919117400";
+        request.locator = SshEnvironmentLocator::Directory {
+            path: store.data_dir.to_str().unwrap().to_owned(),
+            environment_id: id.into(),
+        };
+        assert!(matches!(
+            locate(&request),
+            Err(SshHostOutcome::IdentityMismatch)
+        ));
+        let path = store.data_dir.join(crate::SERVER_ID_FILE);
+        fs::write(&path, b"{}").unwrap();
+        assert!(matches!(locate(&request), Err(SshHostOutcome::Ambiguous)));
+        fs::write(
+            &path,
+            serde_json::to_vec(&crate::PersistedServerIdentity {
+                schema_version: crate::PERSISTENCE_SCHEMA_VERSION,
+                server_id: id.into(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(locate(&request).unwrap().data_dir, store.data_dir);
+        request.expected_environment_id = Some(uuid::Uuid::new_v4().to_string());
+        assert!(matches!(
+            locate(&request),
+            Err(SshHostOutcome::IdentityMismatch)
+        ));
+        request.expected_environment_id = Some(id.into());
+        let journal = store.root.join("state.json");
+        for truncated in ["", "{", r#"{"version":1,"leases":"#] {
+            fs::write(&journal, truncated).unwrap();
+            let reply = command("probe", &request).await;
+            assert_eq!(reply.outcome, SshHostOutcome::Ambiguous);
+            assert_eq!(reply.acquisition_id, request.acquisition_id);
+            assert_eq!(fs::read_to_string(&journal).unwrap(), truncated);
+        }
+        // A genuine read error must keep its I/O classification.
+        fs::rename(&journal, store.root.join("truncated.json")).unwrap();
+        fs::create_dir(&journal).unwrap();
+        assert_eq!(
+            command("probe", &request).await.outcome,
+            SshHostOutcome::Failed
+        );
     }
 
     #[test]

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { CommitRef } from "$lib/types/repository";
+import type { CommitRef } from "@gitgui/contracts";
 import { commitMenuItems } from "./commit-menu";
 
 const main: CommitRef = { name: "refs/heads/main", shortName: "main", refType: "localBranch", target: "a".repeat(40) };
@@ -19,12 +19,29 @@ describe("commit context menu", () => {
     expect(checkout.children?.map((item) => [item.id, item.disabled])).toEqual([
       ["checkout-commit", false], ["checkout-branch:refs/heads/main", false], ["checkout-branch:refs/remotes/origin/topic", false],
     ]);
-    const busy = commitMenuItems({ ...options, branches: [main], worktrees: [{ path: "/other", branch: "main", current: false, isMain: false, headOid: main.target }], canCheckoutCommit: true });
-    expect(busy.find((item) => item.id === "checkout")?.children?.[1]).toMatchObject({ disabled: true, disabledReason: "This branch is already checked out in another worktree." });
+    const busy = commitMenuItems({ ...options, branches: [main], worktrees: [{ path: "/other", branch: "main", current: false, isMain: false, headOid: main.target }], canCheckoutCommit: true, canCreateWorktree: true });
     const oldServer = commitMenuItems({ ...options, branches: [], canSwitchBranch: false });
     expect(oldServer.find((item) => item.id === "checkout")?.disabled).toBe(true);
-    const current = commitMenuItems({ ...options, currentBranch: "main", canCheckoutCommit: true });
-    expect(current.find((item) => item.id === "checkout")?.children?.[1]).toMatchObject({ disabled: true, disabledReason: "This branch is already checked out in the current worktree." });
+    const current = commitMenuItems({ ...options, currentBranch: "main", canCheckoutCommit: true, canCreateWorktree: true });
+    for (const id of ["checkout", "worktree"]) {
+      expect(busy.find((item) => item.id === id)?.children?.[1]).toMatchObject({ disabled: true, disabledReason: "This branch is already checked out in another worktree." });
+      expect(current.find((item) => item.id === id)?.children?.[1]).toMatchObject({ disabled: true, disabledReason: "This branch is already checked out in the current worktree." });
+    }
+  });
+  it("applies independent permissions to local checkout, remote checkout and worktree creation", () => {
+    const remote: CommitRef = { ...main, name: "refs/remotes/origin/main", shortName: "origin/main", refType: "remoteBranch" };
+    const refs = [main, remote];
+    for (const [canSwitchBranch, canCheckoutRemoteBranch, canCreateWorktree] of [[true, false, false], [false, true, false], [false, false, true]]) {
+      const items = commitMenuItems({ ...options, worktreeBranches: refs, canSwitchBranch, canCheckoutRemoteBranch, canCreateWorktree });
+      expect(items.find((item) => item.id === "checkout")?.children?.slice(1)).toMatchObject([
+        { id: `checkout-branch:${main.name}`, disabled: !canSwitchBranch },
+        { id: `checkout-branch:${remote.name}`, disabled: !canCheckoutRemoteBranch },
+      ]);
+      expect(items.find((item) => item.id === "worktree")?.children?.slice(1)).toMatchObject([
+        { id: `worktree-branch:${main.name}`, disabled: !canCreateWorktree },
+        { id: `worktree-branch:${remote.name}`, disabled: !canCreateWorktree },
+      ]);
+    }
   });
   it("uses the agreed order and greys unimplemented actions", () => {
     const items = commitMenuItems(options);
@@ -43,6 +60,30 @@ describe("commit context menu", () => {
     expect(items.filter((item) => /^(rename|delete|solo):/.test(item.id)).map((item) => [item.id, item.disabled])).toEqual([
       ["rename:refs/heads/main", false], ["delete:refs/heads/main", false], ["solo:refs/heads/main", true],
     ]);
+    expect(items.find((item) => item.id === "delete:refs/heads/main")).toMatchObject({ label: "Delete main…", destructive: true });
+    expect(items.find((item) => item.id === "solo:refs/heads/main")?.label).toBe("Solo");
+  });
+
+  it("uses the commit itself for cherry-pick and revert, including commits without branches", () => {
+    for (const branches of [[], [main, other]]) {
+      const items = commitMenuItems({ ...options, branches, canApplyCommit: true });
+      expect(items.find((item) => item.id === "cherry-pick")?.disabled).toBe(false);
+      expect(items.find((item) => item.id === "revert")?.disabled).toBe(false);
+    }
+    const current = commitMenuItems({ ...options, canApplyCommit: true, headOid: main.target });
+    expect(current.find((item) => item.id === "cherry-pick")).toMatchObject({ disabled: true, disabledReason: "Already at this commit." });
+    expect(current.find((item) => item.id === "revert")?.disabled).toBe(false);
+  });
+
+  it("blocks cherry-pick and revert for merges, detached HEAD and pending actions", () => {
+    for (const guard of [{ mergeCommit: true }, { currentBranch: null }, { pending: true }]) {
+      const items = commitMenuItems({ ...options, canApplyCommit: true, ...guard });
+      for (const id of ["cherry-pick", "revert"]) {
+        const action = items.find((item) => item.id === id);
+        expect(action?.disabled).toBe(true);
+        if (guard.mergeCommit) expect(action?.disabledReason).toContain("mainline parent");
+      }
+    }
   });
 
   it("only enables branch-specific sync for the uniquely selected current branch", () => {
@@ -70,10 +111,8 @@ describe("commit context menu", () => {
       const items = commitMenuItems({ ...options, branches });
       expect(items.some((item) => item.id === "pull" || item.id === "push")).toBe(false);
     }
-    for (const branches of [[main], [main, other]]) {
-      const items = commitMenuItems({ ...options, branches });
-      expect(items.filter((item) => item.id === "pull" || item.id === "push").map((item) => item.id)).toEqual(["pull", "push"]);
-    }
+    const items = commitMenuItems({ ...options, branches: [main, other] });
+    expect(items.filter((item) => item.id === "pull" || item.id === "push").map((item) => item.id)).toEqual(["pull", "push"]);
   });
 
   it("enables sync for a selected non-current local branch when supported", () => {

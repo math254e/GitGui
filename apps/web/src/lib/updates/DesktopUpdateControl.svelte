@@ -29,7 +29,7 @@
   const progress = $derived(status?.phase === "downloading" && typeof status.downloadPercent === "number"
     ? Math.max(0, Math.min(100, Math.floor(status.downloadPercent)))
     : null);
-  const buttonLabel = $derived(status ? labelForStatus(status, action, progress) : "Check for updates");
+  const buttonLabel = $derived(status ? labelForStatus(status, progress) : "Check for updates");
 
   $effect(() => {
     if (confirmOpen && dialog && !dialog.open) {
@@ -58,7 +58,6 @@
 
   function labelForStatus(
     current: NonNullable<typeof status>,
-    currentAction: "check" | "download" | "install",
     currentProgress: number | null,
   ): string {
     if (current.message && current.errorContext === "download") return `Retry downloading update: ${current.message}`;
@@ -73,8 +72,7 @@
       : current.errorContext === "install" && current.downloadedVersion
         ? `Retry installing update ${current.downloadedVersion}`
         : `Retry update check${current.message ? `: ${current.message}` : ""}`;
-    if (current.phase === "current") return "Check for updates; GitGui is up to date";
-    return currentAction === "check" ? "Check for updates" : currentAction;
+    return "Check for updates";
   }
 </script>
 
@@ -92,7 +90,6 @@
       {#if busy}<LoaderCircle aria-hidden="true" class="animate-spin" size={17} />
       {:else if action === "download"}<Download aria-hidden="true" size={17} />
       {:else if action === "install"}<Check aria-hidden="true" size={17} />
-      {:else if status.phase === "current"}<Check aria-hidden="true" size={17} />
       {:else}<RefreshCw aria-hidden="true" size={16} />{/if}
       {#if progress !== null}<span class="text-[10px] tabular-nums">{progress}%</span>{/if}
       {#if status.phase === "downloading"}

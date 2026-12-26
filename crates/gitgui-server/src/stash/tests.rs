@@ -51,7 +51,6 @@ pub(super) async fn observe_common_lock<F: std::future::Future>(acquisition: F) 
 fn repository() -> tempfile::TempDir {
     let root = rpc_repository();
     git(root.path(), &["config", "core.autocrlf", "false"]);
-    git(root.path(), &["config", "commit.gpgsign", "false"]);
     root
 }
 
@@ -85,26 +84,7 @@ fn target(root: &Path, n: usize) -> Value {
 }
 
 async fn response(client: &mut Client, id: &str) -> Value {
-    loop {
-        let frame = tokio::time::timeout(Duration::from_secs(60), async {
-            loop {
-                if let ClientMessage::Text(text) = client
-                    .next()
-                    .await
-                    .expect("open socket")
-                    .expect("valid frame")
-                {
-                    break serde_json::from_str::<Value>(&text).unwrap();
-                }
-            }
-        })
-        .await
-        .expect("stash RPC response deadline");
-        if frame["id"] == id {
-            return frame;
-        }
-        assert_eq!(frame["type"], "event", "unexpected frame {frame}");
-    }
+    crate::rpc_tests::receive_response(client, id, Duration::from_secs(60)).await
 }
 
 fn native_stash(root: &Path, contents: &str) -> Value {
@@ -127,11 +107,6 @@ fn hook(root: &Path, name: &str, body: &str) {
 async fn all_seven_methods_are_dispatched_advertised_once_and_have_exact_scopes() {
     let root = repository();
     let state = state(root.path());
-    let accepted = gitgui_protocol::WS_METHOD_NAMES;
-    assert_eq!(
-        accepted.len(),
-        accepted.iter().collect::<HashSet<_>>().len()
-    );
     let caps = &state.info.capabilities;
     assert_eq!(caps.len(), caps.iter().collect::<HashSet<_>>().len());
     let (mut reader, _, reader_server) =
@@ -139,17 +114,8 @@ async fn all_seven_methods_are_dispatched_advertised_once_and_have_exact_scopes(
     let (mut operator, _, operator_server) =
         socket(state.clone(), vec![SCOPE_REPOSITORY_OPERATE.into()]).await;
     for method in gitgui_protocol::STASH_FEATURE_METHOD_NAMES {
-        assert!(accepted.contains(method));
         assert_eq!(caps.iter().filter(|cap| cap.as_str() == *method).count(), 1);
         let read = matches!(*method, METHOD_GIT_STASH_FILES | METHOD_GIT_STASH_FILE_DIFF);
-        assert_eq!(
-            required_scope_for_method(method),
-            Some(if read {
-                SCOPE_REPOSITORY_READ
-            } else {
-                SCOPE_REPOSITORY_OPERATE
-            })
-        );
         send(&mut reader, "scope", method, json!({})).await;
         let response = response(&mut reader, "scope").await;
         assert_eq!(
@@ -250,7 +216,6 @@ async fn authenticated_ticket_sessions_enforce_read_and_operate_independently() 
 #[tokio::test]
 async fn selected_staged_receipt_preserves_unstaged_and_unrelated_index_changes() {
     let root = repository();
-    git(root.path(), &["config", "core.autocrlf", "false"]);
     fs::write(root.path().join("file.txt"), "a\nb\nc\nd\ne\n").unwrap();
     fs::write(root.path().join("other.txt"), "other\n").unwrap();
     git(root.path(), &["add", "."]);
@@ -293,7 +258,6 @@ async fn selected_staged_receipt_preserves_unstaged_and_unrelated_index_changes(
 #[tokio::test]
 async fn selected_unstaged_inverse_and_untracked_inspection_branch_at_original_head() {
     let root = repository();
-    git(root.path(), &["config", "core.autocrlf", "false"]);
     let original = git(root.path(), &["rev-parse", "HEAD"]);
     git(root.path(), &["add", "file.txt"]); // H before, index after
     fs::write(root.path().join("file.txt"), "before\n").unwrap();
@@ -384,7 +348,7 @@ async fn validation_refuses_empty_unknown_force_stale_and_oversized_inputs_witho
         json!(["a\u{0}b"]),
         json!(["file.txt", "file.txt"]),
         json!(["a".repeat(MAX_PATH_BYTES + 1)]),
-        json!(vec!["x"; MAX_PATHS + 1]),
+        json!((0..=MAX_PATHS).map(|n| n.to_string()).collect::<Vec<_>>()),
     ] {
         let r = call(
             &state,
@@ -415,6 +379,8 @@ async fn validation_refuses_empty_unknown_force_stale_and_oversized_inputs_witho
         "after\n"
     );
     let good = native_stash(root.path(), "saved\n");
+    let oid_len = good["expectedOid"].as_str().unwrap().len();
+    let other_len = if oid_len == 40 { 64 } else { 40 };
     for method in [
         METHOD_GIT_STASH_APPLY,
         METHOD_GIT_STASH_POP_TARGET,
@@ -443,10 +409,11 @@ async fn validation_refuses_empty_unknown_force_stale_and_oversized_inputs_witho
             error_codes::INVALID_PARAMS
         );
         for bad in [
-            json!({"selector":"stash@{00}","expectedOid":"a".repeat(40)}),
+            json!({"selector":"stash@{00}","expectedOid":good["expectedOid"]}),
+            json!({"selector":"stash@{2000000000}","expectedOid":good["expectedOid"]}),
             json!({"selector":"stash@{0}","expectedOid":"abcd"}),
-            json!({"selector":"refs/stash","expectedOid":"a".repeat(40)}),
-            json!({"selector":"stash@{0}","expectedOid":"a".repeat(64)}),
+            json!({"selector":"refs/stash","expectedOid":good["expectedOid"]}),
+            json!({"selector":"stash@{0}","expectedOid":"a".repeat(other_len)}),
         ] {
             let mut badp = p.clone();
             badp["target"] = bad;
@@ -455,7 +422,7 @@ async fn validation_refuses_empty_unknown_force_stale_and_oversized_inputs_witho
                 error_codes::INVALID_PARAMS
             );
         }
-        p["target"]["expectedOid"] = json!("a".repeat(40));
+        p["target"]["expectedOid"] = json!("a".repeat(oid_len));
         assert_eq!(
             call(&state, method, p).await["error"]["code"],
             error_codes::STASH_TARGET_CHANGED
@@ -644,7 +611,19 @@ fn literal_path_validation_preserves_supported_control_characters_and_bounds() {
     ] {
         assert!(validate_path(p, false).is_err());
     }
-    assert!(validate_path(&vec!["dir"; 129].join("/"), false).is_err());
+    for live in [true, false] {
+        assert!(validate_path(&["dir"; 128].join("/"), live).is_ok());
+        assert!(validate_path(&["dir"; 129].join("/"), live).is_err());
+        assert!(validate_path(&"x".repeat(MAX_PATH_BYTES), live).is_ok());
+        assert!(validate_path(&"x".repeat(MAX_PATH_BYTES + 1), live).is_err());
+    }
+    assert!(validate_path("a/.GiT/config", false).is_ok());
+    assert!(validate_path("a/.GiT/config", true).is_err());
+    #[cfg(windows)]
+    for path in ["CON", "a/LPT1.txt", "a.", "a ", "a:b", "a\\b"] {
+        assert!(validate_path(path, false).is_ok());
+        assert!(validate_path(path, true).is_err());
+    }
 }
 
 #[tokio::test]
@@ -742,6 +721,67 @@ fn configured_capabilities_cannot_advertise_duplicates_or_unimplemented_methods(
     };
     let state = ServerState::new(&config, "127.0.0.1:0".parse().unwrap(), vec![]);
     assert_eq!(state.info.capabilities, vec![METHOD_GIT_STASH_APPLY]);
+}
+
+#[tokio::test]
+async fn nested_checkout_lost_while_queued_cannot_stash_or_restore_parent_changes() {
+    let parent = repository();
+    git(parent.path(), &["init", "-b", "main", "nested"]);
+    let nested = parent.path().join("nested");
+    let state = state(&nested);
+    let id = state.repositories.read().await[0].summary.id.clone();
+    let common = common_directory(nested.to_str().unwrap()).unwrap();
+    let guard = state.common_mutation_lock(&common).await.lock_owned().await;
+    let (observer, mut progress) = tokio::sync::mpsc::unbounded_channel();
+    let mut push = Box::pin(MUTATION_PROGRESS.scope(
+        observer,
+        call(
+            &state,
+            METHOD_GIT_STASH_PUSH,
+            json!({"repositoryId": id, "includeUntracked": false}),
+        ),
+    ));
+    tokio::select! {
+        result = &mut push => panic!("push bypassed common lock: {result}"),
+        event = tokio::time::timeout(GIT_FIXTURE_DEADLINE, progress.recv()) => {
+            assert_eq!(event.unwrap(), Some(MutationProgress::CommonLockPending));
+        }
+    }
+    let parked = tempfile::tempdir().unwrap();
+    fs::rename(nested.join(".git"), parked.path().join("metadata")).unwrap();
+    drop(guard);
+    let result = tokio::time::timeout(GIT_FIXTURE_DEADLINE, push)
+        .await
+        .unwrap();
+    assert_eq!(result["error"]["code"], error_codes::GIT_OPERATION_FAILED);
+    assert_eq!(
+        fs::read_to_string(parent.path().join("file.txt")).unwrap(),
+        "after\n"
+    );
+    assert!(git(parent.path(), &["stash", "list"]).is_empty());
+
+    git(parent.path(), &["stash", "push", "-m", "parent only"]);
+    let parent_stash = target(parent.path(), 0);
+    for (method, params) in [
+        (
+            METHOD_GIT_STASH_FILES,
+            json!({"repositoryId": id, "target": parent_stash}),
+        ),
+        (METHOD_GIT_STASH_POP, json!({"repositoryId": id})),
+    ] {
+        let response = call(&state, method, params).await;
+        assert_eq!(
+            response["error"]["code"],
+            error_codes::GIT_OPERATION_FAILED,
+            "{response}"
+        );
+        assert!(response["error"].get("details").is_none());
+    }
+    assert_eq!(target(parent.path(), 0), parent_stash);
+    assert_eq!(
+        fs::read_to_string(parent.path().join("file.txt")).unwrap(),
+        "before\n"
+    );
 }
 
 #[tokio::test]
@@ -997,6 +1037,13 @@ async fn utf8_tabs_newlines_backslashes_and_colons_round_trip_literally() {
     }
 }
 
+async fn register(state: &ServerState, root: &Path) -> String {
+    let entry = build_repository_catalog(&[root.display().to_string()])
+        .pop()
+        .unwrap();
+    state.upsert_repository(entry).await.unwrap().summary.id
+}
+
 async fn linked_registration(state: &ServerState, root: &Path, linked: &Path) -> String {
     git(
         root,
@@ -1008,12 +1055,7 @@ async fn linked_registration(state: &ServerState, root: &Path, linked: &Path) ->
             linked.to_str().unwrap(),
         ],
     );
-    let entry = build_repository_catalog(&[linked.display().to_string()])
-        .pop()
-        .unwrap();
-    let id = entry.summary.id.clone();
-    state.upsert_repository(entry).await.unwrap();
-    id
+    register(state, linked).await
 }
 
 async fn wait_locked(lock: &Arc<Mutex<()>>) {
@@ -1027,6 +1069,152 @@ async fn wait_locked(lock: &Arc<Mutex<()>>) {
 }
 
 #[tokio::test]
+async fn branch_checkout_and_worktree_dispatches_wait_on_the_same_common_directory() {
+    let root = repository();
+    let parent = tempfile::tempdir().unwrap();
+    let linked = parent.path().join("linked");
+    let state = state(root.path());
+    let id = state.repositories.read().await[0].summary.id.clone();
+    let other = linked_registration(&state, root.path(), &linked).await;
+    git(root.path(), &["branch", "topic"]);
+    let head = git(root.path(), &["rev-parse", "HEAD"]);
+    let shared = lock_common(&state, root.path().to_str().unwrap())
+        .await
+        .unwrap();
+    for (method, params) in [
+        (
+            METHOD_GIT_BRANCH_RENAME,
+            json!({"repositoryId":other, "name":"topic", "newName":"new", "expectedTarget":head}),
+        ),
+        (
+            METHOD_GIT_BRANCH_DELETE,
+            json!({"repositoryId":id, "name":"topic", "expectedTarget":head, "force":true}),
+        ),
+        (
+            METHOD_GIT_BRANCH_SWITCH,
+            json!({"repositoryId":other, "name":"topic"}),
+        ),
+        (
+            METHOD_GIT_BRANCH_CREATE,
+            json!({"repositoryId":id, "name":"new", "checkout":false}),
+        ),
+        (
+            gitgui_protocol::METHOD_GIT_WORKTREE_CREATE,
+            json!({"repositoryId":other, "source":"refs/heads/topic"}),
+        ),
+        (
+            METHOD_GIT_WORKTREE_REMOVE,
+            json!({"repositoryId":id, "worktreePath":linked, "expectedBranch":"linked-stash-test", "expectedHead":head}),
+        ),
+        (
+            METHOD_GIT_STAGE,
+            json!({"repositoryId":id, "paths":["file.txt"]}),
+        ),
+    ] {
+        let registration = state
+            .git_mutation_lock(params["repositoryId"].as_str().unwrap())
+            .await;
+        let (sender, mut progress) = tokio::sync::mpsc::unbounded_channel();
+        let mut dispatch = Box::pin(MUTATION_PROGRESS.scope(sender, call(&state, method, params)));
+        tokio::select! {
+            result = &mut dispatch => panic!("{method} bypassed the common lock: {result}"),
+            event = tokio::time::timeout(GIT_FIXTURE_DEADLINE, progress.recv()) => {
+                assert_eq!(event.unwrap(), Some(MutationProgress::CommonLockPending), "{method}");
+            }
+        }
+        assert!(registration.try_lock().is_err(), "{method}");
+        if method == METHOD_GIT_WORKTREE_REMOVE {
+            assert!(state.git_mutation_lock(&other).await.try_lock().is_err());
+        }
+        // Cancel only queued calls. No worker has been submitted.
+        drop(dispatch);
+        assert!(registration.try_lock().is_ok());
+    }
+    let independent = repository();
+    let independent_id = register(&state, independent.path()).await;
+    let result = call(
+        &state,
+        METHOD_GIT_BRANCH_CREATE,
+        json!({"repositoryId":independent_id, "name":"separate", "checkout":false}),
+    )
+    .await;
+    assert_eq!(result["ok"], true, "{result}");
+    drop(shared);
+    let result = call(
+        &state,
+        METHOD_GIT_BRANCH_SWITCH,
+        json!({"repositoryId":other, "name":"topic"}),
+    )
+    .await;
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(git(&linked, &["branch", "--show-current"]), "topic");
+}
+
+#[tokio::test]
+async fn cancelled_reviewed_worker_holds_both_locks_until_git_exits() {
+    let root = repository();
+    let state = state(root.path());
+    let id = state.repositories.read().await[0].summary.id.clone();
+    let registration = state.git_mutation_lock(&id).await;
+    let common = common_directory(root.path().to_str().unwrap()).unwrap();
+    let shared = state.common_mutation_lock(&common).await;
+    let (release, gate) = std::sync::mpsc::channel();
+    let (started, entered) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        reviewed_git_operation(&state, &id, move |root| {
+            started.send(()).unwrap();
+            gate.recv_timeout(GIT_FIXTURE_DEADLINE).unwrap();
+            git(Path::new(root), &["branch", "completed"]);
+            Ok(())
+        })
+        .await
+    });
+    tokio::time::timeout(GIT_FIXTURE_DEADLINE, entered)
+        .await
+        .unwrap()
+        .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert!(registration.try_lock().is_err());
+    assert!(shared.try_lock().is_err());
+    release.send(()).unwrap();
+    let _registration = tokio::time::timeout(GIT_FIXTURE_DEADLINE, registration.lock())
+        .await
+        .unwrap();
+    let _shared = tokio::time::timeout(GIT_FIXTURE_DEADLINE, shared.lock())
+        .await
+        .unwrap();
+    assert_eq!(
+        git(root.path(), &["rev-parse", "completed"]),
+        git(root.path(), &["rev-parse", "HEAD"])
+    );
+}
+
+#[tokio::test]
+async fn pruning_common_locks_keeps_waiters_and_reclaims_idle_entries() {
+    let root = repository();
+    let state = state(root.path());
+    let shared = state.common_mutation_lock("shared").await;
+    let identity = Arc::downgrade(&shared);
+    let guard = shared.lock_owned().await;
+    let mut queued = Box::pin(state.common_mutation_lock("shared").await.lock_owned());
+    assert!(futures_util::poll!(&mut queued).is_pending());
+    drop(guard);
+    // The queued acquisition now holds the only strong reference outside the map.
+    let next = state.common_mutation_lock("shared").await;
+    assert!(Arc::ptr_eq(&next, &identity.upgrade().unwrap()));
+    drop(queued.await);
+    drop(next);
+    let _other = state.common_mutation_lock("other").await;
+    assert!(identity.upgrade().is_none());
+    assert!(!state
+        .common_mutation_locks
+        .lock()
+        .await
+        .contains_key("shared"));
+}
+
+#[tokio::test]
 async fn common_directory_lock_serializes_linked_and_legacy_stashes_and_keeps_worktree_lock() {
     let root = repository();
     let parent = tempfile::tempdir().unwrap();
@@ -1036,13 +1224,12 @@ async fn common_directory_lock_serializes_linked_and_legacy_stashes_and_keeps_wo
     let linked_id = linked_registration(&state, root.path(), &linked).await;
     fs::write(linked.join("file.txt"), "linked work\n").unwrap();
     let common = common_directory(root.path().to_str().unwrap()).unwrap();
-    assert_eq!(common, common_directory(linked.to_str().unwrap()).unwrap());
-    let common_lock = state.stash_mutation_lock(&common).await;
+    let linked_common = common_directory(linked.to_str().unwrap()).unwrap();
+    assert_eq!(common, linked_common);
+    let common_lock = state.common_mutation_lock(&common).await;
     assert!(Arc::ptr_eq(
         &common_lock,
-        &state
-            .stash_mutation_lock(&common_directory(linked.to_str().unwrap()).unwrap())
-            .await
+        &state.common_mutation_lock(&linked_common).await
     ));
     let common_guard = common_lock.lock_owned().await;
     let main_lock = state.git_mutation_lock(&id).await;
@@ -1100,16 +1287,12 @@ async fn common_directory_lock_serializes_linked_and_legacy_stashes_and_keeps_wo
     .await
     .expect("both dispatches reach the held common lock after metadata discovery");
     let independent = repository();
-    let entry = build_repository_catalog(&[independent.path().display().to_string()])
-        .pop()
-        .unwrap();
-    let independent_id = entry.summary.id.clone();
-    state.upsert_repository(entry).await.unwrap();
+    let independent_id = register(&state, independent.path()).await;
     let independent_common = common_directory(independent.path().to_str().unwrap()).unwrap();
     assert_ne!(common, independent_common);
     assert!(!Arc::ptr_eq(
-        &state.stash_mutation_lock(&common).await,
-        &state.stash_mutation_lock(&independent_common).await
+        &state.common_mutation_lock(&common).await,
+        &state.common_mutation_lock(&independent_common).await
     ));
     // Exercise the production worker and both locks, without making independent
     // progress depend on another complete selected stash (many Git processes).
@@ -1177,15 +1360,11 @@ async fn invalidations_reach_known_linked_registrations_and_use_one_ordered_envi
     let id = state.repositories.read().await[0].summary.id.clone();
     let linked_id = linked_registration(&state, root.path(), &linked).await;
     let independent = repository();
-    let entry = build_repository_catalog(&[independent.path().display().to_string()])
-        .pop()
-        .unwrap();
-    let independent_id = entry.summary.id.clone();
-    state.upsert_repository(entry).await.unwrap();
+    let independent_id = register(&state, independent.path()).await;
     let other_environment = crate::rpc_tests::state(root.path());
     assert!(!Arc::ptr_eq(
-        &state.stash_mutation_lock("same-key").await,
-        &other_environment.stash_mutation_lock("same-key").await
+        &state.common_mutation_lock("same-key").await,
+        &other_environment.common_mutation_lock("same-key").await
     ));
     let mut events = state.repository_events.subscribe();
     let mut other_events = other_environment.repository_events.subscribe();
@@ -1206,7 +1385,7 @@ async fn invalidations_reach_known_linked_registrations_and_use_one_ordered_envi
         let change: RepositoryChanged = serde_json::from_value(event.payload).unwrap();
         assert_eq!(change.kind, RepositoryChangeKind::Snapshot);
         assert!(change.paths.is_none());
-        ids.insert(change.repository_id);
+        assert!(ids.insert(change.repository_id), "duplicate invalidation");
     }
     assert_eq!(ids, HashSet::from([id.clone(), linked_id]));
     assert!(!ids.contains(&independent_id));
@@ -1269,7 +1448,7 @@ async fn dropped_mutation_await_keeps_both_guards_until_started_blocking_worker_
     let id = state.repositories.read().await[0].summary.id.clone();
     let worktree_lock = state.git_mutation_lock(&id).await;
     let common = common_directory(root.path().to_str().unwrap()).unwrap();
-    let common_lock = state.stash_mutation_lock(&common).await;
+    let common_lock = state.common_mutation_lock(&common).await;
     let completed = Arc::new(AtomicBool::new(false));
     let (started, entered) = oneshot::channel();
     let (release, gate) = std::sync::mpsc::channel();
@@ -1326,7 +1505,7 @@ async fn cancel_and_disconnect_cannot_abandon_started_selected_or_legacy_stash_d
         let state = state(root.path());
         let id = state.repositories.read().await[0].summary.id.clone();
         let common = common_directory(root.path().to_str().unwrap()).unwrap();
-        let common_guard = state.stash_mutation_lock(&common).await.lock_owned().await;
+        let common_guard = state.common_mutation_lock(&common).await.lock_owned().await;
         let worktree_lock = state.git_mutation_lock(&id).await;
         let mut events = state.repository_events.subscribe();
         let (mut client, exited, server) = socket(
@@ -1379,7 +1558,7 @@ async fn cancel_and_disconnect_cannot_abandon_started_selected_or_legacy_stash_d
         let _finished = worktree_lock
             .try_lock()
             .expect("completed worker released guard");
-        assert!(state.stash_mutation_lock(&common).await.try_lock().is_ok());
+        assert!(state.common_mutation_lock(&common).await.try_lock().is_ok());
         assert_eq!(
             git(root.path(), &["stash", "list"]).is_empty(),
             method == METHOD_GIT_STASH_POP
@@ -1440,41 +1619,25 @@ async fn stash_mutation_evicts_live_hunk_contexts_and_commit_caches_only_for_aff
     let id = state.repositories.read().await[0].summary.id.clone();
     let root_string = state.repository(&id).await.unwrap().operation_path;
     let other_string = independent.path().to_str().unwrap().to_string();
-    let (_, context) = load_working_tree_file_view(&root_string, None, "file.txt", false).unwrap();
-    let context = context.unwrap();
-    let context_id = context.id();
-    let (_, other) = load_working_tree_file_view(&other_string, None, "file.txt", false).unwrap();
-    let other = other.unwrap();
-    let other_id = other.id();
-    state
-        .hunk_cache
-        .lock()
-        .unwrap()
-        .insert(&root_string, context, None);
-    state
-        .hunk_cache
-        .lock()
-        .unwrap()
-        .insert(&other_string, other, None);
     let head = git(root.path(), &["rev-parse", "HEAD"]);
-    let key = CommitFilesKey {
-        repo_root: root_string.clone(),
-        commit_hash: head.clone(),
+    let seed = |root: &str| {
+        let (_, context) = load_working_tree_file_view(root, None, "file.txt", false).unwrap();
+        let context = context.unwrap();
+        let context_id = context.id();
+        state.hunk_cache.lock().unwrap().insert(root, context, None);
+        let key = CommitFilesKey {
+            repo_root: root.to_owned(),
+            commit_hash: head.clone(),
+        };
+        state
+            .cache
+            .lock()
+            .unwrap()
+            .insert_recent(key.clone(), vec![]);
+        (context_id, key)
     };
-    let other_key = CommitFilesKey {
-        repo_root: other_string.clone(),
-        commit_hash: head,
-    };
-    state
-        .cache
-        .lock()
-        .unwrap()
-        .insert_recent(key.clone(), vec![]);
-    state
-        .cache
-        .lock()
-        .unwrap()
-        .insert_recent(other_key.clone(), vec![]);
+    let (context_id, key) = seed(&root_string);
+    let (other_id, other_key) = seed(&other_string);
     success(
         call(
             &state,

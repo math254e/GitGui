@@ -2,7 +2,8 @@
 //! removing/re-registering a checkout cannot publish an older registration's read.
 //! T3's RepositoryIdentityResolver (70cd258d8aac43ea57494527b00bf36de3efa6c0)
 //! supplies the one-minute positive/negative TTL. GitGui additionally correlates
-//! registered worktrees, bounds concurrency, and retains explicitly stale hints.
+//! registered worktrees, bounds concurrency, checks file stamps around discovery,
+//! and publishes hints in order under the per-registration cache lock.
 
 use super::*;
 use gitgui_core::git::repository_identity::{resolve_repository_metadata, RepositoryMetadata};
@@ -68,12 +69,23 @@ impl Cached {
         if missing {
             self.stale = true;
         }
-        let paths = self
+        let root = Path::new(root);
+        let mut paths = self
             .value
             .as_ref()
             .map(|value| value.watch_paths.clone())
-            .unwrap_or_else(|| vec![Path::new(root).join(".git")]);
-        let stamps = file_stamps(&paths);
+            .unwrap_or_else(|| {
+                // Pre-sample the ordinary checkout layout to avoid a second
+                // discovery on most cold reads. Git determines the actual set.
+                let git = root.join(".git");
+                vec![
+                    git.clone(),
+                    git.join("config"),
+                    git.join("config.worktree"),
+                    git.join("worktrees"),
+                ]
+            });
+        let mut stamps = file_stamps(&paths);
         if self
             .checked_at
             .is_some_and(|checked| checked.elapsed() < TTL)
@@ -81,9 +93,17 @@ impl Cached {
         {
             return missing;
         }
-        if missing {
-            self.stale = true;
-        } else {
+        if !missing {
+            // A gitfile or a changed registration can reveal new inputs.
+            // Re-read once with those paths sampled before Git consults them.
+            let result = match resolve_repository_metadata(root) {
+                Ok(value) if value.watch_paths != paths => {
+                    paths = value.watch_paths;
+                    stamps = file_stamps(&paths);
+                    resolve_repository_metadata(root)
+                }
+                result => result,
+            };
             #[cfg(test)]
             {
                 self.reads += 1;
@@ -91,7 +111,7 @@ impl Cached {
                     gate.block();
                 }
             }
-            match resolve_repository_metadata(Path::new(root)) {
+            match result {
                 Ok(value) => {
                     self.value = Some(value);
                     self.stale = false;
@@ -101,20 +121,13 @@ impl Cached {
                 Err(_) => self.stale = true,
             }
         }
-        self.stamps = file_stamps(
-            &self
-                .value
-                .as_ref()
-                .map(|value| value.watch_paths.clone())
-                .unwrap_or_else(|| paths.clone()),
-        );
-        // Never bless a read with a newer configuration's stamp. If an
-        // already-observed path changed during discovery, revalidate next time.
-        let same_paths = self
+        let observed = self
             .value
             .as_ref()
-            .is_none_or(|value| value.watch_paths == paths);
-        let changed_during_read = same_paths && self.stamps != stamps;
+            .map_or(paths.as_slice(), |value| value.watch_paths.as_slice());
+        self.stamps = file_stamps(observed);
+        // A second layout change or a concurrent edit must not acquire a TTL.
+        let changed_during_read = observed != paths.as_slice() || self.stamps != stamps;
         self.stale |= changed_during_read;
         self.checked_at = (!changed_during_read).then(Instant::now);
         missing
@@ -190,13 +203,15 @@ impl ServerState {
         let environment_id = self.info.environment_id.clone();
         // The lock, concurrency permit and lifecycle work guard belong to the
         // actual worker, even if its RPC is cancelled or disconnects.
-        if let Ok(updated) = spawn_blocking(move || {
+        // Keep the entry locked through publication. A later refresh of the
+        // same registration must not publish before this one.
+        if let Ok((updated, _entry)) = spawn_blocking(move || {
             let _work = work;
             let _permit = permit;
             let mut entry = entry;
             summary.missing = entry.refresh(&root).then_some(true);
             entry.apply(&mut summary, &environment_id);
-            summary
+            (summary, entry)
         })
         .await
         {
@@ -232,13 +247,13 @@ impl ServerState {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use gitgui_core::git::command::GitCommand;
+pub(super) fn test_git(root: &Path, args: &[&str]) {
+    gitgui_core::git::command::GitCommand::run(args, Some(root)).unwrap();
+}
 
-    fn git(root: &Path, args: &[&str]) {
-        GitCommand::run(args, Some(root)).unwrap();
-    }
+#[cfg(test)]
+mod tests {
+    use super::{test_git as git, *};
 
     fn repository() -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
@@ -482,6 +497,23 @@ mod tests {
             pending.await.unwrap().is_empty(),
             "a late list must not expose an old registration"
         );
+        assert_eq!(
+            old.metadata
+                .lock()
+                .await
+                .value
+                .as_ref()
+                .unwrap()
+                .canonical_key
+                .as_deref(),
+            Some("example.com/team/old")
+        );
+        let current = state.repository(&new.summary.id).await.unwrap();
+        assert_eq!(
+            current.summary.repository_identity.unwrap().canonical_key,
+            "example.com/team/new",
+            "publication must not overwrite a replacement before the next list"
+        );
         let late = state.hydrate_repository(old).await;
         assert!(!state.registration_is_current(&late).await);
         let summaries = state.repository_summaries().await;
@@ -585,14 +617,33 @@ mod tests {
 
     #[tokio::test]
     async fn config_changes_during_discovery_cannot_poison_the_fresh_cache_stamp() {
-        let root = repository();
-        let state = state(&[root.path()], "environment");
-        state.repository_summaries().await;
+        let warm = repository();
+        change_config_during_discovery(warm.path(), true).await;
+        let cold = repository();
+        change_config_during_discovery(cold.path(), false).await;
+
+        let main = repository();
+        let parent = tempfile::tempdir().unwrap();
+        let linked = parent.path().join("linked");
+        git(
+            main.path(),
+            &["worktree", "add", "--detach", linked.to_str().unwrap()],
+        );
+        change_config_during_discovery(&linked, false).await;
+    }
+
+    async fn change_config_during_discovery(root: &Path, warm: bool) {
+        let state = state(&[root], "environment");
+        if warm {
+            state.repository_summaries().await;
+        }
         let cache = cache(&state).await;
         let gate = Arc::new(TestGate::default());
         {
             let mut cache = cache.lock().await;
-            cache.checked_at = Some(Instant::now() - TTL);
+            if warm {
+                cache.checked_at = Some(Instant::now() - TTL);
+            }
             cache.gate = Some(gate.clone());
         }
         let pending = {
@@ -603,11 +654,13 @@ mod tests {
             .await
             .unwrap();
         git(
-            root.path(),
+            root,
             &["remote", "add", "origin", "git@example.com:team/new"],
         );
         gate.release();
-        assert_eq!(pending.await.unwrap()[0].metadata_stale, Some(true));
+        let stale = pending.await.unwrap().remove(0);
+        assert!(stale.repository_identity.is_none());
+        assert_eq!(stale.metadata_stale, Some(true));
         assert!(cache.lock().await.checked_at.is_none());
         let verified = state.repository_summaries().await;
         assert_eq!(verified[0].metadata_stale, None);
@@ -619,7 +672,47 @@ mod tests {
                 .canonical_key,
             "example.com/team/new"
         );
-        assert_eq!(cache.lock().await.reads, 3);
+        assert_eq!(cache.lock().await.reads, if warm { 3 } else { 2 });
+    }
+
+    #[tokio::test]
+    async fn registration_lock_orders_discovery_through_catalog_publication() {
+        let root = repository();
+        let state = state(&[root.path()], "environment");
+        let catalog = state.repositories.read().await;
+        let registration = catalog[0].clone();
+        let gate = Arc::new(TestGate::default());
+        registration.metadata.lock().await.gate = Some(gate.clone());
+        let mut first = Box::pin(state.hydrate_repository(registration.clone()));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .unwrap();
+        gate.release();
+        tokio::time::timeout(Duration::from_secs(5), state.work.drained())
+            .await
+            .unwrap();
+        // The worker has finished. The catalog guard still blocks publication.
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(registration.metadata.try_lock().is_err());
+        git(
+            root.path(),
+            &["remote", "add", "origin", "git@example.com:team/new"],
+        );
+        let mut second = Box::pin(state.hydrate_repository(registration.clone()));
+        assert!(futures_util::poll!(&mut second).is_pending());
+        drop(catalog);
+        let (first, second) = tokio::join!(first, second);
+        assert!(first.summary.repository_identity.is_none());
+        assert_eq!(
+            second.summary.repository_identity.unwrap().canonical_key,
+            "example.com/team/new"
+        );
+        let current = state.repository(&registration.summary.id).await.unwrap();
+        assert_eq!(
+            current.summary.repository_identity.unwrap().canonical_key,
+            "example.com/team/new"
+        );
     }
 
     #[tokio::test]

@@ -3,9 +3,11 @@
   import { Minus, Plus } from "@lucide/svelte";
   import { onDestroy, onMount } from "svelte";
   import { dismissContextMenu, showContextMenu, type ContextMenuItem } from "$lib/contextMenu";
+  import { isUnmerged } from "$lib/client-runtime/file-selection";
   import { stashContextPaths } from "$lib/workspace/stash-selection";
-  import type { ChangedFile } from "@gitgui/contracts";
-  import type { CommitFile } from "$lib/types/repository";
+  import type { ChangedFile, CommitFile } from "@gitgui/contracts";
+  import { createTreeSelection } from "./file-tree-selection";
+  import { highlightMenuRow, treeFileRow } from "./sidebar-tree";
 
   type Props = {
     contextKey?: string | null;
@@ -18,7 +20,6 @@
     onSelectFile: (file: CommitFile, selectedFiles: ChangedFile[]) => void;
     onSelectionChange: (files: ChangedFile[]) => void;
     onAction: (file: ChangedFile) => void;
-    onDiscard?: (file: ChangedFile) => void;
     onDiscardSelected?: (files: ChangedFile[]) => void;
     disabled?: boolean;
   };
@@ -37,17 +38,15 @@
     onSelectFile,
     onSelectionChange,
     onAction,
-    onDiscard,
     onDiscardSelected,
     disabled = false,
   }: Props = $props();
 
   let host = $state<HTMLDivElement | null>(null);
   let tree = $state<FileTree | null>(null);
-  let lastTreeSignature = $state("");
+  let lastTreeSignature = "";
   let scrollTop = $state(0);
-  let syncingSelection = false;
-  let fileByTreePath = new Map<string, ChangedFile>();
+  const selection = createTreeSelection(handleSelectionChange);
   let scrollElement: HTMLElement | null = null;
   let scrollMetricsObserver: ResizeObserver | null = null;
   let scrollMutationObserver: MutationObserver | null = null;
@@ -56,64 +55,10 @@
   const contextMenuOwner = {};
   $effect(() => { void contextKey; dismissContextMenu(contextMenuOwner); });
 
-  const fileIconTokens = [
-    "astro",
-    "babel",
-    "bash",
-    "biome",
-    "bootstrap",
-    "browserslist",
-    "bun",
-    "c",
-    "cpp",
-    "claude",
-    "css",
-    "database",
-    "docker",
-    "eslint",
-    "git",
-    "go",
-    "graphql",
-    "html",
-    "image",
-    "javascript",
-    "json",
-    "markdown",
-    "mcp",
-    "npm",
-    "oxc",
-    "postcss",
-    "prettier",
-    "python",
-    "react",
-    "ruby",
-    "rust",
-    "sass",
-    "svelte",
-    "svgo",
-    "swift",
-    "table",
-    "text",
-    "tailwind",
-    "terraform",
-    "typescript",
-    "vite",
-    "vscode",
-    "vue",
-    "wasm",
-    "webpack",
-    "yml",
-    "zig",
-    "zip",
-  ];
-  const fileIconColorOverrides = fileIconTokens
-    .map(
-      (token) =>
-        `[data-item-git-status] > [data-item-section="icon"] [data-icon-token="${token}"] { color: var(--trees-file-icon-color-${token}); }`,
-    )
-    .join("\n");
-
   const treeFiles = $derived(files.map((file, index) => ({ file, path: treePathFor(file, index) })));
+  const fileByTreePath = $derived(new Map(treeFiles.map(({ path, file }) => [path, file])));
+  const treeSignature = $derived(files.map((file) =>
+    `${file.path}\0${file.originalPath ?? ""}\0${file.indexStatus}${file.worktreeStatus}`).join("\0"));
   const treePaths = $derived(treeFiles.map((entry) => entry.path));
   const treeStatus = $derived(treeFiles.map(toGitStatusEntry));
   const selectedTreePaths = $derived(
@@ -125,6 +70,7 @@
       return;
     }
 
+    lastTreeSignature = treeSignature;
     tree = new FileTree({
       id: treeId,
       paths: treePaths,
@@ -132,16 +78,12 @@
       initialSelectedPaths: selectedTreePaths,
       density: "compact",
       itemHeight: 28,
-      icons: {
-        set: "complete",
-        colored: true,
-      },
       gitStatus: treeStatus,
       renderRowDecoration: ({ item }) => {
         const file = fileByTreePath.get(item.path);
-        return file ? { text: file.path, title: fileTitle(file) } : null;
+        return file ? { text: rowLabel(file), title: fileTitle(file) } : null;
       },
-      onSelectionChange: handleSelectionChange,
+      onSelectionChange: selection.onChange,
       unsafeCSS: `
         /* Keep the staging list's scrollbar discoverable when the tree is idle. */
         [data-file-tree-virtualized-scroll="true"] {
@@ -209,11 +151,14 @@
         [data-item-section="git"] > span {
           width: auto;
         }
-
-        ${fileIconColorOverrides}
       `,
     });
-    tree.render({ fileTreeContainer: host });
+    const container = host;
+    tree.render({ fileTreeContainer: container });
+    // Listen on the tree host so keyboard and pointer events from rows in
+    // Pierre's shadow root share the same target lookup.
+    container.addEventListener("contextmenu", handleContextMenu);
+    container.addEventListener("keydown", handleTreeKeydown);
 
     scrollElement = host.shadowRoot?.querySelector<HTMLElement>("[data-file-tree-virtualized-scroll]") ?? null;
     scrollElement?.addEventListener("scroll", handleScroll, { passive: true });
@@ -228,7 +173,10 @@
         scrollMetricsObserver.observe(list);
       }
 
-      scrollMutationObserver = new MutationObserver(syncScrollMetrics);
+      scrollMutationObserver = new MutationObserver(() => {
+        syncScrollMetrics();
+        syncRowLabels();
+      });
       scrollMutationObserver.observe(scrollElement, {
         attributes: true,
         childList: true,
@@ -237,8 +185,11 @@
     }
 
     syncScrollMetrics();
+    syncRowLabels();
 
     return () => {
+      container.removeEventListener("contextmenu", handleContextMenu);
+      container.removeEventListener("keydown", handleTreeKeydown);
       scrollElement?.removeEventListener("scroll", handleScroll);
       scrollMetricsObserver?.disconnect();
       scrollMetricsObserver = null;
@@ -254,32 +205,13 @@
 
   $effect(() => {
     const currentTree = tree;
-    const nextFiles = treeFiles;
-
-    fileByTreePath = new Map(nextFiles.map((entry) => [entry.path, entry.file]));
-
-    const signature = nextFiles
-      .map((entry) => `${entry.path}\0${entry.file.path}\0${entry.file.originalPath ?? ""}\0${entry.file.indexStatus}${entry.file.worktreeStatus}`)
-      .join("\0");
-
-    if (!currentTree || signature === lastTreeSignature) {
-      return;
-    }
-
-    currentTree.resetPaths(treePaths);
-    currentTree.setGitStatus(treeStatus);
-    syncSelection(currentTree, selectedTreePaths);
-    lastTreeSignature = signature;
-  });
-
-  $effect(() => {
-    const currentTree = tree;
-
-    if (!currentTree) {
-      return;
-    }
-
-    syncSelection(currentTree, selectedTreePaths);
+    if (!currentTree) return;
+    selection.sync(currentTree, selectedTreePaths, treeSignature === lastTreeSignature ? undefined : () => {
+      currentTree.resetPaths(treePaths);
+      currentTree.setGitStatus(treeStatus);
+      lastTreeSignature = treeSignature;
+      syncRowLabels();
+    });
   });
 
   function handleScroll(event: Event) {
@@ -288,13 +220,8 @@
   }
 
   function handleContextMenu(event: MouseEvent) {
-    const row = getTreeRow(event);
-    if (disabled || (!onDiscard && !onDiscardSelected && !onStashSelected) || !row) {
-      return;
-    }
-
-    event.preventDefault();
-    openFileContextMenu(row, { x: event.clientX, y: event.clientY });
+    const row = contextRow(event);
+    if (row) openFileContextMenu(row, { x: event.clientX, y: event.clientY });
   }
 
   function handleTreeKeydown(event: KeyboardEvent) {
@@ -302,12 +229,8 @@
       return;
     }
 
-    const row = getTreeRow(event);
-    if (disabled || (!onDiscard && !onDiscardSelected && !onStashSelected) || !row) {
-      return;
-    }
-
-    event.preventDefault();
+    const row = contextRow(event);
+    if (!row) return;
     const rect = row.getBoundingClientRect();
     openFileContextMenu(row, { x: rect.left, y: rect.bottom });
   }
@@ -319,27 +242,22 @@
     const key = contextKey;
     const paths = stashContextPaths(file.path, selectedPaths);
     const selectedFiles = files.filter((entry) => paths.includes(entry.path)).map((entry) => ({ ...entry }));
-    const items: ContextMenuItem<"discard-file" | "discard-selected" | "stash-selected">[] = [];
-    if (selectedFiles.length > 1 && onDiscardSelected) {
-      items.push({ id: "discard-selected", label: "Discard selected", destructive: true, icon: "trash" });
-    } else if (onDiscard) {
-      items.push({ id: "discard-file", label: "Discard changes", destructive: true, icon: "trash" });
+    const hasConflicts = selectedFiles.some(isUnmerged);
+    const items: ContextMenuItem<"discard-selected" | "stash-selected">[] = [];
+    if (onDiscardSelected) {
+      items.push({
+        id: "discard-selected", label: selectedFiles.length > 1 ? "Discard selected" : "Discard changes",
+        destructive: true, icon: "trash", disabled: hasConflicts,
+      });
     }
     if (onStashSelected) {
       const source = actionLabel === "Unstage" ? "staged" : "unstaged";
-      items.push({ id: "stash-selected", label: `Stash ${source} changes${selectedFiles.length > 1 ? ` (${selectedFiles.length} selected)` : ""}…`, disabled: !canStashSelected });
+      items.push({ id: "stash-selected", label: `Stash ${source} changes${selectedFiles.length > 1 ? ` (${selectedFiles.length} selected)` : ""}…`, disabled: !canStashSelected || hasConflicts });
     }
     if (!items.length) return;
 
     const menu = showContextMenu(items, position, contextMenuOwner, onStashSelected ? { width: 320 } : undefined);
-    // Match the tree's hover color by path so refreshes and virtualized row
-    // replacements retain the menu target without changing the selection.
-    const highlight = document.createElement("style");
-    highlight.textContent = `[data-type="item"][data-item-path="${CSS.escape(treePath)}"] {
-      background-color: var(--trees-bg-muted);
-      --truncate-marker-background-overlay-color: var(--trees-bg-muted);
-    }`;
-    host?.shadowRoot?.appendChild(highlight);
+    const highlight = highlightMenuRow(host, treePath);
 
     void menu.then((selected) => {
       highlight.remove();
@@ -347,18 +265,32 @@
         return;
       }
       if (selected === "stash-selected" && canStashSelected) onStashSelected?.(selectedFiles);
-      if (selected === "discard-file" && file) {
-        onDiscard?.(file);
-      } else if (selected === "discard-selected" && selectedFiles.length > 0) {
+      if (selected === "discard-selected" && selectedFiles.length > 0) {
         onDiscardSelected?.(selectedFiles);
       }
     });
   }
 
-  function getTreeRow(event: Event) {
-    return event.composedPath().find(
-      (target): target is HTMLElement => target instanceof HTMLElement && target.getAttribute("data-type") === "item",
-    ) ?? null;
+  function contextRow(event: Event) {
+    if (disabled || (!onDiscardSelected && !onStashSelected)) return;
+    const row = treeFileRow(event.composedPath());
+    if (row) event.preventDefault();
+    return row;
+  }
+
+  function rowLabel(file: ChangedFile) {
+    return isUnmerged(file) ? `Conflict · ${file.path}` : file.path;
+  }
+
+  // Pierre derives aria-label from the synthetic ID even when a decoration
+  // replaces the visible name. Virtualized rows can be reused for another file.
+  function syncRowLabels() {
+    for (const row of scrollElement?.querySelectorAll<HTMLElement>('[role="treeitem"]') ?? []) {
+      const file = fileByTreePath.get(row.dataset.itemPath ?? "");
+      if (!file) continue;
+      const label = rowLabel(file);
+      if (row.getAttribute("aria-label") !== label) row.setAttribute("aria-label", label);
+    }
   }
 
   function syncScrollMetrics() {
@@ -372,10 +304,6 @@
   }
 
   function handleSelectionChange(selectedPaths: readonly string[]) {
-    if (syncingSelection) {
-      return;
-    }
-
     const selectedFiles = selectedPaths
       .map((path) => fileByTreePath.get(path))
       .filter((file): file is ChangedFile => Boolean(file));
@@ -386,32 +314,6 @@
 
     if (file) {
       onSelectFile(toCommitFile(file), selectedFiles);
-    }
-  }
-
-  function syncSelection(currentTree: FileTree, selectedPaths: readonly string[]) {
-    const currentSelectedPaths = currentTree.getSelectedPaths();
-
-    if (
-      currentSelectedPaths.length === selectedPaths.length &&
-      currentSelectedPaths.every((path) => selectedPaths.includes(path))
-    ) {
-      return;
-    }
-
-    syncingSelection = true;
-    try {
-      for (const currentSelectedPath of currentSelectedPaths) {
-        currentTree.getItem(currentSelectedPath)?.deselect();
-      }
-
-      for (const nextSelectedPath of selectedPaths) {
-        currentTree.getItem(nextSelectedPath)?.select();
-      }
-    } finally {
-      queueMicrotask(() => {
-        syncingSelection = false;
-      });
     }
   }
 
@@ -437,7 +339,8 @@
   }
 
   function statusFor(file: ChangedFile): GitStatus {
-    const status = statusLabel(file);
+    if (isUnmerged(file)) return "modified";
+    const status = actionLabel === "Unstage" ? file.indexStatus : file.worktreeStatus;
 
     switch (status) {
       case "A":
@@ -447,7 +350,7 @@
       case "R":
       case "C":
         return "renamed";
-      case "U":
+      case "?":
         return "untracked";
       default:
         return "modified";
@@ -461,26 +364,22 @@
     };
   }
 
-  function statusLabel(file: ChangedFile) {
-    if (file.indexStatus === "?" || file.worktreeStatus === "?") {
-      return "U";
-    }
-
-    return file.worktreeStatus !== "." ? file.worktreeStatus || "?" : file.indexStatus || "?";
+  function actionTitle(file: ChangedFile) {
+    return isUnmerged(file) ? `Stage resolution for ${file.path}` : `${actionLabel} ${file.path}`;
   }
 </script>
 
-<div class="relative h-full min-h-0 w-full overflow-hidden" role="group" aria-label={`${actionLabel} files`} oncontextmenu={handleContextMenu} onkeydown={handleTreeKeydown}>
+<div class="relative h-full min-h-0 w-full overflow-hidden" role="group" aria-label={`${actionLabel} files`}>
   <div bind:this={host} class="h-full min-h-0 w-full overflow-hidden" style={`--gitgui-tree-row-margin-right: ${13 + (treeHasOverflow ? scrollbarGutter : 0)}px; --trees-bg-override: var(--app-theme-sidebar); --trees-fg-override: var(--app-theme-sidebar-foreground); --trees-fg-muted-override: var(--app-theme-sidebar-muted-foreground); --trees-border-color-override: var(--app-theme-sidebar-border); --trees-bg-muted-override: var(--app-theme-panel-row-hover); --trees-selected-bg-override: var(--app-theme-panel-row-selected); --trees-selected-fg-override: var(--app-theme-sidebar-foreground); --trees-accent-override: var(--app-theme-accent); --trees-focus-ring-color-override: var(--app-theme-focus); --trees-status-added-override: var(--app-theme-diff-addition); --trees-status-deleted-override: var(--app-theme-diff-deletion); --trees-status-modified-override: var(--app-theme-status-modified); --trees-status-renamed-override: var(--app-theme-status-renamed); --trees-status-untracked-override: var(--app-theme-diff-addition); --trees-status-ignored-override: var(--app-theme-text-subtle); --trees-border-radius-override: 4px; --trees-font-family-override: inherit; --trees-font-size-override: 13px; --trees-padding-inline-override: 3px; --trees-item-padding-x-override: 3px; --trees-item-row-gap-override: 6px; --trees-level-gap-override: 0px; --trees-icon-width-override: 18px; --trees-item-height: 28px;`}></div>
 
   <div class="pointer-events-none absolute inset-0 overflow-hidden">
     {#each treeFiles as entry, index (entry.path)}
       <button
-        aria-label={`${actionLabel} ${entry.file.path}`}
+        aria-label={actionTitle(entry.file)}
         class="pointer-events-auto absolute inline-flex h-7 w-7 items-center justify-center rounded bg-[var(--app-theme-sidebar)] text-[var(--app-theme-text-muted)] transition-colors hover:bg-[var(--app-theme-panel-row-hover)] hover:text-[var(--app-theme-accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-theme-focus)] disabled:cursor-not-allowed disabled:opacity-40"
         disabled={disabled}
         style={`top: ${index * 28 - scrollTop}px; right: ${treeHasOverflow ? scrollbarGutter : 0}px`}
-        title={`${actionLabel} ${entry.file.path}`}
+        title={actionTitle(entry.file)}
         type="button"
         onclick={() => onAction(entry.file)}
       >

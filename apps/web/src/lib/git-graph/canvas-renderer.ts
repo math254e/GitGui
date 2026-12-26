@@ -1,9 +1,8 @@
-import type { CommitGraph, CommitInfo } from "$lib/types/repository";
+import type { CommitGraph } from "@gitgui/contracts";
 import type { GraphRenderIndex } from "./viewport";
 
 export type GitGraphCanvasOptions = {
   graph: CommitGraph;
-  commits: CommitInfo[];
   index: GraphRenderIndex;
   headHash: string | null;
   hasWorkingTreeRow: boolean;
@@ -100,17 +99,9 @@ export function drawGitGraphCanvas(canvas: HTMLCanvasElement, options: GitGraphC
 
   drawWorkingTreeConnection(context, positions, options, top, bottom);
 
-  const firstVisibleRow = Math.max(
-    1,
-    Math.floor(top / options.rowHeight) - Number(options.hasWorkingTreeRow) + 1,
-  );
-  const lastVisibleRow = Math.min(
-    options.graph.commits.length,
-    Math.ceil(bottom / options.rowHeight) - Number(options.hasWorkingTreeRow) + 1,
-  );
-
-  for (const position of options.index.rows.slice(Math.max(0, firstVisibleRow - 1), lastVisibleRow)) {
-    if (position.row < firstVisibleRow || position.row > lastVisibleRow) {
+  const lastVisibleRow = Math.min(options.graph.commits.length, lastRow);
+  for (const position of options.index.rows.slice(firstRow - 1, lastVisibleRow)) {
+    if (position.row < firstRow || position.row > lastVisibleRow) {
       continue;
     }
 

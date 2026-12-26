@@ -1,13 +1,19 @@
 import { scopedRepositoryKey, sameRepository, type ScopedRepositoryRef } from "./repository.ts";
-import { CheckoutAlreadyOpenError, closeRepositoryTab, openRepositoryTab, removeEnvironmentTabs, selectRepositoryTab, switchRepositoryTab, type RepositoryTabs } from "./tabs.ts";
+import { CheckoutAlreadyOpenError, closeRepositoryTab, openRepositoryTab, removeEnvironmentTabs, selectRepositoryTab, switchRepositoryTab, type RepositoryTab, type RepositoryTabs } from "./tabs.ts";
+
+interface PendingTransition {
+  readonly tabId: string;
+  readonly environmentId: string;
+  readonly source?: RepositoryTab;
+  reservedCheckout?: string;
+}
 
 /** Application-owned tab transitions. Remote preparation never holds the commit queue. */
 export class WorkspaceTabCoordinator {
   private stateValue: RepositoryTabs;
   private queue: Promise<void> = Promise.resolve();
-  private readonly reservations = new Map<string, { tabId: string; environmentId: string; sourceEnvironmentId?: string; sourceTabId?: string }>();
-  private readonly revisions = new Map<string, number>();
-  private readonly environmentRevisions = new Map<string, number>();
+  // Object identity keeps stale operations invalid even if a tab ID is reused.
+  private readonly pending = new Set<PendingTransition>();
   private disposed = false;
   private readonly listeners = new Set<(state: RepositoryTabs) => void>();
 
@@ -57,8 +63,7 @@ export class WorkspaceTabCoordinator {
     });
   }
   close(tabId: string): Promise<void> {
-    this.bump(tabId);
-    this.releaseReservations((reservation) => reservation.tabId === tabId || reservation.sourceTabId === tabId);
+    this.invalidateTab(tabId);
     return this.commit((state) => closeRepositoryTab(state, tabId));
   }
   /** A delayed repository operation may close only the checkout it captured. */
@@ -67,17 +72,19 @@ export class WorkspaceTabCoordinator {
     return this.commit((state) => {
       const tab = state.tabs.find((candidate) => candidate.tabId === tabId);
       if (!tab || !sameRepository(tab.target, expected)) return state;
-      this.bump(tabId);
-      this.releaseReservations((reservation) => reservation.sourceTabId === tabId);
+      this.invalidateTab(tabId);
       return closeRepositoryTab(state, tabId);
     });
   }
   removeEnvironment(environmentId: string): Promise<void> {
-    this.environmentRevisions.set(environmentId, (this.environmentRevisions.get(environmentId) ?? 0) + 1);
-    this.releaseReservations((reservation) => reservation.environmentId === environmentId || reservation.sourceEnvironmentId === environmentId);
+    for (const operation of this.pending) {
+      if (operation.environmentId === environmentId || operation.source?.target.environmentId === environmentId) {
+        this.pending.delete(operation);
+      }
+    }
     return this.commit((state) => removeEnvironmentTabs(state, environmentId));
   }
-  dispose(): void { this.disposed = true; this.reservations.clear(); this.listeners.clear(); }
+  dispose(): void { this.disposed = true; this.pending.clear(); this.listeners.clear(); }
 
   /** resolve canonicalizes a path; prepare loads data without publishing the tab. */
   async open(tabId: string, environmentId: string, resolve: () => Promise<ScopedRepositoryRef>, prepare: (target: ScopedRepositoryRef) => Promise<void>, origin?: { tabId: string; target: ScopedRepositoryRef }, signal?: AbortSignal): Promise<void> {
@@ -86,41 +93,46 @@ export class WorkspaceTabCoordinator {
   async switch(tabId: string, environmentId: string, resolve: () => Promise<ScopedRepositoryRef>, prepare: (target: ScopedRepositoryRef) => Promise<void>, signal?: AbortSignal): Promise<void> {
     await this.transition(tabId, environmentId, resolve, prepare, true, undefined, signal);
   }
-  private bump(tabId: string): number {
-    this.releaseReservations((reservation) => reservation.tabId === tabId || reservation.sourceTabId === tabId);
-    const revision = (this.revisions.get(tabId) ?? 0) + 1; this.revisions.set(tabId, revision); return revision;
+  private invalidateTab(tabId: string): void {
+    for (const operation of this.pending) {
+      if (operation.tabId === tabId || operation.source?.tabId === tabId) this.pending.delete(operation);
+    }
   }
-  private releaseReservations(predicate: (reservation: { tabId: string; environmentId: string; sourceEnvironmentId?: string; sourceTabId?: string }) => boolean): void {
-    for (const [key, reservation] of this.reservations) if (predicate(reservation)) this.reservations.delete(key);
-  }
-  private async transition(tabId: string, environmentId: string, resolve: () => Promise<ScopedRepositoryRef>, prepare: (target: ScopedRepositoryRef) => Promise<void>, switching: boolean, origin?: { tabId: string; target: ScopedRepositoryRef }, signal?: AbortSignal): Promise<void> {
-    const source = switching ? this.stateValue.tabs.find((tab) => tab.tabId === tabId) : undefined;
+  private async transition(tabId: string, environmentId: string, resolve: () => Promise<ScopedRepositoryRef>, prepare: (target: ScopedRepositoryRef) => Promise<void>, switching: boolean, origin?: RepositoryTab, signal?: AbortSignal): Promise<void> {
+    // Resolving a path can create or register a repository on the server.
+    if (signal?.aborted || this.disposed) throw new Error("Workspace operation is no longer current.");
+    const source = switching ? this.stateValue.tabs.find((tab) => tab.tabId === tabId) : origin;
     if (switching && !source) throw new Error("Tab is no longer open.");
-    if (origin && !this.stateValue.tabs.some((tab) => tab.tabId === origin.tabId && sameRepository(tab.target, origin.target))) throw new Error("The source tab has changed.");
-    const revision = this.bump(tabId);
-    const originRevision = origin ? this.revisions.get(origin.tabId) ?? 0 : 0;
-    const originEnvironmentRevision = origin ? this.environmentRevisions.get(origin.target.environmentId) ?? 0 : 0;
-    const environmentRevision = this.environmentRevisions.get(environmentId) ?? 0;
-    const sourceEnvironmentRevision = source ? this.environmentRevisions.get(source.target.environmentId) ?? 0 : 0;
-    const valid = () => !signal?.aborted && !this.disposed && this.revisions.get(tabId) === revision && (this.environmentRevisions.get(environmentId) ?? 0) === environmentRevision && (!source || ((this.environmentRevisions.get(source.target.environmentId) ?? 0) === sourceEnvironmentRevision && this.stateValue.tabs.some((tab) => tab.tabId === tabId && sameRepository(tab.target, source.target)))) && (!origin || ((this.environmentRevisions.get(origin.target.environmentId) ?? 0) === originEnvironmentRevision && (this.revisions.get(origin.tabId) ?? 0) === originRevision && this.stateValue.tabs.some((tab) => tab.tabId === origin.tabId && sameRepository(tab.target, origin.target))));
-    const target = await resolve();
-    if (target.environmentId !== environmentId) throw new Error("Resolved checkout belongs to another environment.");
-    if (!valid()) throw new Error("Workspace operation is no longer current.");
-    if (switching && source && sameRepository(source.target, target)) return;
-    const key = scopedRepositoryKey(target);
-    if (this.reservations.has(key) || this.stateValue.tabs.some((tab) => sameRepository(tab.target, target))) throw new CheckoutAlreadyOpenError();
-    const reservation = { tabId, environmentId, sourceEnvironmentId: source?.target.environmentId ?? origin?.target.environmentId, sourceTabId: origin?.tabId };
-    this.reservations.set(key, reservation);
-    const releaseOnAbort = () => { if (this.reservations.get(key) === reservation) this.reservations.delete(key); };
-    signal?.addEventListener("abort", releaseOnAbort, { once: true });
-    if (signal?.aborted) releaseOnAbort();
+    const sourceIsCurrent = () => !source || this.stateValue.tabs.some((tab) =>
+      tab.tabId === source.tabId && sameRepository(tab.target, source.target));
+    if (origin && !sourceIsCurrent()) throw new Error("The source tab has changed.");
+
+    this.invalidateTab(tabId);
+    const operation: PendingTransition = { tabId, environmentId, source };
+    this.pending.add(operation);
+    const valid = () => !signal?.aborted && !this.disposed && this.pending.has(operation) && sourceIsCurrent();
+    const release = () => { this.pending.delete(operation); };
+    signal?.addEventListener("abort", release, { once: true });
     try {
+      const target = await resolve();
+      if (target.environmentId !== environmentId) throw new Error("Resolved checkout belongs to another environment.");
+      if (!valid()) throw new Error("Workspace operation is no longer current.");
+      if (switching && source && sameRepository(source.target, target)) return;
+      const key = scopedRepositoryKey(target);
+      if ([...this.pending].some((other) => other.reservedCheckout === key) ||
+          this.stateValue.tabs.some((tab) => sameRepository(tab.target, target))) {
+        throw new CheckoutAlreadyOpenError();
+      }
+      operation.reservedCheckout = key;
       await prepare(target);
       await this.commit((state) => {
         if (!valid()) throw new Error("Workspace operation is no longer current.");
         return switching ? switchRepositoryTab(state, tabId, target) : openRepositoryTab(state, { tabId, target });
       }, valid);
-    } finally { signal?.removeEventListener("abort", releaseOnAbort); releaseOnAbort(); }
+    } finally {
+      signal?.removeEventListener("abort", release);
+      release();
+    }
   }
 }
 

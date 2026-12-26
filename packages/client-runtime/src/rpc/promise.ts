@@ -25,11 +25,16 @@ import type {
   GitTagApplyFetchParams,
   GitBranchRenameParams,
   GitBranchDeleteParams,
+  GitBranchRestoreParams,
   GitWorktreeRemoveParams,
   GitWorktreeCreateParams,
   GitBranchSwitchParams,
   GitCommitParams,
+  GitCommitCheckoutParams,
+  GitStashBefore,
   GitDiscardParams,
+  GitConflictReviewParams,
+  GitConflictResolveParams,
   GitHunkPreviewParams,
   GitStashPushParams,
   GitStashPushSelectedParams,
@@ -51,7 +56,7 @@ import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";
 
 import { GitGuiClientError } from "./errors.ts";
-import { OrderedEventBus, type SequenceGapListener } from "./events.ts";
+import { OrderedEventBus, type SequenceGapListener, type Unsubscribe } from "./events.ts";
 import {
   GitGuiRpcError,
   type GitGuiRpcMethod,
@@ -60,7 +65,6 @@ import {
 } from "./protocol.ts";
 import type { SequenceGap } from "./session.ts";
 
-export type Unsubscribe = () => void;
 export type StateListener = (change: { previous: string; current: string; error?: Error }) => void;
 
 export interface GitGuiClientOptions {
@@ -88,9 +92,7 @@ const toClientError = (error: unknown): GitGuiClientError => {
       ...(error.requestId === undefined ? {} : { requestId: error.requestId }),
     });
   }
-  return new GitGuiClientError(error instanceof Error ? error.message : String(error), {
-    code: "client_error",
-  });
+  return new GitGuiClientError(error instanceof Error ? error.message : String(error));
 };
 
 /**
@@ -259,10 +261,7 @@ export class GitGuiClient {
   }
 
   commit(params: GitCommitParams) {
-    return this.call("git.commit", {
-      ...params,
-      repositoryId: assertRepositoryId(params.repositoryId),
-    });
+    return this.call("git.commit", repositoryParams(params));
   }
 
   getCommitFiles(repositoryId: string, commitHash: string) {
@@ -279,24 +278,15 @@ export class GitGuiClient {
   }
 
   getCommitWorkingTreeFileDiff(params: CommitWorkingTreeFileDiffParams, signal?: AbortSignal) {
-    return this.call("git.commit_working_tree_file_diff", {
-      ...params,
-      repositoryId: assertRepositoryId(params.repositoryId),
-    }, signal);
+    return this.call("git.commit_working_tree_file_diff", repositoryParams(params), signal);
   }
 
   getCommitFileDiff(params: CommitFileDiffParams, signal?: AbortSignal) {
-    return this.call("git.commit_file_diff", {
-      ...params,
-      repositoryId: assertRepositoryId(params.repositoryId),
-    }, signal);
+    return this.call("git.commit_file_diff", repositoryParams(params), signal);
   }
 
   getWorkingTreeFileDiff(params: WorkingTreeFileDiffParams, signal?: AbortSignal): Promise<FileDiffResult> {
-    return this.call("git.working_tree_file_diff", {
-      ...params,
-      repositoryId: assertRepositoryId(params.repositoryId),
-    }, signal);
+    return this.call("git.working_tree_file_diff", repositoryParams(params), signal);
   }
 
   prefetchCommitFiles(repositoryId: string, commitHashes: string[], signal?: AbortSignal) {
@@ -307,24 +297,23 @@ export class GitGuiClient {
   }
 
   prefetchCommitDiffs(params: PrefetchCommitDiffsParams, signal?: AbortSignal) {
-    return this.call("git.prefetch_commit_diffs", {
-      ...params,
-      repositoryId: assertRepositoryId(params.repositoryId),
-    }, signal);
+    return this.call("git.prefetch_commit_diffs", repositoryParams(params), signal);
+  }
+
+  reviewConflict(params: GitConflictReviewParams, signal?: AbortSignal) {
+    return this.call("git.conflict.review", repositoryParams(params), signal);
+  }
+
+  resolveConflict(params: GitConflictResolveParams) {
+    return this.call("git.conflict.resolve", repositoryParams(params));
   }
 
   getHunkPreview(params: GitHunkPreviewParams, signal?: AbortSignal) {
-    return this.call("git.hunk_preview", {
-      ...params,
-      repositoryId: assertRepositoryId(params.repositoryId),
-    }, signal);
+    return this.call("git.hunk_preview", repositoryParams(params), signal);
   }
 
   applyHunks(params: GitApplyHunksParams) {
-    return this.call("git.apply_hunks", {
-      ...params,
-      repositoryId: assertRepositoryId(params.repositoryId),
-    });
+    return this.call("git.apply_hunks", repositoryParams(params));
   }
 
   previewDiscard(repositoryId: string, paths: string[]) {
@@ -335,10 +324,7 @@ export class GitGuiClient {
   }
 
   discard(params: GitDiscardParams) {
-    return this.call("git.discard", {
-      ...params,
-      repositoryId: assertRepositoryId(params.repositoryId),
-    });
+    return this.call("git.discard", repositoryParams(params));
   }
 
   getAmendInfo(repositoryId: string) {
@@ -348,18 +334,15 @@ export class GitGuiClient {
   }
 
   amend(params: GitAmendParams) {
-    return this.call("git.amend", {
-      ...params,
-      repositoryId: assertRepositoryId(params.repositoryId),
-    });
+    return this.call("git.amend", repositoryParams(params));
   }
 
   fetch(repositoryId: string) {
     return this.call("git.fetch", { repositoryId: assertRepositoryId(repositoryId) });
   }
 
-  pull(repositoryId: string) {
-    return this.call("git.pull", { repositoryId: assertRepositoryId(repositoryId) });
+  pull(repositoryId: string, stashBefore?: GitStashBefore) {
+    return this.call("git.pull", { repositoryId: assertRepositoryId(repositoryId), ...(stashBefore && { stashBefore }) });
   }
 
   push(repositoryId: string) {
@@ -367,11 +350,11 @@ export class GitGuiClient {
   }
 
   pullBranch(params: GitBranchSyncParams) {
-    return this.call("git.branch.pull", { ...params, repositoryId: assertRepositoryId(params.repositoryId) });
+    return this.call("git.branch.pull", repositoryParams(params));
   }
 
   pushBranch(params: GitBranchSyncParams) {
-    return this.call("git.branch.push", { ...params, repositoryId: assertRepositoryId(params.repositoryId) });
+    return this.call("git.branch.push", repositoryParams(params));
   }
 
   listBranches(repositoryId: string) {
@@ -379,49 +362,43 @@ export class GitGuiClient {
   }
 
   createBranch(params: GitBranchCreateParams) {
-    return this.call("git.branch.create", {
-      ...params,
-      repositoryId: assertRepositoryId(params.repositoryId),
-    });
+    return this.call("git.branch.create", repositoryParams(params));
   }
 
-  checkoutCommit(params: CommitFilesParams) {
-    return this.call("git.commit.checkout", { ...params, repositoryId: assertRepositoryId(params.repositoryId) });
+  checkoutCommit(params: GitCommitCheckoutParams) {
+    return this.call("git.commit.checkout", repositoryParams(params));
   }
 
   createTag(params: GitTagCreateParams) {
-    return this.call("git.tag.create", { ...params, repositoryId: assertRepositoryId(params.repositoryId) });
+    return this.call("git.tag.create", repositoryParams(params));
   }
 
   deleteTag(params: GitTagDeleteParams) {
-    return this.call("git.tag.delete", { ...params, repositoryId: assertRepositoryId(params.repositoryId) });
+    return this.call("git.tag.delete", repositoryParams(params));
   }
 
   checkoutTag(params: GitTagTargetParams) {
-    return this.call("git.tag.checkout", { ...params, repositoryId: assertRepositoryId(params.repositoryId) });
+    return this.call("git.tag.checkout", repositoryParams(params));
   }
 
   pushTag(params: GitTagTargetParams) {
-    return this.call("git.tag.push", { ...params, repositoryId: assertRepositoryId(params.repositoryId) });
+    return this.call("git.tag.push", repositoryParams(params));
   }
 
   getTagDetails(params: GitTagTargetParams, signal?: AbortSignal) {
-    return this.call("git.tag.details", { ...params, repositoryId: assertRepositoryId(params.repositoryId) }, signal);
+    return this.call("git.tag.details", repositoryParams(params), signal);
   }
 
   applyFetchedTags(params: GitTagApplyFetchParams) {
-    return this.call("git.tag.apply_fetch", { ...params, repositoryId: assertRepositoryId(params.repositoryId) });
+    return this.call("git.tag.apply_fetch", repositoryParams(params));
   }
 
   switchBranch(params: GitBranchSwitchParams) {
-    return this.call("git.branch.switch", {
-      ...params,
-      repositoryId: assertRepositoryId(params.repositoryId),
-    });
+    return this.call("git.branch.switch", repositoryParams(params));
   }
 
   renameBranch(params: GitBranchRenameParams) {
-    return this.call("git.branch.rename", { ...params, repositoryId: assertRepositoryId(params.repositoryId) });
+    return this.call("git.branch.rename", repositoryParams(params));
   }
 
   inspectIntegration(repositoryId: string) {
@@ -429,15 +406,15 @@ export class GitGuiClient {
   }
 
   reviewIntegration(params: GitIntegrationReviewParams) {
-    return this.call("git.integration.review", { ...params, repositoryId: assertRepositoryId(params.repositoryId) });
+    return this.call("git.integration.review", repositoryParams(params));
   }
 
   startIntegration(params: GitIntegrationStartParams) {
-    return this.call("git.integration.start", { ...params, repositoryId: assertRepositoryId(params.repositoryId) });
+    return this.call("git.integration.start", repositoryParams(params));
   }
 
   recoverIntegration(params: GitIntegrationRecoverParams) {
-    return this.call("git.integration.recover", { ...params, repositoryId: assertRepositoryId(params.repositoryId) });
+    return this.call("git.integration.recover", repositoryParams(params));
   }
 
   reviewRewritePush(repositoryId: string) {
@@ -445,19 +422,23 @@ export class GitGuiClient {
   }
 
   pushRewrite(params: GitRewritePushParams) {
-    return this.call("git.rewrite_push.execute", { ...params, repositoryId: assertRepositoryId(params.repositoryId) });
+    return this.call("git.rewrite_push.execute", repositoryParams(params));
   }
 
   deleteBranch(params: GitBranchDeleteParams) {
-    return this.call("git.branch.delete", { ...params, repositoryId: assertRepositoryId(params.repositoryId) });
+    return this.call("git.branch.delete", repositoryParams(params));
+  }
+
+  restoreBranch(params: GitBranchRestoreParams) {
+    return this.call("git.branch.restore", repositoryParams(params));
   }
 
   removeWorktree(params: GitWorktreeRemoveParams) {
-    return this.call("git.worktree.remove", { ...params, repositoryId: assertRepositoryId(params.repositoryId) });
+    return this.call("git.worktree.remove", repositoryParams(params));
   }
 
   createWorktree(params: GitWorktreeCreateParams) {
-    return this.call("git.worktree.create", { ...params, repositoryId: assertRepositoryId(params.repositoryId) });
+    return this.call("git.worktree.create", repositoryParams(params));
   }
 
   stashPush(params: GitStashPushParams) {
@@ -508,6 +489,10 @@ export class GitGuiClient {
   getStashFileDiff(params: GitStashFileDiffParams, signal?: AbortSignal) {
     return this.call("git.stash.file_diff", { ...stashTargetParams(params), filePath: params.filePath }, signal);
   }
+}
+
+function repositoryParams<T extends { repositoryId: string }>(params: T): T {
+  return { ...params, repositoryId: assertRepositoryId(params.repositoryId) };
 }
 
 function stashTargetParams(params: GitStashTargetParams): GitStashTargetParams {

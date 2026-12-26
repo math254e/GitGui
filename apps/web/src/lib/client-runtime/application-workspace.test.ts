@@ -42,20 +42,17 @@ describe("application workspace", () => {
     expect(f.controller.state.tabs).toHaveLength(0);
     f.controller.dispose();
   });
-  it.each(["open", "switch"] as const)("refreshes the catalog when a registered path completes after a cancelled %s", async (mode) => {
+  it("refreshes the catalog when a registered path completes after a cancelled open", async () => {
     const f = setup(); await f.controller.start();
-    if (mode === "switch") await f.controller.open({ environmentId: "a", repositoryId: "source" });
     let release!: (result: { repository: { id: string } }) => void;
     f.workspaces.a.client.openRepository.mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }));
     const abort = new AbortController();
-    const source = f.controller.state.tabs[0];
-    const pending = mode === "open" ? f.controller.openPath("a", "/new", undefined, abort.signal)
-      : f.controller.switchPath(source.tabId, "/new", source.target, abort.signal);
+    const pending = f.controller.openPath("a", "/new", undefined, abort.signal);
     await vi.waitFor(() => expect(release).toBeDefined());
     abort.abort(); release({ repository: { id: "new" } });
     await expect(pending).rejects.toThrow("no longer current");
     expect(f.runtime.refreshEnvironmentCatalog).toHaveBeenCalledWith("a");
-    expect(f.controller.state.tabs.map((tab) => tab.target.repositoryId)).toEqual(mode === "open" ? [] : ["source"]);
+    expect(f.controller.state.tabs).toEqual([]);
     f.controller.dispose();
   });
   it("resolves Windows extended catalog paths without requiring repository registration", async () => {
@@ -64,7 +61,7 @@ describe("application workspace", () => {
     await f.controller.start();
     await f.controller.openPath("a", "D:/repo/linked");
     expect(f.workspaces.a.client.openRepository).not.toHaveBeenCalled();
-    expect(f.workspaces.a.client.getRepositorySnapshot).toHaveBeenCalledWith("linked");
+    expect(f.workspaces.a.client.getRepositorySnapshot.mock.calls.map(([id]) => id)).toEqual(["linked"]);
     expect(f.controller.state.tabs[0].target.repositoryId).toBe("linked");
     f.controller.dispose();
   });
@@ -146,7 +143,8 @@ describe("application workspace", () => {
     await vi.waitFor(() => expect(release).toBeDefined());
     abort.abort(); release({ repository: { id: "same" } });
     await expect(pending).rejects.toThrow("no longer current");
-    expect(f.controller.state.tabs[0].target).toEqual(old);
+    if (action === "switchPath") expect(f.runtime.refreshEnvironmentCatalog).toHaveBeenCalledWith("a");
+    expect(f.controller.state.tabs).toEqual([{ tabId, target: old }]);
     await f.controller.switch(tabId, target, old);
     expect(f.controller.state.tabs[0].target).toEqual(target);
     f.controller.dispose();

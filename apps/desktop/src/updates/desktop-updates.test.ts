@@ -1,28 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { DesktopUpdates, type UpdateEngine, type UpdateEngineEvents, type UpdateLifecycle } from "./desktop-updates.js";
-
-function deferred() {
-  let resolve!: () => void;
-  let reject!: (error: Error) => void;
-  const promise = new Promise<void>((yes, no) => { resolve = yes; reject = no; });
-  return { promise, resolve, reject };
-}
-
-function harness(overrides: Partial<UpdateEngine> = {}, lifecycleOverrides: Partial<UpdateLifecycle> = {}, disabledReason?: string) {
-  let events!: UpdateEngineEvents;
-  const unsubscribe = vi.fn();
-  const engine: UpdateEngine = {
-    configure: vi.fn(), subscribe: (callbacks) => { events = callbacks; return unsubscribe; },
-    check: vi.fn(async () => { events.available({ version: "1.2.0", releaseNotes: "<p>A useful fix</p>" }); }),
-    download: vi.fn(async () => { events.progress(42.9); events.downloaded({ version: "1.2.0" }); }),
-    install: vi.fn(), cancelDownload: vi.fn(), ...overrides,
-  };
-  const lifecycle: UpdateLifecycle = { stopForInstall: vi.fn(async () => {}), recoverFromInstall: vi.fn(async () => {}), ...lifecycleOverrides };
-  const updates = new DesktopUpdates(engine, lifecycle, { currentVersion: "1.1.0", disabledReason,
-    releaseBaseUrl: "https://github.com/math254e/GitGui/releases" });
-  updates.start();
-  return { updates, engine, lifecycle, unsubscribe, get events() { return events; } };
-}
+import { updateHarness as harness } from "../../test/update-harness.js";
 
 afterEach(() => vi.useRealTimers());
 
@@ -44,7 +21,7 @@ describe("desktop update lifecycle (adapted from T3 DesktopUpdates tests)", () =
   });
 
   it("does not configure or check when disabled and rejects actions", async () => {
-    const h = harness({}, {}, "Use the AppImage build.");
+    const h = harness({}, {}, { disabledReason: "Use the AppImage build." });
     expect(h.engine.configure).not.toHaveBeenCalled();
     expect(await h.updates.check()).toMatchObject({ phase: "disabled" });
     expect((await h.updates.download()).accepted).toBe(false);
@@ -79,7 +56,9 @@ describe("desktop update lifecycle (adapted from T3 DesktopUpdates tests)", () =
     expect(h.updates.status).toMatchObject({ phase: "downloaded", downloadedVersion: "1.2.0", releaseNotes: "Updated A notes" });
     h.engine.check = async () => { throw new Error("https://user:private@feed.test?token=private"); };
     await h.updates.check();
-    expect(h.updates.status).toMatchObject({ phase: "downloaded", downloadedVersion: "1.2.0" });
+    expect(h.updates.status).toMatchObject({ phase: "downloaded", downloadedVersion: "1.2.0",
+      version: "1.2.0", availableVersion: "1.2.0", releaseNotes: "Updated A notes", downloadPercent: 100,
+      releaseUrl: "https://github.com/math254e/GitGui/releases/tag/v1.2.0", message: undefined, errorContext: undefined });
     expect(JSON.stringify(h.updates.status)).not.toContain("private");
     h.engine.check = async () => { h.events.available({ version: "1.3.0", releaseNotes: "B release" }); };
     await h.updates.check();
@@ -120,7 +99,7 @@ describe("desktop update lifecycle (adapted from T3 DesktopUpdates tests)", () =
   });
 
   it("serializes downloads and checks, rejects stale installs, and holds the install reservation", async () => {
-    const download = deferred();
+    const download = Promise.withResolvers<void>();
     const h = harness({ download: () => download.promise });
     await h.updates.check();
     const pending = h.updates.download();
@@ -141,7 +120,7 @@ describe("desktop update lifecycle (adapted from T3 DesktopUpdates tests)", () =
   it.each(["matching", "replacement", "failed"])("revalidates a confirmed install after a %s background check", async (outcome) => {
     const h = harness();
     await h.updates.check(); await h.updates.download();
-    const checked = deferred();
+    const checked = Promise.withResolvers<void>();
     h.engine.check = async () => {
       await checked.promise;
       if (outcome === "failed") throw new Error("feed unavailable");
@@ -164,7 +143,7 @@ describe("desktop update lifecycle (adapted from T3 DesktopUpdates tests)", () =
     vi.useFakeTimers();
     const h = harness();
     await h.updates.check(); await h.updates.download();
-    const checked = deferred();
+    const checked = Promise.withResolvers<void>();
     h.engine.check = async () => { await checked.promise; h.events.available({ version: "1.2.0" }); };
     const checking = h.updates.check();
     let finished = false;
@@ -182,7 +161,7 @@ describe("desktop update lifecycle (adapted from T3 DesktopUpdates tests)", () =
   it("releases waiting confirmations on disposal without installing", async () => {
     const h = harness();
     await h.updates.check(); await h.updates.download();
-    const checked = deferred();
+    const checked = Promise.withResolvers<void>();
     h.engine.check = () => checked.promise;
     const checking = h.updates.check();
     const installing = h.updates.install("1.2.0");
@@ -195,7 +174,7 @@ describe("desktop update lifecycle (adapted from T3 DesktopUpdates tests)", () =
   it("admits only one of two confirmations waiting for the same check", async () => {
     const h = harness();
     await h.updates.check(); await h.updates.download();
-    const checked = deferred();
+    const checked = Promise.withResolvers<void>();
     h.engine.check = async () => { await checked.promise; h.events.available({ version: "1.2.0" }); };
     const checking = h.updates.check();
     expect((await h.updates.install()).accepted).toBe(false);
@@ -209,7 +188,7 @@ describe("desktop update lifecycle (adapted from T3 DesktopUpdates tests)", () =
   });
 
   it("does not install when local Git work cannot drain, and recovers before releasing the action", async () => {
-    const recovery = deferred();
+    const recovery = Promise.withResolvers<void>();
     const h = harness({}, { stopForInstall: async () => { throw new Error("busy"); }, recoverFromInstall: () => recovery.promise });
     await h.updates.check(); await h.updates.download();
     const installing = h.updates.install();
@@ -224,7 +203,7 @@ describe("desktop update lifecycle (adapted from T3 DesktopUpdates tests)", () =
   });
 
   it("ignores unrelated updater errors while Git work is still draining", async () => {
-    const preparation = deferred();
+    const preparation = Promise.withResolvers<void>();
     const h = harness({}, { stopForInstall: () => preparation.promise });
     await h.updates.check(); await h.updates.download();
     const installing = h.updates.install();
@@ -252,7 +231,7 @@ describe("desktop update lifecycle (adapted from T3 DesktopUpdates tests)", () =
   });
 
   it("handles an asynchronous installer error once while retaining its reservation through recovery", async () => {
-    const recovery = deferred();
+    const recovery = Promise.withResolvers<void>();
     const h = harness({}, { recoverFromInstall: () => recovery.promise });
     await h.updates.check(); await h.updates.download(); await h.updates.install();
     h.events.error(new Error("failed")); h.events.error(new Error("duplicate"));

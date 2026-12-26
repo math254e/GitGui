@@ -1,15 +1,14 @@
 //! Reviewed stash mutations. Refresh is deliberately separate from the receipt.
 //! The server must serialize these with its common-repository mutation lock.
 use super::{
-    command::{git_command, GitCommand, GitError},
-    stash::{is_oid, resolve_stash, StashEncoding, StashError, StashLayout, StashTarget},
+    command::{git_command, run_raw, GitCommand, GitError},
+    integration::has_operation_marker,
+    stash::{
+        is_oid, resolve_stash, resolve_stash_oid, StashEncoding, StashError, StashLayout,
+        StashTarget, TreeEntry as Entry,
+    },
 };
-use std::{
-    fs,
-    io::{BufRead, BufReader, Write},
-    path::Path,
-    process::Stdio,
-};
+use std::{fs, path::Path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StashMutationOutcome {
@@ -98,11 +97,7 @@ impl StashMutationReceipt {
 }
 
 fn invalid(message: &'static str) -> GitError {
-    GitError {
-        message: message.into(),
-        stderr: String::new(),
-        status: None,
-    }
+    super::stash::invalid(message)
 }
 
 fn git(root: &str, args: &[&str]) -> Result<String, GitError> {
@@ -123,33 +118,14 @@ fn bytes(
     command
         .current_dir(root)
         .args(["--no-replace-objects", "--literal-pathspecs"])
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .args(args);
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index);
     }
-    let mut child = command
-        .spawn()
-        .map_err(|_| invalid("Could not start Git for stash action"))?;
-    if let Some(input) = input {
-        let result = child
-            .stdin
-            .take()
-            .ok_or_else(|| invalid("Git input is unavailable"))?
-            .write_all(input);
-        if result.is_err() {
-            // Always reap the process, even if it refused input early.
-            drop(child.stdin.take());
-            let _ = child.wait_with_output();
-            return Err(invalid("Could not provide stash action input to Git"));
-        }
-    }
-    drop(child.stdin.take());
-    let output = child
-        .wait_with_output()
-        .map_err(|_| invalid("Could not finish Git stash action"))?;
+    let (output, written) =
+        run_raw(command, input).map_err(|_| invalid("Could not start Git for stash action"))?;
+    written.map_err(|_| invalid("Could not provide stash action input to Git"))?;
+    let output = output.map_err(|_| invalid("Could not finish Git stash action"))?;
     if !output.status.success() {
         return Err(GitError {
             status: output.status.code(),
@@ -169,28 +145,12 @@ fn ready_for_restore(root: &str) -> Result<(), GitError> {
             "Resolve existing conflicts before restoring a stash",
         ));
     }
-    for marker in [
-        "MERGE_HEAD",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-        "rebase-merge",
-        "rebase-apply",
-        "sequencer",
-        "BISECT_START",
-    ] {
-        let location = git(
-            root,
-            &["rev-parse", "--path-format=absolute", "--git-path", marker],
-        )?;
-        match fs::symlink_metadata(location.trim_end()) {
-            Ok(_) => {
-                return Err(invalid(
-                    "Finish the in-progress Git operation before restoring a stash",
-                ))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err(invalid("Cannot inspect in-progress Git operation")),
-        }
+    if has_operation_marker(Path::new(root), true)
+        .map_err(|_| invalid("Cannot inspect in-progress Git operation"))?
+    {
+        return Err(invalid(
+            "Finish the in-progress Git operation before restoring a stash",
+        ));
     }
     // The restoration commands require an existing HEAD.
     git(root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
@@ -312,30 +272,35 @@ fn restore(root: &str, layout: &StashLayout, index: bool, receipt: &mut StashMut
 }
 
 fn remove_reviewed(root: &str, target: &StashTarget, receipt: &mut StashMutationReceipt) {
-    if resolve_stash(root, target).is_err() {
+    if drop_reviewed(root, target, receipt).is_err() {
         receipt.fail(StashActionFailure::TargetChangedBeforeRemoval);
-    } else if git(root, &["stash", "drop", &target.selector]).is_err() {
+    }
+}
+
+fn drop_reviewed(
+    root: &str,
+    target: &StashTarget,
+    receipt: &mut StashMutationReceipt,
+) -> Result<(), StashError> {
+    resolve_stash(root, target)?;
+    // The full object walk can take time. Recheck the position immediately
+    // before drop, leaving only the unavoidable gap between Git commands.
+    resolve_stash_oid(root, target)?;
+    if git(root, &["stash", "drop", &target.selector]).is_err() {
         receipt.fail(StashActionFailure::RemovalFailed);
     } else {
         receipt.stash_state = StashState::Removed;
         receipt.outcome = StashMutationOutcome::Success;
-        receipt.error = None;
     }
+    Ok(())
 }
 
 /// Delete exactly the reviewed entry, with no restoration. Invalid layouts are
 /// rejected even for deletion, so unsupported snapshots cannot be lost silently.
 pub fn drop_stash(root: &str, target: &StashTarget) -> Result<StashMutationReceipt, StashError> {
-    resolve_stash(root, target)?;
     let mut receipt = StashMutationReceipt::retained();
     // Unlike post-restore removal, this final pre-mutation check remains an Err.
-    resolve_stash(root, target)?;
-    if git(root, &["stash", "drop", &target.selector]).is_err() {
-        receipt.fail(StashActionFailure::RemovalFailed);
-    } else {
-        receipt.outcome = StashMutationOutcome::Success;
-        receipt.stash_state = StashState::Removed;
-    }
+    drop_reviewed(root, target, &mut receipt)?;
     Ok(receipt)
 }
 
@@ -374,72 +339,21 @@ fn reject_symbolic_branch(root: &str, reference: &str) -> Result<(), GitError> {
 }
 
 fn create_branch(root: &str, reference: &str, oid: &str) -> Result<(), GitError> {
-    let mut child = git_command()
-        .current_dir(root)
-        .args([
-            "--no-replace-objects",
-            "update-ref",
-            "--no-deref",
-            "-m",
-            "GitGui: branch from stash",
-            "--stdin",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| invalid("Could not start branch creation"))?;
-    let result = (|| {
-        let mut output = BufReader::new(
-            child
-                .stdout
-                .take()
-                .ok_or_else(|| invalid("Branch creation output is unavailable"))?,
-        );
-        child
-            .stdin
-            .as_mut()
-            .ok_or_else(|| invalid("Branch creation input is unavailable"))?
-            .write_all(format!("start\ncreate {reference} {oid}\nprepare\n").as_bytes())
-            .map_err(|_| invalid("Could not prepare branch creation"))?;
-        for expected in ["start: ok\n", "prepare: ok\n"] {
-            let mut line = String::new();
-            output
-                .read_line(&mut line)
-                .map_err(|_| invalid("Could not read branch creation progress"))?;
-            if line != expected {
-                return Err(invalid("Could not prepare branch creation"));
-            }
-        }
-        // The prepared transaction holds the ref lock. Git's zero-old-OID
-        // check alone treats a dangling symref as absent, even with no-deref.
-        // Reject it under that lock before committing the direct ref creation.
-        reject_symbolic_branch(root, reference)?;
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(b"commit\n")
-            .map_err(|_| invalid("Could not commit branch creation"))?;
-        let mut line = String::new();
-        output
-            .read_line(&mut line)
-            .map_err(|_| invalid("Could not read branch creation progress"))?;
-        if line != "commit: ok\n" {
-            return Err(invalid("Could not commit branch creation"));
-        }
-        Ok(())
-    })();
-    // EOF aborts an uncommitted transaction and releases its locks. Always reap.
-    drop(child.stdin.take());
-    let status = child
-        .wait()
-        .map_err(|_| invalid("Could not finish branch creation"))?;
-    result?;
-    if !status.success() {
-        return Err(invalid("Branch creation failed"));
-    }
-    Ok(())
+    let mut git = git_command();
+    git.current_dir(root).args([
+        "--no-replace-objects",
+        "update-ref",
+        "--no-deref",
+        "-m",
+        "GitGui: branch from stash",
+        "--stdin",
+    ]);
+    super::operations::update_refs(
+        &mut git,
+        &format!("create {reference} {oid}"),
+        invalid,
+        || reject_symbolic_branch(root, reference),
+    )
 }
 
 /// Create at original H (never synthetic P), safely switch, seed selected H->P
@@ -453,7 +367,9 @@ pub fn branch_from_stash(
     ready_for_restore(root)?;
     let reference = validate_branch(root, name)?;
     let context = Context::prepare(root, &layout)?;
-    context.preflight_before_switch(root)?;
+    if let Some(context) = &context {
+        context.preflight_before_switch(root)?;
+    }
     // Git's two-tree safety check detects dirty destinations without changing
     // the index/worktree. Switch checks again, including worktree ownership.
     git(
@@ -492,30 +408,27 @@ pub fn branch_from_stash(
     // state rather than reporting that no switch happened based on exit status.
     let actual = git(root, &["symbolic-ref", "--quiet", "HEAD"]);
     let head = git(root, &["rev-parse", "--verify", "HEAD"]);
-    let at_branch = actual.as_ref().is_ok_and(|r| r.trim_end() == reference);
+    let at_branch = actual.is_ok_and(|r| r.trim_end_matches(['\r', '\n']) == reference);
     receipt.branch.as_mut().unwrap().switched = at_branch;
-    if switched.is_err()
+    // Hooks and external Git may have changed the repository during switch.
+    let failure = if switched.is_err()
         || !at_branch
         || !head.is_ok_and(|h| h.trim_end() == layout.original_head_oid)
     {
-        receipt.fail(StashActionFailure::BranchSwitchFailed);
+        Some(StashActionFailure::BranchSwitchFailed)
+    } else if ready_for_restore(root).is_err() {
+        Some(StashActionFailure::RepositoryChanged)
+    } else if context.as_ref().is_some_and(|c| c.seed(root).is_err()) {
+        Some(StashActionFailure::ContextPreparationFailed)
+    } else {
+        None
+    };
+    if let Some(failure) = failure {
+        receipt.fail(failure);
         if at_branch {
             receipt.outcome = StashMutationOutcome::BranchCreatedRestoreFailed;
             receipt.restore = StashRestoreOutcome::Failed;
         }
-        return Ok(receipt);
-    }
-    // Hooks and external Git may have changed the repository during switch.
-    if ready_for_restore(root).is_err() {
-        receipt.fail(StashActionFailure::RepositoryChanged);
-        receipt.outcome = StashMutationOutcome::BranchCreatedRestoreFailed;
-        receipt.restore = StashRestoreOutcome::Failed;
-        return Ok(receipt);
-    }
-    if context.seed(root).is_err() {
-        receipt.fail(StashActionFailure::ContextPreparationFailed);
-        receipt.outcome = StashMutationOutcome::BranchCreatedRestoreFailed;
-        receipt.restore = StashRestoreOutcome::Failed;
         return Ok(receipt);
     }
     restore(root, &layout, true, &mut receipt);
@@ -523,12 +436,6 @@ pub fn branch_from_stash(
         remove_reviewed(root, target, &mut receipt);
     }
     Ok(receipt)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Entry {
-    mode: String,
-    oid: String,
 }
 
 struct Prerequisite {
@@ -549,33 +456,40 @@ fn text(bytes: &[u8]) -> Result<&str, GitError> {
     std::str::from_utf8(bytes).map_err(|_| invalid("Stash context paths must be valid UTF-8"))
 }
 
-fn tree_entry(root: &str, tree: &str, path: &str) -> Result<Option<Entry>, GitError> {
-    let output = bytes(root, &["ls-tree", "-z", tree, "--", path], None, None)?;
+fn context_record<'a>(
+    output: &'a [u8],
+    path: &str,
+    diagnostic: &'static str,
+) -> Result<Option<[&'a str; 3]>, GitError> {
     if output.is_empty() {
         return Ok(None);
     }
-    let records = output
-        .split(|b| *b == 0)
-        .filter(|v| !v.is_empty())
-        .collect::<Vec<_>>();
-    if records.len() != 1 {
-        return Err(invalid("Unsupported stash context tree entry"));
+    let (header, _) = text(output)?
+        .strip_suffix('\0')
+        .filter(|record| !record.contains('\0'))
+        .and_then(|record| record.split_once('\t'))
+        .filter(|(_, found)| *found == path)
+        .ok_or_else(|| invalid(diagnostic))?;
+    let mut fields = header.split_whitespace();
+    match (fields.next(), fields.next(), fields.next(), fields.next()) {
+        (Some(a), Some(b), Some(c), None) => Ok(Some([a, b, c])),
+        _ => Err(invalid(diagnostic)),
     }
-    let record = text(records[0])?;
-    let (header, found) = record
-        .split_once('\t')
-        .ok_or_else(|| invalid("Invalid stash context tree entry"))?;
-    let fields = header.split_whitespace().collect::<Vec<_>>();
-    if found != path
-        || fields.len() != 3
-        || fields[1] != "blob"
-        || !matches!(fields[0], "100644" | "100755" | "120000")
-    {
+}
+
+fn tree_entry(root: &str, tree: &str, path: &str) -> Result<Option<Entry>, GitError> {
+    let output = bytes(root, &["ls-tree", "-z", tree, "--", path], None, None)?;
+    let Some([mode, kind, oid]) =
+        context_record(&output, path, "Invalid stash context tree entry")?
+    else {
+        return Ok(None);
+    };
+    if kind != "blob" || !matches!(mode, "100644" | "100755" | "120000") {
         return Err(invalid("Stash context requires ordinary files or symlinks"));
     }
     Ok(Some(Entry {
-        mode: fields[0].into(),
-        oid: fields[2].into(),
+        mode: mode.into(),
+        oid: oid.into(),
     }))
 }
 
@@ -608,21 +522,15 @@ fn safe_context_path(root: &str, path: &str) -> Result<(), GitError> {
 
 fn current_entry(root: &str, path: &str) -> Result<Option<Entry>, GitError> {
     let output = bytes(root, &["ls-files", "--stage", "-z", "--", path], None, None)?;
-    if output.is_empty() {
+    let Some([mode, oid, stage]) = context_record(
+        &output,
+        path,
+        "Ambiguous or unmerged stash context index entry",
+    )?
+    else {
         return Ok(None);
-    }
-    let records = output
-        .split(|b| *b == 0)
-        .filter(|v| !v.is_empty())
-        .collect::<Vec<_>>();
-    if records.len() != 1 {
-        return Err(invalid("Ambiguous or unmerged stash context index entry"));
-    }
-    let (header, found) = text(records[0])?
-        .split_once('\t')
-        .ok_or_else(|| invalid("Invalid stash context index entry"))?;
-    let fields = header.split_whitespace().collect::<Vec<_>>();
-    if fields.len() != 3 || fields[2] != "0" || found != path {
+    };
+    if stage != "0" {
         return Err(invalid("Invalid stash context index entry"));
     }
     let flags = bytes(root, &["ls-files", "-v", "-z", "--", path], None, None)?;
@@ -632,13 +540,20 @@ fn current_entry(root: &str, path: &str) -> Result<Option<Entry>, GitError> {
         ));
     }
     Ok(Some(Entry {
-        mode: fields[0].into(),
-        oid: fields[1].into(),
+        mode: mode.into(),
+        oid: oid.into(),
     }))
 }
 
 impl Context {
-    fn prepare(root: &str, layout: &StashLayout) -> Result<Self, GitError> {
+    fn prepare(root: &str, layout: &StashLayout) -> Result<Option<Self>, GitError> {
+        // A duplicated native replacement still needs a private index on
+        // restore. Check temporary storage before creating its branch.
+        if layout.original_head_oid == layout.baseline_oid
+            && layout.native_untracked_replacements.is_empty()
+        {
+            return Ok(None);
+        }
         let directory = tempfile::tempdir()
             .map_err(|_| invalid("Cannot prepare private stash context indexes"))?;
         let mut context = Self {
@@ -648,7 +563,7 @@ impl Context {
             paths: Vec::new(),
         };
         if layout.original_head_oid == layout.baseline_oid {
-            return Ok(context);
+            return Ok(Some(context));
         }
         let names = bytes(
             root,
@@ -713,7 +628,7 @@ impl Context {
                 Some(&context.baseline_index),
             )?;
         }
-        Ok(context)
+        Ok(Some(context))
     }
 
     fn worktree_matches(

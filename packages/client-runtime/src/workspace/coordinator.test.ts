@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { WorkspaceTabCoordinator } from "./coordinator.ts";
 import type { RepositoryTabs } from "./tabs.ts";
 
@@ -24,9 +24,66 @@ describe("application workspace coordinator", () => {
     expect(saved.activeTabId).toBe("two");
     await coordinator.move("one", "two", "before");
     expect(new WorkspaceTabCoordinator(saved, () => {}).state.tabs.map((tab) => tab.tabId)).toEqual(["one", "two", "three"]);
+    const previousSave = saved;
     await coordinator.move("missing", "two", "before");
-    expect(coordinator.state).toEqual(saved);
+    expect(saved).toBe(previousSave);
+    expect(coordinator.state).toEqual(initial);
   });
+
+  it("rejects cancelled and disposed operations before repository resolution or superseding a valid open", async () => {
+    const gate = deferred();
+    const coordinator = new WorkspaceTabCoordinator({ tabs: [], activeTabId: null }, () => {});
+    const pending = coordinator.open("tab", "a", async () => ref("a", "kept"), () => gate.promise);
+    const resolve = vi.fn(async () => ref("a", "unexpected"));
+    const cancelled = new AbortController();
+    cancelled.abort();
+    await expect(coordinator.open("tab", "a", resolve, ready, undefined, cancelled.signal)).rejects.toThrow("no longer current");
+    gate.release();
+    await pending;
+    await expect(coordinator.switch("tab", "a", resolve, ready, cancelled.signal)).rejects.toThrow("no longer current");
+    coordinator.dispose();
+    await expect(coordinator.open("other", "a", resolve, ready)).rejects.toThrow("no longer current");
+    expect(resolve).not.toHaveBeenCalled();
+    expect(coordinator.state.tabs).toEqual([{ tabId: "tab", target: ref("a", "kept") }]);
+  });
+
+  it("does not revive a delayed open when its source is closed and reopened with the same ID and checkout", async () => {
+    const gate = deferred();
+    const origin = { tabId: "source", target: ref("a", "old") };
+    const coordinator = new WorkspaceTabCoordinator({ tabs: [origin], activeTabId: "source" }, () => {});
+    const prepare = vi.fn(ready);
+    const pending = coordinator.open("new", "b", async () => {
+      await gate.promise;
+      return ref("b", "new");
+    }, prepare, origin);
+    await coordinator.closeIfMatches(origin.tabId, origin.target);
+    await coordinator.open(origin.tabId, "a", async () => origin.target, ready);
+    gate.release();
+    await expect(pending).rejects.toThrow("no longer current");
+    expect(prepare).not.toHaveBeenCalled();
+    expect(coordinator.state.tabs).toEqual([origin]);
+  });
+
+  it("retires pending owners on abort, failure, duplicate, no-op and success, including reused tab IDs", async () => {
+    const coordinator = new WorkspaceTabCoordinator({ tabs: [], activeTabId: null }, () => {});
+    const abort = new AbortController(), first = deferred(), second = deferred();
+    const resolve = async () => ref("a", "repo");
+    const stale = coordinator.open("tab", "a", resolve, () => first.promise, undefined, abort.signal);
+    await Promise.resolve();
+    abort.abort();
+    const replacement = coordinator.open("tab", "a", resolve, () => second.promise);
+    first.release();
+    await expect(stale).rejects.toThrow("no longer current");
+    await expect(coordinator.open("duplicate", "a", resolve, ready)).rejects.toThrow("already open");
+    second.release();
+    await replacement;
+    await coordinator.switch("tab", "a", resolve, ready);
+    await expect(coordinator.open("failed", "a", async () => { throw new Error("offline"); }, ready)).rejects.toThrow("offline");
+    await coordinator.close("tab");
+    expect(coordinator.state.tabs).toEqual([]);
+    expect(coordinator["pending"].size).toBe(0);
+  });
+
   it("checks conditional close after an already queued switch commits", async () => {
     const writing = deferred(), gate = deferred();
     const old = ref("a", "old"), next = ref("b", "new");

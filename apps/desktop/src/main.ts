@@ -1,3 +1,6 @@
+// Follows T3 Code 70cd258d DesktopLifecycle and DesktopClerk. GitGui waits
+// for its Rust child and SSH service directly, with a separate updater handoff.
+// GitGui links wait for the workspace subscription in each renderer document.
 import { delimiter, join, normalize, resolve } from "node:path";
 import { spawn } from "node:child_process";
 import { statSync } from "node:fs";
@@ -31,6 +34,7 @@ import { desktopRepositoryPath } from "./repository-path.js";
 
 const DEVELOPMENT_ORIGIN = "http://127.0.0.1:1420";
 const APPLICATION_ORIGIN = "gitgui://app";
+const MAX_PENDING_DEEP_LINKS = 32;
 
 protocol.registerSchemesAsPrivileged([{
   scheme: "gitgui",
@@ -48,7 +52,8 @@ let backend: BackendManager;
 let stateStore: DesktopStateStore;
 let ssh: DesktopSshEnvironment;
 let quitting = false;
-let pendingDeepLink = extractDeepLink(process.argv);
+const pendingDeepLinks: string[] = [];
+let deepLinksSubscribed = false;
 let updates: DesktopUpdates;
 let updateQuitReady = false;
 let ignoreUpdaterQuit = false;
@@ -63,7 +68,9 @@ if (app.requestSingleInstanceLock()) {
 }
 
 function registerDesktopLifecycle(): void {
+  queueDeepLink(extractDeepLink(process.argv));
   let quitRequested = false;
+  let quitAllowed = false;
   const requestQuit = () => { quitRequested = true; if (!quitting) app.quit(); };
   const releaseLauncher = registerDevelopmentLauncher(app, requestQuit);
   // Like T3 DesktopLifecycle, terminal signals enter ordinary desktop cleanup.
@@ -96,7 +103,7 @@ function registerDesktopLifecycle(): void {
     updates.start();
 
     app.on("activate", () => {
-      if (BrowserWindow.getAllWindows().length === 0) void createMainWindow().catch(handleStartupFailure);
+      if (!quitting && BrowserWindow.getAllWindows().length === 0) void createMainWindow().catch(handleStartupFailure);
     });
   }).catch(handleStartupFailure);
 
@@ -112,17 +119,22 @@ function registerDesktopLifecycle(): void {
   });
 
   app.on("window-all-closed", () => {
-    if (process.platform !== "darwin") app.quit();
+    if (!quitting && process.platform !== "darwin") app.quit();
   });
 
   app.on("before-quit", (event) => {
+    if (quitAllowed) return;
     if (ignoreUpdaterQuit) { ignoreUpdaterQuit = false; event.preventDefault(); return; }
-    if (updates?.isInstallActive && !updateQuitReady) { event.preventDefault(); return; }
-    if (quitting) return;
+    if (updateQuitReady && updates?.isInstallActive) return;
     event.preventDefault();
+    // Repeated requests must wait for the same cleanup, including during recovery.
+    if (quitting || updates?.isInstallActive) return;
     quitting = true;
     updates?.dispose();
-    void Promise.allSettled([backend?.shutdown(), ssh?.dispose()]).finally(() => app.quit());
+    void Promise.allSettled([backend?.shutdown(), ssh?.dispose()]).then(() => {
+      quitAllowed = true;
+      app.quit();
+    });
   });
 
   nativeAutoUpdater.on("before-quit-for-update", () => {
@@ -163,15 +175,20 @@ async function createMainWindow(): Promise<void> {
     },
   });
   mainWindow = window;
+  deepLinksSubscribed = false;
   const senderId = window.webContents.id;
   window.webContents.once("destroyed", () => { void ssh.releaseSender(senderId); });
-  window.webContents.on("render-process-gone", () => { void ssh.releaseSender(senderId); });
+  window.webContents.on("render-process-gone", () => {
+    if (window === mainWindow) deepLinksSubscribed = false;
+    void ssh.releaseSender(senderId);
+  });
+  // A full navigation replaces the preload and its listeners. In-page routes keep both.
+  window.webContents.on("did-navigate", () => {
+    if (window === mainWindow) deepLinksSubscribed = false;
+  });
+  window.webContents.on("did-stop-loading", flushDeepLinks);
   window.once("ready-to-show", () => window.show());
   window.webContents.once("did-finish-load", () => {
-    if (pendingDeepLink) {
-      window.webContents.send("desktop:deep-link", pendingDeepLink);
-      pendingDeepLink = null;
-    }
     window.webContents.send("desktop:updates:status", updates.status);
   });
   window.on("closed", () => { if (mainWindow === window) mainWindow = null; });
@@ -205,6 +222,11 @@ function registerApplicationProtocol(): void {
 }
 
 function registerIpc(): void {
+  ipcMain.on("desktop:deep-link:subscription", (event, subscribed: unknown) => {
+    if (!isTrustedRenderer(event)) return;
+    deepLinksSubscribed = subscribed === true;
+    flushDeepLinks();
+  });
   ipcMain.handle("desktop:primary:get", trusted((_event) => backend.getConnection()));
   ipcMain.handle("desktop:primary:restart", trusted((_event) => backend.restart()));
   ipcMain.handle("desktop:registrations:list", trusted(() => stateStore.listRegistrations()));
@@ -272,13 +294,12 @@ function findCommandOnPath(command: string): string | undefined {
   const pathExtensions = process.platform === "win32"
     ? (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean)
     : [""];
-  const extensions = process.platform === "win32" ? pathExtensions : [""];
 
   for (const entry of (process.env.PATH ?? "").split(delimiter)) {
     const directory = entry.trim().replace(/^"|"$/g, "");
     if (!directory) continue;
 
-    for (const extension of extensions) {
+    for (const extension of pathExtensions) {
       const candidate = join(directory, `${command}${extension}`);
       try {
         if (statSync(candidate).isFile()) return candidate;
@@ -362,18 +383,26 @@ function initializeUpdates(): void {
 function queueDeepLink(value: string | null): void {
   const normalized = normalizeDeepLink(value);
   if (!normalized) return;
-  pendingDeepLink = normalized;
-  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isLoading()) {
-    mainWindow.webContents.send("desktop:deep-link", normalized);
-    pendingDeepLink = null;
-  }
+  if (pendingDeepLinks.length === MAX_PENDING_DEEP_LINKS) pendingDeepLinks.shift();
+  pendingDeepLinks.push(normalized);
+  flushDeepLinks();
+}
+
+function flushDeepLinks(): void {
+  if (!deepLinksSubscribed || !mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isLoadingMainFrame()) return;
+  for (const url of pendingDeepLinks.splice(0)) mainWindow.webContents.send("desktop:deep-link", url);
+}
+
+function isTrustedRenderer(event: Pick<IpcMainInvokeEvent, "sender" | "senderFrame">): boolean {
+  return !!mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents
+    && !!event.senderFrame && event.senderFrame === event.sender.mainFrame && isAllowedRendererUrl(event.senderFrame.url);
 }
 
 function trusted<T extends unknown[], R>(
   handler: (event: IpcMainInvokeEvent, ...args: T) => R,
 ): (event: IpcMainInvokeEvent, ...args: T) => R {
   return (event, ...args) => {
-    if (!mainWindow || event.sender !== mainWindow.webContents || !event.senderFrame || event.senderFrame !== event.sender.mainFrame || !isAllowedRendererUrl(event.senderFrame.url)) throw new Error("Rejected IPC from an untrusted renderer");
+    if (!isTrustedRenderer(event)) throw new Error("Rejected IPC from an untrusted renderer");
     return handler(event, ...args);
   };
 }

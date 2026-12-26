@@ -38,7 +38,8 @@
   }: ThemeEditorPanelProps = $props();
 
   let name = $state("New theme");
-  let id = $state("new-theme");
+  let customId = $state<string | null>(null);
+  const id = $derived(customId ?? themeIdFromName(name));
   let activeAppearance = $state<ThemeAppearance>("light");
   let lightColors = $state<ThemeColors>({ ...getDefaultThemeColors("light") });
   let darkColors = $state<ThemeColors>({ ...getDefaultThemeColors("dark") });
@@ -50,8 +51,10 @@
   let hydratedKey = $state<string | null>(null);
 
   const activeColors = $derived(activeAppearance === "light" ? lightColors : darkColors);
-  const activeCanvas = $derived(activeAppearance === "light" ? lightCanvas : darkCanvas);
-  const activeAccent = $derived(activeAppearance === "light" ? lightAccent : darkAccent);
+  const colorFields = $derived([
+    { role: "canvas" as const, label: "Canvas", help: "Main application background", value: activeAppearance === "light" ? lightCanvas : darkCanvas },
+    { role: "accent" as const, label: "Accent", help: "Focus rings and selected states", value: activeAppearance === "light" ? lightAccent : darkAccent },
+  ]);
 
   function colorsFor(themeDefinition: ThemeDefinition | null, appearance: ThemeAppearance): ThemeColors {
     return themeDefinition
@@ -63,7 +66,7 @@
     const nextLight = colorsFor(theme, "light");
     const nextDark = colorsFor(theme, "dark");
     name = theme?.label ?? "New theme";
-    id = theme?.id ?? themeIdFromName(name);
+    customId = theme?.id ?? null;
     activeAppearance = theme?.appearance ?? "light";
     lightColors = nextLight;
     darkColors = nextDark;
@@ -103,21 +106,14 @@
     return "#000000";
   }
 
-  function updateColor(appearance: ThemeAppearance, role: "canvas" | "accent", value: string) {
+  function updateColor(appearance: ThemeAppearance, role: "canvas" | "accent" | GraphThemeColorRole, value: string) {
     const canonical = toCanonicalThemeColor(value);
     if (!canonical) return;
 
-    if (appearance === "light") {
-      lightColors = { ...lightColors, [role]: canonical } as ThemeColors;
-      if (role === "canvas") lightCanvas = value;
-      else lightAccent = value;
-      onPreview?.(lightColors, "light");
-    } else {
-      darkColors = { ...darkColors, [role]: canonical } as ThemeColors;
-      if (role === "canvas") darkCanvas = value;
-      else darkAccent = value;
-      onPreview?.(darkColors, "dark");
-    }
+    const colors = { ...(appearance === "light" ? lightColors : darkColors), [role]: canonical };
+    if (appearance === "light") lightColors = colors;
+    else darkColors = colors;
+    onPreview?.(colors, appearance);
     errorMessage = "";
   }
 
@@ -131,24 +127,6 @@
       darkAccent = value;
     }
     updateColor(appearance, role, value);
-  }
-
-  function updateGraphColor(
-    appearance: ThemeAppearance,
-    role: GraphThemeColorRole,
-    value: string,
-  ) {
-    const canonical = toCanonicalThemeColor(value);
-    if (!canonical) return;
-
-    if (appearance === "light") {
-      lightColors = { ...lightColors, [role]: canonical } as ThemeColors;
-      onPreview?.(lightColors, "light");
-    } else {
-      darkColors = { ...darkColors, [role]: canonical } as ThemeColors;
-      onPreview?.(darkColors, "dark");
-    }
-    errorMessage = "";
   }
 
   function setAppearance(appearance: ThemeAppearance) {
@@ -168,7 +146,6 @@
       appearance: baseAppearance,
       colors: baseColors,
       variants: { [variantAppearance]: variantColors },
-      managed: false,
     };
 
     try {
@@ -230,7 +207,7 @@
         </button>
       </header>
 
-      <form class="min-h-0 overflow-y-auto px-5 py-5" onsubmit={(event) => { event.preventDefault(); save(); }}>
+      <form id="theme-editor-form" class="min-h-0 overflow-y-auto px-5 py-5" onsubmit={(event) => { event.preventDefault(); save(); }}>
         <div class="grid gap-4 sm:grid-cols-[1.35fr_1fr]">
           <label class="block">
             <span class="mb-2 block text-sm font-semibold">Name</span>
@@ -238,13 +215,9 @@
               class="h-10 w-full rounded-md border px-3 text-sm outline-none transition focus:border-[var(--app-theme-focus,#4c8dff)] focus:ring-2 focus:ring-[color-mix(in_srgb,var(--app-theme-focus,#4c8dff)_24%,transparent)]"
               style="background: var(--app-theme-surface, #17171a); border-color: var(--app-theme-border, #27272c); color: var(--app-theme-text, #f4f4f5)"
               maxlength="48"
-              value={name}
+              bind:value={name}
               aria-label="Theme name"
               data-dialog-initial-focus
-              oninput={(event) => {
-                name = (event.currentTarget as HTMLInputElement).value;
-                if (!theme && id === themeIdFromName(name.slice(0, -1))) id = themeIdFromName(name);
-              }}
             />
           </label>
 
@@ -256,14 +229,14 @@
               maxlength="48"
               value={id}
               aria-label="Theme id"
-              oninput={(event) => (id = (event.currentTarget as HTMLInputElement).value)}
+              oninput={(event) => (customId = event.currentTarget.value)}
             />
           </label>
         </div>
 
         <fieldset class="mt-6">
           <legend class="text-sm font-semibold">Base appearance</legend>
-          <p class="mt-1 text-xs" style="color: var(--app-theme-text-muted, #92939b)">Choose which palette is the primary version in the exported file.</p>
+          <p class="mt-1 text-xs" style="color: var(--app-theme-text-muted, #92939b)">Choose the base palette for this theme and preview its colors.</p>
           <div class="mt-3 grid grid-cols-2 gap-3">
             {#each [
               { value: "light" as const, label: "Light", icon: Sun, palette: lightColors },
@@ -293,57 +266,36 @@
           <div class="flex items-end justify-between gap-3">
             <div>
               <h3 id="theme-colors-heading" class="text-sm font-semibold">{activeAppearance === "light" ? "Light" : "Dark"} colors</h3>
-              <p class="mt-1 text-xs" style="color: var(--app-theme-text-muted, #92939b)">Canvas sets the mood; accent carries focus and selection.</p>
+              <p class="mt-1 text-xs" style="color: var(--app-theme-text-muted, #92939b)">Canvas sets the background. Accent highlights focus and selection.</p>
             </div>
             <Palette aria-hidden="true" size={17} style="color: var(--app-theme-accent, #8d9cff)" />
           </div>
 
           <div class="mt-3 grid gap-3 sm:grid-cols-2">
-            <label class="rounded-md border p-3" style="background: var(--app-theme-surface, #0b0b0d); border-color: var(--app-theme-border, #27272c)">
-              <span class="flex items-center justify-between gap-3">
-                <span>
-                  <span class="block text-sm font-semibold">Canvas</span>
-                  <span class="mt-0.5 block text-xs" style="color: var(--app-theme-text-muted, #92939b)">Main application background</span>
+            {#each colorFields as field (field.role)}
+              <div class="rounded-md border p-3" style="background: var(--app-theme-surface, #0b0b0d); border-color: var(--app-theme-border, #27272c)">
+                <span class="flex items-center justify-between gap-3">
+                  <span>
+                    <span class="block text-sm font-semibold">{field.label}</span>
+                    <span class="mt-0.5 block text-xs" style="color: var(--app-theme-text-muted, #92939b)">{field.help}</span>
+                  </span>
+                  <input
+                    class="h-8 w-10 cursor-pointer rounded-md border-0 bg-transparent p-0.5"
+                    type="color"
+                    value={colorInputValue(activeColors[field.role])}
+                    aria-label={`${activeAppearance} ${field.role} color picker`}
+                    onchange={(event) => updateTextColor(activeAppearance, field.role, event.currentTarget.value)}
+                  />
                 </span>
                 <input
-                  class="h-8 w-10 cursor-pointer rounded-md border-0 bg-transparent p-0.5"
-                  type="color"
-                  value={colorInputValue(activeColors.canvas)}
-                  aria-label={`${activeAppearance} canvas color picker`}
-                  onchange={(event) => updateTextColor(activeAppearance, "canvas", (event.currentTarget as HTMLInputElement).value)}
+                  class="mt-3 h-9 w-full rounded-md border px-2.5 font-mono text-xs outline-none transition focus:border-[var(--app-theme-focus,#4c8dff)] focus:ring-2 focus:ring-[color-mix(in_srgb,var(--app-theme-focus,#4c8dff)_24%,transparent)]"
+                  style="background: var(--app-theme-surface, #17171a); border-color: var(--app-theme-border, #27272c); color: var(--app-theme-text, #f4f4f5)"
+                  value={field.value}
+                  aria-label={`${activeAppearance} ${field.role} CSS color`}
+                  oninput={(event) => updateTextColor(activeAppearance, field.role, event.currentTarget.value)}
                 />
-              </span>
-              <input
-                class="mt-3 h-9 w-full rounded-md border px-2.5 font-mono text-xs outline-none transition focus:border-[var(--app-theme-focus,#4c8dff)] focus:ring-2 focus:ring-[color-mix(in_srgb,var(--app-theme-focus,#4c8dff)_24%,transparent)]"
-                style="background: var(--app-theme-surface, #17171a); border-color: var(--app-theme-border, #27272c); color: var(--app-theme-text, #f4f4f5)"
-                value={activeCanvas}
-                aria-label={`${activeAppearance} canvas CSS color`}
-                oninput={(event) => updateTextColor(activeAppearance, "canvas", (event.currentTarget as HTMLInputElement).value)}
-              />
-            </label>
-
-            <label class="rounded-md border p-3" style="background: var(--app-theme-surface, #0b0b0d); border-color: var(--app-theme-border, #27272c)">
-              <span class="flex items-center justify-between gap-3">
-                <span>
-                  <span class="block text-sm font-semibold">Accent</span>
-                  <span class="mt-0.5 block text-xs" style="color: var(--app-theme-text-muted, #92939b)">Focus rings and selected states</span>
-                </span>
-                <input
-                  class="h-8 w-10 cursor-pointer rounded-md border-0 bg-transparent p-0.5"
-                  type="color"
-                  value={colorInputValue(activeColors.accent)}
-                  aria-label={`${activeAppearance} accent color picker`}
-                  onchange={(event) => updateTextColor(activeAppearance, "accent", (event.currentTarget as HTMLInputElement).value)}
-                />
-              </span>
-              <input
-                class="mt-3 h-9 w-full rounded-md border px-2.5 font-mono text-xs outline-none transition focus:border-[var(--app-theme-focus,#4c8dff)] focus:ring-2 focus:ring-[color-mix(in_srgb,var(--app-theme-focus,#4c8dff)_24%,transparent)]"
-                style="background: var(--app-theme-surface, #17171a); border-color: var(--app-theme-border, #27272c); color: var(--app-theme-text, #f4f4f5)"
-                value={activeAccent}
-                aria-label={`${activeAppearance} accent CSS color`}
-                oninput={(event) => updateTextColor(activeAppearance, "accent", (event.currentTarget as HTMLInputElement).value)}
-              />
-            </label>
+              </div>
+            {/each}
           </div>
 
           <div class="mt-5 border-t pt-4" style="border-color: var(--app-theme-border, #27272c)">
@@ -371,7 +323,7 @@
                     type="color"
                     value={colorInputValue(activeColors[role])}
                     aria-label={`${activeAppearance} graph lane ${index + 1} color`}
-                    oninput={(event) => updateGraphColor(activeAppearance, role, (event.currentTarget as HTMLInputElement).value)}
+                    oninput={(event) => updateColor(activeAppearance, role, event.currentTarget.value)}
                   />
                   <span class="truncate text-[11px] font-semibold" style="color: var(--app-theme-text-muted, #92939b)">{index + 1}</span>
                 </label>
@@ -392,7 +344,7 @@
         {:else}
           <p class="mt-4 flex items-center gap-2 text-xs" style="color: var(--app-theme-text-muted, #92939b)">
             <Check aria-hidden="true" size={14} style="color: var(--app-theme-accent, #8d9cff)" />
-            Both light and dark palettes will be saved in the theme file.
+            Both palettes will be saved in your local theme library.
           </p>
         {/if}
       </form>
@@ -407,10 +359,10 @@
           Cancel
         </button>
         <button
-          type="button"
+          type="submit"
+          form="theme-editor-form"
           class="h-9 rounded-sm px-4 text-sm font-semibold transition disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-theme-focus,#4c8dff)]"
           style="background: var(--app-theme-accent, #8d9cff); color: var(--app-theme-accent-foreground, #101116)"
-          onclick={save}
         >
           {theme ? "Save changes" : "Create theme"}
         </button>

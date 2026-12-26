@@ -66,6 +66,7 @@ describe("stash tree", () => {
     document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
     await tick();
     expect(onAction).toHaveBeenCalledWith("pop", stash);
+    expect(host.shadowRoot!.querySelector('[data-stash-menu-highlight]')).toBeNull();
     expect(onSelect).not.toHaveBeenCalled();
     expect(host.shadowRoot!.activeElement).toBe(row);
     // Shift+F10 uses the same owner; Escape restores the row, then click selects.

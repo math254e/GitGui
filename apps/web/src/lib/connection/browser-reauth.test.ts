@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MemoryStorage, testDescriptor } from "./connection.test-support";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -23,15 +24,10 @@ vi.mock("./platform", async (original) => ({
 }));
 
 const id = EnvironmentId.make("environment-1");
-function storage(): Storage {
-  const map = new Map<string, string>();
-  return { get length() { return map.size; }, clear: () => map.clear(), key: (i) => [...map.keys()][i] ?? null,
-    getItem: (key) => map.get(key) ?? null, setItem: (key, value) => { map.set(key, value); }, removeItem: (key) => { map.delete(key); } };
-}
 
 beforeEach(() => {
   vi.stubGlobal("window", { location: { protocol: "https:" } });
-  fixture.descriptor = Effect.succeed({ environmentId: id, label: "Home" });
+  fixture.descriptor = Effect.succeed(testDescriptor(id, "Home"));
   fixture.authorize = vi.fn(() => Effect.succeed(new BearerConnectionCredential({ token: "new-session" })));
 });
 afterEach(() => vi.unstubAllGlobals());
@@ -50,7 +46,7 @@ function setup(kind: "primary" | "bearer", desktop = false) {
   const register = vi.fn(() => Effect.succeed(true));
   fixture.registry = { entries, run: reconnect, register };
   fixture.credentials = { put: (key: string, credential: BearerConnectionCredential) => Effect.sync(() => { saved.set(key, credential.token); }) };
-  const runtime = new WebApplicationRuntime({ desktop: desktop ? {} as any : null, storage: storage(), fetchFn: fetch });
+  const runtime = new WebApplicationRuntime({ desktop: desktop ? {} as any : null, storage: new MemoryStorage(), fetchFn: fetch });
   return { runtime, saved, reconnect, disconnect, connect, register };
 }
 

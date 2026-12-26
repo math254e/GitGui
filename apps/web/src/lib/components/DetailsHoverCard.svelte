@@ -32,6 +32,30 @@
     return { destroy: () => node.remove() };
   }
 
+  function describeAnchor(target: HTMLElement, surface: HTMLElement) {
+    const root = target.getRootNode();
+    const previous = target.getAttribute("aria-describedby");
+    // ID references stay inside a shadow root, while the visible card lives in body.
+    let removeDescription: (() => void) | undefined;
+    if (root instanceof ShadowRoot) {
+      const description = document.createElement("span");
+      description.id = id;
+      description.hidden = true;
+      const sync = () => { description.textContent = surface.innerText; };
+      sync();
+      root.append(description);
+      const observer = new MutationObserver(sync);
+      observer.observe(surface, { childList: true, subtree: true, characterData: true });
+      removeDescription = () => { observer.disconnect(); description.remove(); };
+    }
+    target.setAttribute("aria-describedby", previous ? `${previous} ${id}` : id);
+    return () => {
+      removeDescription?.();
+      if (previous === null) target.removeAttribute("aria-describedby");
+      else target.setAttribute("aria-describedby", previous);
+    };
+  }
+
   $effect(() => {
     const target = anchor, surface = card;
     if (!visible || !target || !surface) return;
@@ -42,8 +66,7 @@
       left = Math.max(8, rect.right + 8 + bounds.width <= window.innerWidth ? rect.right + 8 : rect.left - bounds.width - 8);
       top = Math.max(8, Math.min(rect.top, window.innerHeight - bounds.height - 8));
     };
-    const previous = target.getAttribute("aria-describedby");
-    target.setAttribute("aria-describedby", id);
+    const restoreDescription = describeAnchor(target, surface);
     const resize = new ResizeObserver(position); resize.observe(surface);
     const dismissOnScroll = (event: Event) => { if (!(event.target instanceof Node) || !surface.contains(event.target)) onClose(); };
     const dismissOnEscape = (event: KeyboardEvent) => { if (event.key === "Escape") onClose(); };
@@ -56,7 +79,7 @@
       window.removeEventListener("scroll", dismissOnScroll, true);
       window.removeEventListener("resize", position);
       window.removeEventListener("keydown", dismissOnEscape);
-      if (previous) target.setAttribute("aria-describedby", previous); else target.removeAttribute("aria-describedby");
+      restoreDescription();
     };
   });
 </script>

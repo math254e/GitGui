@@ -10,8 +10,8 @@
   <WorkingTreePanel snapshot={store.snapshot} {draft} amendInfo={null}
     onDraftChange={() => {}} onAmendToggle={() => {}} onDiscardPaths={(paths) => void store.openDiscard(paths)}
     selectedPaths={[]} selectedPathsSource={null} onSelectionPathsChange={() => {}} onSelectFile={() => {}}
-    pending={store.gitActionPending} />
+    disabled={store.gitActionPending} />
 {/if}
 <DiscardChangesDialog open={store.discardDialog !== null} files={store.discardDialog?.files ?? []}
-  loading={store.discardDialog?.loading ?? false} error={store.discardDialog?.error ?? ""}
+  loading={store.discardDialog?.loading ?? false}
   onConfirm={(files, deleteUntracked) => store.confirmDiscard(files, deleteUntracked)} onCancel={() => store.discardDialog = null} />

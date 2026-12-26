@@ -1,6 +1,6 @@
 // Adapted from T3 Code 70cd258d8aac43ea57494527b00bf36de3efa6c0
-// apps/desktop/src/ssh/DesktopSshPasswordPrompts.ts. GitGui presents a narrow modal
-// window rather than exposing authentication secrets to the application renderer.
+// apps/desktop/src/ssh/DesktopSshPasswordPrompts.ts. GitGui isolates secrets
+// in a modal and cancels the scoped request when either window closes.
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { BrowserWindow, dialog, ipcMain } from "electron";
@@ -59,10 +59,9 @@ export const nativePasswordPresenter = (getParent: () => BrowserWindow | null): 
       respond(typeof value === "string" && value.length <= 16 * 1024 ? value : null);
     };
     const onClosed = () => respond(null);
-    const onParentClosed = () => respond(null);
     const close = () => {
       ipcMain.removeListener("desktop:secret-prompt:response", onResponse);
-      parent.removeListener("closed", onParentClosed);
+      parent.removeListener("closed", onClosed);
       window.removeListener("closed", onClosed);
       if (!window.isDestroyed()) window.destroy();
     };
@@ -71,7 +70,7 @@ export const nativePasswordPresenter = (getParent: () => BrowserWindow | null): 
       window.webContents.on("will-navigate", event => event.preventDefault());
       ipcMain.on("desktop:secret-prompt:response", onResponse);
       window.once("closed", onClosed);
-      parent.once("closed", onParentClosed);
+      parent.once("closed", onClosed);
       const html = `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"><style>body{font:14px system-ui;margin:24px;background:#15171c;color:#f4f4f5}label{display:block;margin-bottom:10px}input{box-sizing:border-box;width:100%;padding:9px;background:#22252c;color:white;border:1px solid #454955;border-radius:5px}.buttons{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}button{padding:7px 14px}</style><form><label for="secret">${escapeHtml(prompt)}</label><input id="secret" type="password" autofocus autocomplete="current-password"><div class="buttons"><button type="button" id="cancel">Cancel</button><button type="submit">Connect</button></div></form><script>const api=window.secretPrompt;const input=document.querySelector('#secret');document.querySelector('form').addEventListener('submit',e=>{e.preventDefault();const value=input.value;input.value='';api.submit(value)});document.querySelector('#cancel').addEventListener('click',()=>api.cancel());</script>`;
       window.once("ready-to-show", () => { if (!window.isDestroyed()) { window.show(); window.focus(); } });
       void window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch(() => respond(null));

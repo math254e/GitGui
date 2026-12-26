@@ -2,13 +2,70 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import { HttpClientError, HttpClientResponse } from "effect/http";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
 import { fetchRemoteSessionState } from "../authorization/remote.ts";
 import { mapRemoteEnvironmentError } from "../connection/errors.ts";
-import { layerRemoteHttpClient, mapGitGuiErrorStatus } from "./http.ts";
+import { executeEnvironmentHttpRequest, layerRemoteHttpClient, makeEnvironmentHttpRequest, mapGitGuiErrorStatus } from "./http.ts";
+
+const descriptor = {
+  schemaVersion: 1, environmentId: "test-environment", label: "Test", serverVersion: "0.1.0", protocolVersion: 2,
+  platform: "linux", architecture: "x64", capabilities: [], endpoints: [],
+  auth: { required: true, bootstrapMethods: ["pairing"], sessionMethods: ["bearer"] },
+};
+
+describe("discovery identity validation", () => {
+  it.effect("bypasses the browser cache when verifying the current environment", () =>
+    fetchRemoteEnvironmentDescriptor({ httpBaseUrl: "https://example.test" }).pipe(
+      Effect.provide(layerRemoteHttpClient(async (_request, init) => {
+        expect(init?.cache).toBe("no-store");
+        return Response.json(descriptor);
+      })),
+    ));
+
+  const discover = (environmentId: string) => fetchRemoteEnvironmentDescriptor({ httpBaseUrl: "https://example.test" }).pipe(
+    Effect.provide(layerRemoteHttpClient(async () => Response.json({ ...descriptor, environmentId }))),
+  );
+
+  it("accepts opaque IDs up to 256 UTF-8 bytes and rejects control characters and longer IDs", async () => {
+    const id = "å".repeat(128);
+    expect((await Effect.runPromise(discover(id))).environmentId).toBe(id);
+    for (const invalid of ["one\ntwo", "one\u007ftwo", id + "å"]) {
+      const failure = await Effect.runPromise(discover(invalid).pipe(Effect.flip));
+      expect(failure._tag).toBe("RemoteEnvironmentAuthInvalidJsonError");
+    }
+  });
+});
 
 describe("HTTP failures outside the GitGui error envelope", () => {
+  it.each(["{", "{}"])("preserves the endpoint and decoding cause for a malformed success body %s", async (body) => {
+    const failure = await Effect.runPromise(fetchRemoteEnvironmentDescriptor({ httpBaseUrl: "https://fixture.test" }).pipe(
+      Effect.flip, Effect.provide(layerRemoteHttpClient(async () => new Response(body))),
+    ));
+    expect(failure).toMatchObject({
+      _tag: "RemoteEnvironmentAuthInvalidJsonError",
+      message: expect.stringContaining("https://fixture.test/.well-known/gitgui/environment"),
+      cause: body === "{" ? expect.objectContaining({ cause: expect.any(SyntaxError) }) : expect.any(Schema.SchemaError),
+    });
+  });
+
+  it.each([200, 503])("retains response-aware handling of HTTP client failures with status %s", async (status) => {
+    const url = "https://fixture.test/endpoint";
+    const request = makeEnvironmentHttpRequest({ url });
+    const response = HttpClientResponse.fromWeb(request, new Response(null, { status }));
+    const cause = new HttpClientError.HttpClientError({ reason: new HttpClientError.DecodeError({ request, response }) });
+    const failure = await Effect.runPromise(executeEnvironmentHttpRequest(url, 1000, Schema.String, Effect.fail(cause)).pipe(
+      Effect.flip, Effect.provide(layerRemoteHttpClient(fetch)),
+    ));
+    if (status === 200) {
+      expect(failure).toMatchObject({ _tag: "RemoteEnvironmentAuthInvalidJsonError", cause });
+    } else {
+      expect(failure).toMatchObject({ _tag: "RemoteEnvironmentAuthUndeclaredStatusError", requestUrl: url, status });
+    }
+  });
+
   it.effect("bounds untrusted JSON streams and cancels an oversized response", () => {
     let cancelled = false;
     const response = new Response(new ReadableStream<Uint8Array>({
@@ -79,11 +136,6 @@ describe("HTTP request deadlines", () => {
     let requests = 0;
     let stalledResponseClosed!: () => void;
     const closed = new Promise<void>((resolve) => { stalledResponseClosed = resolve; });
-    const descriptor = {
-      schemaVersion: 1, environmentId: "test-environment", label: "Test", serverVersion: "0.1.0", protocolVersion: 2,
-      platform: "linux", architecture: "x64", capabilities: [], endpoints: [],
-      auth: { required: true, bootstrapMethods: ["pairing"], sessionMethods: ["bearer"] },
-    };
     const server = createServer((_request, response) => {
       if (++requests === 1) {
         response.on("close", stalledResponseClosed);

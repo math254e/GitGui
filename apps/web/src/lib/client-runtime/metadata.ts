@@ -3,8 +3,6 @@ export const WORKSPACE_METADATA_SCHEMA_VERSION = 1;
 export interface WorkspaceMetadataIdentity {
   /** Stable client-side environment identity. */
   environmentId: string;
-  /** Optional host/server identity when the server has supplied one. */
-  serverId?: string;
 }
 
 export interface WorkspaceRecentMetadata {
@@ -31,16 +29,16 @@ export class InMemoryWorkspaceMetadataAdapter implements WorkspaceMetadataAdapte
   private readonly values = new Map<string, WorkspaceMetadata>();
 
   constructor(initial: Array<{ identity: WorkspaceMetadataIdentity; metadata: WorkspaceMetadata }> = []) {
-    for (const value of initial) this.values.set(workspaceMetadataKey(value.identity), cloneMetadata(value.metadata));
+    for (const value of initial) this.values.set(workspaceMetadataKey(value.identity), parseMetadata(value.metadata));
   }
 
   async load(identity: WorkspaceMetadataIdentity): Promise<WorkspaceMetadata | null> {
     const metadata = this.values.get(workspaceMetadataKey(identity));
-    return metadata ? cloneMetadata(metadata) : null;
+    return metadata ? parseMetadata(metadata) : null;
   }
 
   async save(identity: WorkspaceMetadataIdentity, metadata: WorkspaceMetadata): Promise<void> {
-    this.values.set(workspaceMetadataKey(identity), cloneMetadata(metadata));
+    this.values.set(workspaceMetadataKey(identity), parseMetadata(metadata));
   }
 
   async remove(identity: WorkspaceMetadataIdentity): Promise<void> {
@@ -49,19 +47,17 @@ export class InMemoryWorkspaceMetadataAdapter implements WorkspaceMetadataAdapte
 }
 
 export class LocalStorageWorkspaceMetadataAdapter implements WorkspaceMetadataAdapter {
-  constructor(private readonly storage: Storage, private readonly namespace = "gitgui.workspace") {
-    if (typeof namespace !== "string" || !namespace.trim() || /[\u0000-\u001f\u007f]/.test(namespace)) {
-      throw new TypeError("Workspace metadata namespace cannot be empty or contain control characters");
-    }
-  }
+  constructor(private readonly storage: Storage) {}
 
-  async load(identity: WorkspaceMetadataIdentity): Promise<WorkspaceMetadata | null> {
+  async load(identity: WorkspaceMetadataIdentity, { strict = false } = {}): Promise<WorkspaceMetadata | null> {
     const raw = this.storage.getItem(this.key(identity));
-    if (!raw) return null;
+    if (raw === null) return null;
 
     try {
       return parseMetadata(JSON.parse(raw));
-    } catch {
+    } catch (error) {
+      // Placeholders can tolerate a corrupt record. Migration must remain retryable.
+      if (strict) throw error;
       return null;
     }
   }
@@ -75,16 +71,13 @@ export class LocalStorageWorkspaceMetadataAdapter implements WorkspaceMetadataAd
   }
 
   private key(identity: WorkspaceMetadataIdentity): string {
-    return `${this.namespace}.${workspaceMetadataKey(identity)}`;
+    return `gitgui.workspace.${workspaceMetadataKey(identity)}`;
   }
 }
 
 export function workspaceMetadataKey(identity: WorkspaceMetadataIdentity): string {
   const environmentId = normalizeIdentityPart(identity.environmentId, "environmentId");
-  const serverId = identity.serverId === undefined
-    ? "environment"
-    : normalizeIdentityPart(identity.serverId, "serverId");
-  return `${encodeKeyPart(environmentId)}.${encodeKeyPart(serverId)}`;
+  return `${encodeKeyPart(environmentId)}.${encodeKeyPart("environment")}`;
 }
 
 export function createEmptyWorkspaceMetadata(): WorkspaceMetadata {
@@ -98,27 +91,25 @@ export function createEmptyWorkspaceMetadata(): WorkspaceMetadata {
 
 function parseMetadata(value: unknown): WorkspaceMetadata {
   if (!isRecord(value)) throw new TypeError("Invalid workspace metadata");
-  if (
-    value.schemaVersion !== WORKSPACE_METADATA_SCHEMA_VERSION
-  ) {
+  if (value.schemaVersion !== WORKSPACE_METADATA_SCHEMA_VERSION) {
     throw new TypeError("Unsupported workspace metadata version");
   }
-  if (!Array.isArray(value.openRepositoryIds) || !value.openRepositoryIds.every(isRepositoryId)) {
+  if (!Array.isArray(value.openRepositoryIds) || !value.openRepositoryIds.every(isWorkspaceId)) {
     throw new TypeError("Invalid open repository metadata");
   }
   if (!Array.isArray(value.recentRepositories) || !value.recentRepositories.every(isRecentMetadata)) {
     throw new TypeError("Invalid recent repository metadata");
   }
-  if (value.activeRepositoryId !== null && !isRepositoryId(value.activeRepositoryId)) {
+  if (value.activeRepositoryId !== null && !isWorkspaceId(value.activeRepositoryId)) {
     throw new TypeError("Invalid active repository metadata");
   }
 
   const recentRepositories: WorkspaceRecentMetadata[] = [];
   const recentIds = new Set<string>();
-  for (const recent of value.recentRepositories) {
-    if (!recentIds.has(recent.repositoryId)) {
-      recentIds.add(recent.repositoryId);
-      recentRepositories.push({ ...recent });
+  for (const { repositoryId, lastOpenedAt, order } of value.recentRepositories) {
+    if (!recentIds.has(repositoryId)) {
+      recentIds.add(repositoryId);
+      recentRepositories.push({ repositoryId, lastOpenedAt, order });
     }
   }
 
@@ -130,15 +121,11 @@ function parseMetadata(value: unknown): WorkspaceMetadata {
   };
 }
 
-function cloneMetadata(metadata: WorkspaceMetadata): WorkspaceMetadata {
-  return parseMetadata(metadata);
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
-function isRepositoryId(value: unknown): value is string {
+export function isWorkspaceId(value: unknown): value is string {
   return typeof value === "string"
     && value.length > 0
     && value.length <= 512
@@ -148,7 +135,7 @@ function isRepositoryId(value: unknown): value is string {
 
 function isRecentMetadata(value: unknown): value is WorkspaceRecentMetadata {
   return isRecord(value)
-    && isRepositoryId(value.repositoryId)
+    && isWorkspaceId(value.repositoryId)
     && typeof value.lastOpenedAt === "number"
     && Number.isFinite(value.lastOpenedAt)
     && typeof value.order === "number"
@@ -157,13 +144,7 @@ function isRecentMetadata(value: unknown): value is WorkspaceRecentMetadata {
 }
 
 function normalizeIdentityPart(value: string, field: string): string {
-  if (
-    typeof value !== "string"
-    || !value.trim()
-    || value !== value.trim()
-    || value.length > 512
-    || /[\u0000-\u001f\u007f]/.test(value)
-  ) throw new TypeError(`Invalid ${field}`);
+  if (!isWorkspaceId(value)) throw new TypeError(`Invalid ${field}`);
   return value;
 }
 

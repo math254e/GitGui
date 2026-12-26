@@ -1,8 +1,8 @@
 use serde::Serialize;
 use std::{
-    io::Write,
+    io::{self, Write},
     path::Path,
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
     time::Instant,
 };
 
@@ -17,6 +17,44 @@ pub struct GitError {
     pub message: String,
     pub stderr: String,
     pub status: Option<i32>,
+}
+
+pub(crate) fn error(message: impl ToString) -> GitError {
+    GitError {
+        message: message.to_string(),
+        stderr: String::new(),
+        status: None,
+    }
+}
+
+/// Keep spawn, wait, and input errors separate so each caller can preserve
+/// Git's diagnostics or supply its own without exposing command arguments.
+pub(super) fn run_raw(
+    mut command: Command,
+    stdin: Option<&[u8]>,
+) -> io::Result<(io::Result<Output>, io::Result<()>)> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if stdin.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    let mut child = command.spawn()?;
+    let Some(bytes) = stdin else {
+        return Ok((child.wait_with_output(), Ok(())));
+    };
+
+    // Batch commands can fill stdout before consuming all of stdin.
+    // Drain both outputs while writing, and reap Git even on broken pipes.
+    let mut input = child.stdin.take().expect("piped Git stdin");
+    Ok(std::thread::scope(|scope| {
+        let writer =
+            std::thread::Builder::new().spawn_scoped(scope, move || input.write_all(bytes));
+        let output = child.wait_with_output();
+        let written = writer.and_then(|task| {
+            task.join()
+                .map_err(|_| io::Error::other("Git input writer stopped"))?
+        });
+        (output, written)
+    }))
 }
 
 pub struct GitCommand;
@@ -80,39 +118,13 @@ impl GitCommand {
             command.env("GIT_MERGE_AUTOEDIT", "no");
         }
         command.args(args);
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        if stdin.is_some() {
-            command.stdin(std::process::Stdio::piped());
-        }
-
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }
 
-        let mut child = command.spawn().map_err(|error| GitError {
-            message: format!("Failed to execute git: {error}"),
-            stderr: String::new(),
-            status: None,
-        })?;
-
-        if let Some(stdin_bytes) = stdin {
-            let mut input = child.stdin.take().ok_or_else(|| GitError {
-                message: "Failed to open git standard input".to_string(),
-                stderr: String::new(),
-                status: None,
-            })?;
-            input.write_all(stdin_bytes).map_err(|error| GitError {
-                message: format!("Failed to write to git standard input: {error}"),
-                stderr: String::new(),
-                status: None,
-            })?;
-        }
-
-        let output = child.wait_with_output().map_err(|error| GitError {
-            message: format!("Failed to wait for git: {error}"),
-            stderr: String::new(),
-            status: None,
-        })?;
+        let (output, written) =
+            run_raw(command, stdin).map_err(|e| error(format!("Failed to execute git: {e}")))?;
+        let output = output.map_err(|e| error(format!("Failed to wait for git: {e}")))?;
 
         // Record only a coarse verb, elapsed time, byte counts, and exit code.
         // Arguments can contain repository paths or user supplied values.
@@ -163,22 +175,25 @@ impl GitCommand {
             };
 
             return Err(GitError {
-                message: format!("git {} failed", args.join(" ")),
+                message: if category == "other" {
+                    "Git command failed".into()
+                } else {
+                    format!("git {category} failed")
+                },
                 stderr: diagnostic,
                 status: output.status.code(),
             });
         }
 
+        written.map_err(|e| error(format!("Failed to write to git standard input: {e}")))?;
+
         if strict_utf8 {
-            String::from_utf8(output.stdout).map_err(|_| GitError {
-                message: if diff_exit_code {
+            String::from_utf8(output.stdout).map_err(|_| {
+                error(if diff_exit_code {
                     "Non-UTF-8 files use whole-file actions"
                 } else {
                     "Git returned non-UTF-8 output"
-                }
-                .to_string(),
-                stderr: String::new(),
-                status: None,
+                })
             })
         } else {
             Ok(String::from_utf8_lossy(&output.stdout).to_string())
@@ -187,9 +202,44 @@ impl GitCommand {
 }
 
 pub fn git_command() -> Command {
-    #[cfg(test)]
-    test_metrics::git();
     let mut command = Command::new("git");
+    #[cfg(test)]
+    {
+        test_metrics::git();
+        // Isolate both fixture setup and the operations exercised by unit tests.
+        command
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS");
+    }
+    // A standalone server may receive its bootstrap credential through the
+    // environment. Git, hooks and credential helpers have no use for it.
+    command.env_remove("GITGUI_SERVER_BOOTSTRAP_TOKEN");
+    // A server launched from a hook or another checkout can inherit that
+    // checkout's index, refs and object store. Each call selects its own root
+    // and may explicitly install a temporary index afterwards.
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        // GIT_CONFIG redirects even a plain `git config` lookup to one file.
+        // Keep the user's global and system config locations intact.
+        "GIT_CONFIG",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_GRAFT_FILE",
+        "GIT_SHALLOW_FILE",
+        "GIT_REPLACE_REF_BASE",
+    ] {
+        command.env_remove(key);
+    }
     // The desktop server keeps stdin open for its private control channel.
     // Git must never inherit that handle: on Windows the Git launcher can
     // wait on it indefinitely, and children must not consume control input.
@@ -210,8 +260,96 @@ pub fn git_command() -> Command {
 }
 
 #[cfg(test)]
+pub(super) fn test_git_raw(root: &Path, args: &[&str]) -> String {
+    GitCommand::run(args, Some(root)).unwrap()
+}
+
+#[cfg(test)]
+pub(super) fn test_git(root: &Path, args: &[&str]) -> String {
+    test_git_raw(root, args).trim().to_owned()
+}
+
+#[cfg(test)]
+pub(super) fn test_repository(name: &str, email: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    test_git(dir.path(), &["init", "-q", "-b", "main"]);
+    test_git(dir.path(), &["config", "user.name", name]);
+    test_git(dir.path(), &["config", "user.email", email]);
+    test_git(dir.path(), &["config", "core.autocrlf", "false"]);
+    dir
+}
+
+#[cfg(test)]
 mod tests {
-    use super::GitCommand;
+    use super::{git_command, run_raw, GitCommand};
+
+    #[test]
+    fn raw_commands_preserve_binary_bytes_and_strict_reads_reject_invalid_utf8() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        GitCommand::run(&["init", "-q"], Some(root)).unwrap();
+        let bytes = b"data\0\xff\n";
+        let oid = GitCommand::run_with_stdin(&["hash-object", "-w", "--stdin"], Some(root), bytes)
+            .unwrap();
+        let args = ["cat-file", "blob", oid.trim()];
+        let mut command = git_command();
+        command.current_dir(root).args(args);
+        let (output, written) = run_raw(command, None).unwrap();
+        written.unwrap();
+        let output = output.unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, bytes);
+        let error = GitCommand::run_strict(&args, root).unwrap_err();
+        assert!(error.message.contains("non-UTF-8"));
+        assert!(error.stderr.is_empty());
+        assert_eq!(error.status, None);
+    }
+
+    #[test]
+    fn batch_reads_drain_output_while_writing_large_input() {
+        let repo = tempfile::tempdir().unwrap();
+        GitCommand::run(&["init", "-q"], Some(repo.path())).unwrap();
+        let oid = "a".repeat(40);
+        let input = format!("{oid}\n").repeat(32_000);
+        let result = GitCommand::run_with_stdin(
+            &["cat-file", "--batch-check"],
+            Some(repo.path()),
+            input.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(result, format!("{oid} missing\n").repeat(32_000));
+    }
+
+    #[test]
+    fn early_git_failure_preserves_diagnostics_without_echoing_arguments() {
+        let error = GitCommand::run_with_stdin(
+            &["hash-object", "--unknown-option", "private-value"],
+            None,
+            &vec![0; 2_000_000],
+        )
+        .unwrap_err();
+        assert!(error.status.is_some());
+        assert!(!error.stderr.is_empty());
+        assert!(!error.message.contains("private-value"));
+    }
+
+    #[test]
+    fn launched_git_does_not_inherit_the_callers_checkout() {
+        let command = git_command();
+        for key in [
+            "GITGUI_SERVER_BOOTSTRAP_TOKEN",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_CONFIG",
+            "GIT_OBJECT_DIRECTORY",
+        ] {
+            assert!(command
+                .get_envs()
+                .any(|(name, value)| name == key && value.is_none()));
+        }
+    }
 
     #[test]
     fn explicit_git_input_still_overrides_the_closed_default_stdin() {

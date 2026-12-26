@@ -1,4 +1,4 @@
-import type { CommitInfo } from "$lib/types/repository";
+import type { CommitInfo } from "@gitgui/contracts";
 
 /** Ancestor tags add badges, but need no extra history root or wire payload. */
 export function graphTargets(commits: CommitInfo[], targets: Iterable<string>): string[] {

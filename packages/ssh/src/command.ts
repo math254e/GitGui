@@ -1,6 +1,7 @@
 // Adapted from T3 Code 70cd258d8aac43ea57494527b00bf36de3efa6c0 packages/ssh/src/command.ts.
 // Stable Effect process API, strict trust, bounded output, identity overrides and static errors:
 // docs/ssh-manager.md. Remote helper input is stdin, never shell interpolation.
+// All SSH commands, including -G, validate the destination before child setup.
 import { createHash } from "node:crypto";
 import type { DesktopSshTarget } from "@gitgui/contracts/desktop";
 import * as Effect from "effect/Effect";
@@ -136,7 +137,6 @@ export const runSshCommand = Effect.fn("ssh.command.run")(function* (target: Res
 
 export const resolveSshTarget = Effect.fn("ssh.command.resolve")(function* (profile: DesktopSshTarget) {
   const unresolved: ResolvedSshTarget = { alias: profile.host.trim(), hostname: profile.host.trim(), username: profile.user ?? null, port: profile.port ?? null, identityFile: profile.identityFile };
-  yield* buildSshHostSpecEffect(unresolved);
   const result = yield* runSshCommand(unresolved, { preHostArgs: ["-G"], timeoutMs: 10_000 });
   return { ...parseSshResolveOutput(unresolved.alias, result.stdout), ...(profile.user ? { username: profile.user } : {}),
     ...(profile.port !== undefined ? { port: profile.port } : {}), identityFile: profile.identityFile, remoteLocator: profile.remoteDataDirectory };

@@ -46,6 +46,25 @@ test("accepts reviewed adaptations and rejects subsequent adapted body changes",
   assert.match(result.stdout, /adapted.ts.*drifted/);
 }));
 
+test("checkout line endings do not change adapted or verbatim verification", () => fixture(async ({ root, check }) => {
+  for (const file of ["adapted.ts", "verbatim.ts"]) {
+    const path = join(root, file);
+    await writeFile(path, (await readFile(path, "utf8")).replaceAll("\n", "\r\n"));
+  }
+  assert.equal(check().status, 0);
+}));
+
+test("rejects unknown modes before recording or comparing adaptations", () => fixture(async ({ root, check }) => {
+  const path = join(root, "scripts/t3code-vendored.json");
+  const manifest = JSON.parse(await readFile(path, "utf8"));
+  manifest.files[0].mode = "adapetd";
+  await writeFile(path, JSON.stringify(manifest));
+  const result = check();
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /adapted.ts.*invalid-mode/);
+  assert.equal(check("--record-adaptations").status, 1);
+}));
+
 test("rejects dirty upstream files even when recording adaptations", () => fixture(async ({ upstream, check }) => {
   await writeFile(join(upstream, "source.ts"), "unreviewed upstream\n");
   assert.equal(check().status, 1);

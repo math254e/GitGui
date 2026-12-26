@@ -4,21 +4,23 @@
  * The runtime is platform-independent: it asks for credentials, network
  * status, wakeups, and the primary environment through Effect services. This
  * module is the web application's implementation of those services.
+ * GitGui validates catalog identities before migration, checks its fixed
+ * protocol before authorization and tracks desktop SSH ownership by operation.
  */
 import type {
   DesktopBridge,
   DesktopConnectionRegistration,
   DesktopCredential,
   DesktopPreparedConnection,
-  DesktopSshHost,
   DesktopSshTarget,
-  DesktopSshFailure,
 } from "@gitgui/contracts/desktop";
 import {
   type EnvironmentDescriptor as EnvironmentDescriptorType,
   EnvironmentId,
+  PROTOCOL_VERSION,
   type SshEnvironmentTarget,
 } from "@gitgui/contracts/environment";
+import { protocolCompatibilityError, sshTargetKey } from "@gitgui/client-runtime/connection";
 import {
   BearerConnectionCredential,
   ConnectionCredential,
@@ -43,7 +45,7 @@ import { layerRemoteHttpClient } from "@gitgui/client-runtime/rpc/http";
 import * as ClientCapabilities from "@gitgui/client-runtime/platform/capabilities";
 import { layerConnectionPersistence } from "@gitgui/client-runtime/platform/catalog";
 import { EnvironmentOwnedDataCleanup } from "@gitgui/client-runtime/platform/persistence";
-import { LocalStorageWorkspaceMetadataAdapter } from "../client-runtime/metadata";
+import { LocalStorageWorkspaceMetadataAdapter, isRecord } from "../client-runtime/metadata";
 import { RepositoryCatalogCache } from "./repository-catalog-cache";
 
 /** Idempotent cleanup shared by normal removal and journal recovery. */
@@ -76,9 +78,22 @@ const CREDENTIAL_PREFIX = "gitgui.credential.v3.";
 const NAMES_KEY = "gitgui.environmentNames.v1";
 
 export async function readEnvironmentNames(options: WebConnectionOptions): Promise<Readonly<Record<string, string>>> {
-  if (options.desktop) return parseEnvironmentNames(await options.desktop.getEnvironmentNames());
-  try { return parseEnvironmentNames(JSON.parse(options.storage.getItem(NAMES_KEY) ?? "{}")); }
-  catch { return {}; }
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  try {
+    if (options.desktop) {
+      const names = await Promise.race([
+        options.desktop.getEnvironmentNames(),
+        new Promise<undefined>((resolve) => { deadline = setTimeout(() => resolve(undefined), 1_000); }),
+      ]);
+      return parseEnvironmentNames(names);
+    }
+    return parseEnvironmentNames(JSON.parse(options.storage.getItem(NAMES_KEY) ?? "{}"));
+  } catch {
+    // An unavailable presentation preference must not prevent connections.
+    return {};
+  } finally {
+    clearTimeout(deadline);
+  }
 }
 
 export async function writeEnvironmentName(options: WebConnectionOptions, id: string, name: string | null): Promise<void> {
@@ -90,7 +105,7 @@ export async function writeEnvironmentName(options: WebConnectionOptions, id: st
   try {
     const parsed: unknown = JSON.parse(raw ?? "{}");
     previous = parseEnvironmentNames(parsed);
-    const validRecord = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+    const validRecord = isRecord(parsed)
       && Object.entries(parsed).every(([key, value]) => typeof value === "string" && previous[key] === value);
     invalid = !validRecord;
   }
@@ -110,7 +125,6 @@ export interface WebConnectionOptions {
   readonly desktop: DesktopBridge | null;
   readonly storage: Storage;
   readonly fetchFn: typeof globalThis.fetch;
-  readonly appVersion?: string;
   readonly onSshCleanup?: (status: { readonly operationId?: string; readonly outcome: "retained" | "cleanup-pending" }) => void;
 }
 
@@ -122,30 +136,16 @@ export function readDesktopBridge(): DesktopBridge | null {
 /* Catalog persistence                                                        */
 /* -------------------------------------------------------------------------- */
 
-interface StoredCatalog {
-  readonly schemaVersion: number;
-  readonly environments: ReadonlyArray<unknown>;
-}
-
-const parseStoredCatalog = (value: unknown): StoredCatalog => {
-  if (value === null) return { schemaVersion: PERSISTED_ENVIRONMENT_SCHEMA_VERSION, environments: [] };
-  if (typeof value !== "object") {
-    throw new TypeError("Invalid connection catalog");
-  }
-  const record = value as Record<string, unknown>;
-  if (record["schemaVersion"] !== PERSISTED_ENVIRONMENT_SCHEMA_VERSION || !Array.isArray(record["environments"])) {
-    throw new TypeError("Invalid connection catalog");
-  }
-  return {
-    schemaVersion: PERSISTED_ENVIRONMENT_SCHEMA_VERSION,
-    environments: record["environments"],
-  };
-};
-
-const readBrowserCatalog = (storage: Storage): StoredCatalog => {
+const readBrowserCatalog = (storage: Storage): readonly unknown[] => {
   // Removal recovery uses this catalog as authority. Unreadable/corrupt state
   // must block cleanup rather than masquerade as an empty registration list.
-  return parseStoredCatalog(JSON.parse(storage.getItem(CATALOG_KEY) ?? "null"));
+  const raw = storage.getItem(CATALOG_KEY);
+  if (raw === null) return [];
+  const value: unknown = JSON.parse(raw);
+  if (!isRecord(value) || value.schemaVersion !== PERSISTED_ENVIRONMENT_SCHEMA_VERSION || !Array.isArray(value.environments)) {
+    throw new TypeError("Invalid connection catalog");
+  }
+  return value.environments;
 };
 
 const selectedEnvironment = (storage: Storage) => {
@@ -168,20 +168,36 @@ const clearRemovedSelection = (
 
 const decodeRecord = (value: unknown) => {
   const decoded = Schema.decodeUnknownOption(PersistedEnvironmentRecord)(value);
-  return decoded._tag === "Some" ? decoded.value : undefined;
+  if (Option.isNone(decoded)) throw new TypeError("Invalid connection registration");
+  const record = decoded.value;
+  const { environmentId, registration, profiles, routes } = record;
+  if (registration.target.environmentId !== environmentId || registration.profile.environmentId !== environmentId ||
+      profiles?.some((profile) => profile.environmentId !== environmentId) ||
+      routes.some((route) => route.environmentId !== environmentId)) {
+    throw new TypeError("Connection registration identity mismatch");
+  }
+  const legacy = value as { registration: { credential?: unknown } };
+  return { record, credential: legacy.registration.credential };
 };
 
-/** Move credentials from the early catalog format before rewriting it. */
-const migrateRecord = async (value: unknown, backend: EnvironmentCatalogBackend) => {
-  const record = decodeRecord(value);
-  if (record === undefined) throw new TypeError("Invalid connection registration");
-  const legacy = value as { registration?: { credential?: unknown } };
-  const credential = Schema.decodeUnknownOption(ConnectionCredential)(legacy.registration?.credential);
-  if (Option.isSome(credential)) {
-    const saved = await backend.readCredential(record.environmentId);
-    if (saved === undefined) await backend.writeCredential(record.environmentId, credential.value);
+/** Validate every identity before migrating any inline credential. */
+const finishCatalogRead = async (
+  storage: Storage, backend: EnvironmentCatalogBackend, decoded: readonly ReturnType<typeof decodeRecord>[],
+): Promise<PersistedEnvironmentCatalog> => {
+  const catalog: PersistedEnvironmentCatalog = {
+    schemaVersion: PERSISTED_ENVIRONMENT_SCHEMA_VERSION,
+    environments: decoded.map(({ record }) => record),
+    ...selectedEnvironment(storage),
+  };
+  const legacy = decoded.filter(({ credential }) => credential !== undefined);
+  for (const { record, credential } of legacy) {
+    const bearer = Schema.decodeUnknownOption(ConnectionCredential)(credential);
+    if (Option.isSome(bearer) && await backend.readCredential(record.environmentId) === undefined) {
+      await backend.writeCredential(record.environmentId, bearer.value);
+    }
   }
-  return { record, migrated: legacy.registration?.credential !== undefined };
+  if (legacy.length) await backend.write(catalog);
+  return catalog;
 };
 
 class LocalStorageCatalogBackend implements EnvironmentCatalogBackend {
@@ -196,32 +212,12 @@ class LocalStorageCatalogBackend implements EnvironmentCatalogBackend {
     // valid values only for this page lifetime.
     const keys = Array.from({ length: this.storage.length }, (_, index) => this.storage.key(index))
       .filter((key): key is string => key !== null && key.startsWith(CREDENTIAL_PREFIX));
-    for (const key of keys) {
-      const raw = this.storage.getItem(key);
-      if (raw === null) continue;
-      try {
-        const id = decodeURIComponent(key.slice(CREDENTIAL_PREFIX.length));
-        const decoded = Schema.decodeUnknownOption(ConnectionCredential)(JSON.parse(raw));
-        if (!this.credentials.has(id) && Option.isSome(decoded)) this.credentials.set(id, decoded.value);
-      } catch { /* Invalid legacy secrets are retired, never copied to the catalog. */ }
-      this.storage.removeItem(key);
-    }
-    const parsed = readBrowserCatalog(this.storage);
-    const decoded = await Promise.all(parsed.environments.map((candidate) => migrateRecord(candidate, this)));
-    const catalog: PersistedEnvironmentCatalog = {
-      schemaVersion: PERSISTED_ENVIRONMENT_SCHEMA_VERSION,
-      environments: decoded.flatMap((value) => value === undefined ? [] : [value.record]),
-      ...selectedEnvironment(this.storage),
-    };
-    if (decoded.some((value) => value?.migrated)) await this.write(catalog);
-    return catalog;
+    for (const key of keys) this.retireLegacyCredential(key);
+    return finishCatalogRead(this.storage, this, readBrowserCatalog(this.storage).map(decodeRecord));
   }
 
   async write(catalog: PersistedEnvironmentCatalog) {
-    const previous = readBrowserCatalog(this.storage).environments.flatMap((value) => {
-      const record = decodeRecord(value);
-      return record === undefined ? [] : [record];
-    });
+    const previous = readBrowserCatalog(this.storage).map((value) => decodeRecord(value).record);
     this.storage.setItem(CATALOG_KEY, JSON.stringify({
       schemaVersion: PERSISTED_ENVIRONMENT_SCHEMA_VERSION,
       environments: catalog.environments,
@@ -229,16 +225,19 @@ class LocalStorageCatalogBackend implements EnvironmentCatalogBackend {
     clearRemovedSelection(this.storage, previous, catalog.environments);
   }
 
-  async readCredential(environmentId: string): Promise<ConnectionCredential | undefined> {
-    const existing = this.credentials.get(environmentId);
-    const key = CREDENTIAL_PREFIX + encodeURIComponent(environmentId);
+  private retireLegacyCredential(key: string) {
     const raw = this.storage.getItem(key);
-    if (raw === null) return existing;
+    if (raw === null) return;
     try {
+      const id = decodeURIComponent(key.slice(CREDENTIAL_PREFIX.length));
       const decoded = Schema.decodeUnknownOption(ConnectionCredential)(JSON.parse(raw));
-      if (existing === undefined && Option.isSome(decoded)) this.credentials.set(environmentId, decoded.value);
-    } catch { /* Discard unreadable legacy secret values. */ }
+      if (!this.credentials.has(id) && Option.isSome(decoded)) this.credentials.set(id, decoded.value);
+    } catch { /* Invalid legacy secrets are retired, never copied to the catalog. */ }
     this.storage.removeItem(key);
+  }
+
+  async readCredential(environmentId: string): Promise<ConnectionCredential | undefined> {
+    this.retireLegacyCredential(CREDENTIAL_PREFIX + encodeURIComponent(environmentId));
     return this.credentials.get(environmentId);
   }
 
@@ -253,6 +252,20 @@ class LocalStorageCatalogBackend implements EnvironmentCatalogBackend {
   }
 }
 
+const desktopRegistration = (environment: PersistedEnvironmentRecord): DesktopConnectionRegistration => ({
+  environmentId: environment.environmentId,
+  displayName: environment.registration.target.label,
+  record: JSON.stringify(environment),
+  capabilities: [],
+  protocolVersion: PROTOCOL_VERSION,
+});
+
+const desktopCredential = (credential: ConnectionCredential): DesktopCredential => ({
+  kind: "bearer",
+  token: credential.token,
+  ...(credential.expiresAt === undefined ? {} : { expiresAt: credential.expiresAt }),
+});
+
 class DesktopCatalogBackend implements EnvironmentCatalogBackend {
   constructor(
     private readonly desktop: DesktopBridge,
@@ -261,20 +274,12 @@ class DesktopCatalogBackend implements EnvironmentCatalogBackend {
 
   async read(): Promise<PersistedEnvironmentCatalog> {
     const records = await this.desktop.listConnectionRegistrations();
-    const decoded = await Promise.all(records.map(async (entry) => {
-      let value: unknown;
-      value = JSON.parse(entry.record);
-      const migrated = await migrateRecord(value, this);
-      if (migrated.record.environmentId !== entry.environmentId) throw new TypeError("Connection registration identity mismatch");
-      return migrated;
-    }));
-    const catalog: PersistedEnvironmentCatalog = {
-      schemaVersion: PERSISTED_ENVIRONMENT_SCHEMA_VERSION,
-      environments: decoded.flatMap((value) => value === undefined ? [] : [value.record]),
-      ...selectedEnvironment(this.storage),
-    };
-    if (decoded.some((value) => value?.migrated)) await this.write(catalog);
-    return catalog;
+    const decoded = records.map((entry) => {
+      const value = decodeRecord(JSON.parse(entry.record));
+      if (value.record.environmentId !== entry.environmentId) throw new TypeError("Connection registration identity mismatch");
+      return value;
+    });
+    return finishCatalogRead(this.storage, this, decoded);
   }
 
   async write(catalog: PersistedEnvironmentCatalog) {
@@ -288,14 +293,7 @@ class DesktopCatalogBackend implements EnvironmentCatalogBackend {
       }
     }
     for (const environment of catalog.environments) {
-      const registration = {
-        environmentId: environment.environmentId,
-        displayName: environment.registration.target.label,
-        record: JSON.stringify(environment),
-        capabilities: [],
-        protocolVersion: 2,
-      } as unknown as DesktopConnectionRegistration;
-      await this.desktop.saveConnectionRegistration(registration);
+      await this.desktop.saveConnectionRegistration(desktopRegistration(environment));
     }
     clearRemovedSelection(this.storage, existing, catalog.environments);
   }
@@ -303,16 +301,7 @@ class DesktopCatalogBackend implements EnvironmentCatalogBackend {
   async writeWithCredential(catalog: PersistedEnvironmentCatalog, environmentId: string, credential: ConnectionCredential) {
     const environment = catalog.environments.find((entry) => entry.environmentId === environmentId);
     if (environment === undefined) throw new Error("The connection registration is missing");
-    await this.desktop.saveConnectionRegistration({
-      environmentId,
-      displayName: environment.registration.target.label,
-      record: JSON.stringify(environment),
-      capabilities: [],
-      protocolVersion: 2,
-    }, {
-      kind: "bearer", token: credential.token,
-      ...(credential.expiresAt === undefined ? {} : { expiresAt: credential.expiresAt }),
-    });
+    await this.desktop.saveConnectionRegistration(desktopRegistration(environment), desktopCredential(credential));
   }
 
   async readCredential(environmentId: string): Promise<ConnectionCredential | undefined> {
@@ -327,12 +316,7 @@ class DesktopCatalogBackend implements EnvironmentCatalogBackend {
   }
 
   async writeCredential(environmentId: string, credential: ConnectionCredential) {
-    const desktopCredential: DesktopCredential = {
-      kind: "bearer",
-      token: credential.token,
-      ...(credential.expiresAt === undefined ? {} : { expiresAt: credential.expiresAt }),
-    };
-    await this.desktop.setCredential(environmentId, desktopCredential);
+    await this.desktop.setCredential(environmentId, desktopCredential(credential));
   }
 
   async removeCredential(environmentId: string) {
@@ -343,19 +327,10 @@ class DesktopCatalogBackend implements EnvironmentCatalogBackend {
 /**
  * The selected environment is client-owned and lives beside the catalog.
  */
-export const readSelectedEnvironmentId = async (
-  options: WebConnectionOptions,
-): Promise<string | undefined> =>
-  options.storage.getItem(SELECTED_KEY) ?? undefined;
+export const readSelectedEnvironmentId = (options: WebConnectionOptions): string | undefined =>
+  selectedEnvironment(options.storage).selectedEnvironmentId;
 
-export const writeSelectedEnvironmentId = async (
-  options: WebConnectionOptions,
-  environmentId: string | undefined,
-): Promise<void> => {
-  if (environmentId === undefined) {
-    options.storage.removeItem(SELECTED_KEY);
-    return;
-  }
+export const writeSelectedEnvironmentId = (options: WebConnectionOptions, environmentId: string): void => {
   options.storage.setItem(SELECTED_KEY, environmentId);
 };
 
@@ -378,6 +353,9 @@ export const validateDirectEndpoint = (endpoint: string, desktop: boolean): void
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     throw new Error("Connection URLs must use HTTP or HTTPS");
   }
+  if (url.pathname !== "/") {
+    throw new Error("Use the server origin without a path prefix");
+  }
   if (!desktop && url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) {
     throw new Error("Browser connections require HTTPS except on loopback");
   }
@@ -386,7 +364,7 @@ export const validateDirectEndpoint = (endpoint: string, desktop: boolean): void
   }
 };
 
-const toWebSocketBaseUrl = (httpUrl: string): string => {
+export const toWebSocketBaseUrl = (httpUrl: string): string => {
   const url = new URL(httpUrl);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   url.pathname = "/";
@@ -401,11 +379,11 @@ export interface PrimaryEnvironment {
   readonly credential?: DesktopCredential;
 }
 
-const fetchDescriptor = (httpUrl: string, fetchFn: typeof globalThis.fetch) =>
-  fetchRemoteEnvironmentDescriptor({ httpBaseUrl: httpUrl }).pipe(
-    Effect.mapError(mapRemoteEnvironmentError),
-    Effect.provide(layerRemoteHttpClient(fetchFn)),
-  );
+export const fetchDescriptor = (httpUrl: string) =>
+  fetchRemoteEnvironmentDescriptor({ httpBaseUrl: httpUrl }).pipe(Effect.mapError(mapRemoteEnvironmentError));
+
+const fetchPlatformDescriptor = (httpUrl: string, fetchFn: typeof globalThis.fetch) =>
+  fetchDescriptor(httpUrl).pipe(Effect.provide(layerRemoteHttpClient(fetchFn)));
 
 const desktopFailure = (cause: unknown) => new ConnectionTransientError({
   reason: "remote-unavailable", detail: cause instanceof Error ? cause.message : "The desktop environment is unavailable.",
@@ -416,7 +394,7 @@ const desktopFailure = (cause: unknown) => new ConnectionTransientError({
 const sshFailure = (cause: unknown): ConnectionAttemptError => {
   const detail = cause instanceof Error ? cause.message : "The SSH connection is unavailable.";
   const category = typeof cause === "object" && cause !== null && "category" in cause
-    ? (cause as DesktopSshFailure).category : "transport";
+    ? cause.category : "transport";
   switch (category) {
     case "authentication": case "cancelled":
       return new ConnectionBlockedError({ reason: "authentication", detail });
@@ -440,16 +418,17 @@ interface BrowserPrimaryHint {
   readonly credential?: DesktopCredential;
 }
 
+const grantFields = ["token", "bootstrap", "session_token"];
+
 const readBrowserPrimaryHint = (): BrowserPrimaryHint => {
   const page = new URL(window.location.href);
   const endpoint = page.searchParams.get("server")?.trim() || page.origin;
-  const fragment = new URLSearchParams(page.hash.replace(/^#/, ""));
-  const token = fragment.get("token") ?? fragment.get("bootstrap") ?? fragment.get("session_token");
-  const credential: DesktopCredential | undefined =
-    token === null
-      ? undefined
-      : { kind: fragment.has("session_token") ? "bearer" : "pairing", token };
-  return credential === undefined ? { endpoint } : { endpoint, credential };
+  const fragment = new URLSearchParams(page.hash.slice(1));
+  for (const field of grantFields) {
+    const token = fragment.get(field);
+    if (token !== null) return { endpoint, credential: { kind: field === "session_token" ? "bearer" : "pairing", token } };
+  }
+  return { endpoint };
 };
 
 /** Owns the initial browser fragment grant for exactly one connection layer. */
@@ -489,20 +468,23 @@ export class BrowserPrimaryHintOwner {
 }
 
 /**
- * Remove the bootstrap grant from the address bar.
- *
- * The grant is read before the client renders, but the fragment is removed
- * once the router owns the history, so the two never race.
+ * The router can restore an earlier hash. Scrub grant fields whenever present
+ * and keep the original spelling of unrelated anchors and encoded values.
  */
 const clearBrowserPrimaryFragment = (): void => {
   if (typeof window === "undefined") return;
   const page = new URL(window.location.href);
   if (!page.hash) return;
-  page.hash = "";
+  const fields = page.hash.slice(1).split("&");
+  const kept = fields.filter((field) => {
+    const params = new URLSearchParams(field);
+    return !grantFields.some((key) => params.has(key));
+  });
+  if (kept.length === fields.length) return;
+  page.hash = kept.join("&");
   history.replaceState(history.state, "", page);
 };
 
-/** The primary environment: the desktop's own backend, or the page's origin. */
 const readPrimaryEnvironment = (
   options: WebConnectionOptions,
   browserHint: BrowserPrimaryHintOwner,
@@ -515,7 +497,7 @@ const readPrimaryEnvironment = (
       const prepared: DesktopPreparedConnection = yield* Effect.tryPromise({
         try: () => options.desktop!.getPrimaryEnvironment(), catch: desktopFailure,
       });
-      const descriptor = yield* fetchDescriptor(prepared.httpUrl, options.fetchFn);
+      const descriptor = yield* fetchPlatformDescriptor(prepared.httpUrl, options.fetchFn);
       return {
         httpUrl: prepared.httpUrl,
         descriptor,
@@ -529,7 +511,7 @@ const readPrimaryEnvironment = (
       try: () => validateDirectEndpoint(endpoint, false),
       catch: () => new ConnectionBlockedError({ reason: "configuration", detail: "The primary environment endpoint is invalid." }),
     });
-    const descriptor = yield* fetchDescriptor(endpoint, options.fetchFn);
+    const descriptor = yield* fetchPlatformDescriptor(endpoint, options.fetchFn);
     return {
       httpUrl: endpoint,
       descriptor,
@@ -596,6 +578,8 @@ const makePrimaryEnvironmentAuth = (
     const bearerToken = Effect.gen(function* () {
       const revision = browserHint.revision;
       const primary = yield* readPrimary;
+      const incompatible = protocolCompatibilityError(primary.descriptor);
+      if (incompatible) return yield* incompatible;
       const environmentId = primary.descriptor.environmentId;
       const cached = Option.getOrUndefined(yield* credentials.get(environmentId));
       const saved = cached === undefined ? undefined : { kind: "bearer", token: cached.token };
@@ -671,7 +655,7 @@ const makeSshEnvironmentGateway = (options: WebConnectionOptions) =>
   Effect.gen(function* () {
     const desktop = options.desktop;
     const httpClient = yield* HttpClient.HttpClient;
-    const activeRoutes = new Map<string, { readonly target: string; readonly cancel: Effect.Effect<void> }>();
+    const activeRoutes = new Map<string, { readonly operationId: string; readonly target: string; readonly cancel: Effect.Effect<void> }>();
     yield* Effect.addFinalizer(() => Effect.forEach(activeRoutes.values(), (entry) => entry.cancel,
       { concurrency: "unbounded", discard: true }));
     const acquire = (input: {
@@ -679,7 +663,6 @@ const makeSshEnvironmentGateway = (options: WebConnectionOptions) =>
       readonly target: SshEnvironmentTarget;
       readonly bearerToken?: string;
       readonly credential?: { readonly kind: string; readonly token: string };
-      readonly connectionId?: string;
     }) => Effect.gen(function* () {
       const operationId = crypto.randomUUID();
       let handedOff = false;
@@ -715,13 +698,15 @@ const makeSshEnvironmentGateway = (options: WebConnectionOptions) =>
         if (endpoint.protocol !== "http:" || endpoint.hostname !== "127.0.0.1" || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
           return yield* new ConnectionBlockedError({ reason: "configuration", detail: "The desktop SSH service returned an invalid loopback forward." });
         }
-        const descriptor = yield* fetchDescriptor(prepared.httpUrl, options.fetchFn);
+        const descriptor = yield* fetchPlatformDescriptor(prepared.httpUrl, options.fetchFn);
         if (descriptor.environmentId !== prepared.descriptor.environmentId) {
           return yield* environmentMismatchError({ expected: EnvironmentId.make(prepared.descriptor.environmentId), actual: descriptor.environmentId });
         }
         if (input.expectedEnvironmentId !== undefined && descriptor.environmentId !== input.expectedEnvironmentId) {
           return yield* environmentMismatchError({ expected: input.expectedEnvironmentId, actual: descriptor.environmentId });
         }
+        const incompatible = protocolCompatibilityError(descriptor);
+        if (incompatible) return yield* incompatible;
         const environmentId = descriptor.environmentId;
         const pair = Effect.gen(function* () {
           const grant = yield* Effect.tryPromise({
@@ -749,16 +734,14 @@ const makeSshEnvironmentGateway = (options: WebConnectionOptions) =>
           handoff: (connectionId: string) => Effect.gen(function* () {
             handedOff = true;
             const routeKey = JSON.stringify([environmentId, connectionId]);
-            const address = JSON.stringify([environmentId, input.target.alias, input.target.hostname,
-              input.target.username ?? null, input.target.port ?? null, input.target.identityFile ?? null,
-              prepared.ssh!.remoteDataDirectory]);
+            const address = JSON.stringify([environmentId, sshTargetKey(input.target), prepared.ssh!.remoteDataDirectory]);
             const retired: Effect.Effect<void>[] = [];
             for (const [key, entry] of activeRoutes) {
               if (key === routeKey || entry.target === address) {
                 activeRoutes.delete(key); retired.push(entry.cancel);
               }
             }
-            activeRoutes.set(routeKey, { target: address, cancel });
+            activeRoutes.set(routeKey, { operationId, target: address, cancel });
             yield* Effect.forEach(retired, (release) => release, { concurrency: "unbounded", discard: true });
           }),
           cancel,
@@ -780,7 +763,14 @@ const makeSshEnvironmentGateway = (options: WebConnectionOptions) =>
           Effect.catch(() => Effect.succeed([{ outcome: "cleanup-pending" as const }])),
           Effect.timeoutOrElse({ duration: "20 seconds", orElse: () => Effect.succeed([{ outcome: "cleanup-pending" as const }]) }),
         );
+        // A shared server can be retained after this operation is released.
+        // Unconfirmed handles still need their cancellation finalizer.
         for (const status of outcomes) {
+          if (status.outcome !== "cleanup-pending") {
+            for (const [key, entry] of activeRoutes) {
+              if (entry.operationId === status.operationId) activeRoutes.delete(key);
+            }
+          }
           if (status.outcome === "retained" || status.outcome === "cleanup-pending") {
             options.onSshCleanup?.({ ...status, outcome: status.outcome });
           }
@@ -836,9 +826,6 @@ const makeWakeups = (options: WebConnectionOptions) => {
   return ConnectionWakeups.layer({ changes });
 };
 
-export const discoverSshHosts = async (desktop: DesktopBridge | null): Promise<DesktopSshHost[]> =>
-  desktop ? await desktop.discoverSshHosts() : [];
-
 /**
  * The application's connection layer.
  *
@@ -856,7 +843,6 @@ export const webConnectionLayer = (
   const layerPresentation = Layer.succeed(ClientCapabilities.ClientPresentation, {
     metadata: {
       surface: options.desktop ? "desktop" : "web",
-      ...(options.appVersion === undefined ? {} : { appVersion: options.appVersion }),
       deviceType: "desktop",
     },
   });

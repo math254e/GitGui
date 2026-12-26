@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { RepositorySnapshot } from "$lib/types/repository";
+  import type { RepositorySnapshot } from "@gitgui/contracts";
 
   type Props = {
     snapshot: RepositorySnapshot;
